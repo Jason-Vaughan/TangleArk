@@ -4,6 +4,30 @@ All notable changes to this project are documented here. Format: [Keep a Changel
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-10
+
+### Added
+- Refine the offline-library browser header around the TangleArk and active-library identities,
+  keep the installed Wikipedia snapshot visible, and provide an always-available local Help and
+  privacy-preserving support-report flow.
+- Allow authenticated content-update checks to bind an install to the exact reviewed collection,
+  version and byte size while keeping local import and offline browsing available.
+- Accept authenticated extracted release trees for setup only when their regular, non-symlink
+  Compose bytes match the release-bound digest.
+- Require a fail-closed release evidence envelope bound to the exact tag, full commit, artifact
+  digest, attestation, CI, independent reviews, clean-host acceptance and rollback receipts.
+
+### Fixed
+- Prevent an older successful content check from repopulating the cache after a newer failed check.
+- Preserve one-click reader Back behavior when Help opens, redact additional local-path and secret
+  forms in support previews, and avoid redacting benign troubleshooting prose.
+
+### Security
+- Reject duplicate or mutable review evidence URLs, traversal and lookalike GitHub authorities,
+  synthetic review routes, and any evidence fetch not pinned to an immutable allowed URL shape.
+- Keep internal CI origin accommodation out of the public projection; public validation accepts
+  only the canonical public repository origin.
+
 ## [0.1.0] - 2026-12-10
 
 ### Internal

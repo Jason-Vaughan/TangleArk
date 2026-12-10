@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import platform
 import shutil
 import subprocess
@@ -649,6 +650,8 @@ def test_durable_compose_identity_isolates_installations_and_rejects_collision(
 
 
 def test_actual_systemd_sandbox_confines_atomic_unit_replace(tmp_path: Path) -> None:
+    if os.environ.get("TANGLEARK_RUN_USER_SYSTEMD_PROOF") != "1":
+        pytest.skip("user-scope systemd proof requires explicit opt-in")
     systemctl = shutil.which("systemctl")
     systemd_run = shutil.which("systemd-run")
     if platform.system() != "Linux" or not systemctl or not systemd_run:
@@ -661,10 +664,13 @@ def test_actual_systemd_sandbox_confines_atomic_unit_replace(tmp_path: Path) -> 
     script = Path(__file__).parents[1] / "scripts/prove-updater-systemd-sandbox.sh"
     result = subprocess.run(
         ["sh", str(script), str(tmp_path / "proof")],
-        check=True,
+        check=False,
         capture_output=True,
         text=True,
         timeout=30,
+    )
+    assert result.returncode == 0, (
+        f"user-scope systemd proof failed\nstdout:\n{result.stdout}\nstderr:\n{result.stderr}"
     )
     assert "dedicated atomic replace" in result.stdout
 

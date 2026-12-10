@@ -1552,6 +1552,9 @@ def test_ci_requires_real_systemd_updater_confinement_proof() -> None:
     )
     assert command in workflow
     assert f"{command} || true" not in workflow
+    setup_tests = (ROOT / "tests/test_setup.py").read_text(encoding="utf-8")
+    assert 'os.environ.get("TANGLEARK_RUN_USER_SYSTEMD_PROOF") != "1"' in setup_tests
+    assert "TANGLEARK_RUN_USER_SYSTEMD_PROOF=1" not in workflow
 
 
 def test_release_public_key_and_fingerprint_are_reviewable(tmp_path: Path) -> None:

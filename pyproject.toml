@@ -25,6 +25,9 @@ dev = [
 [project.scripts]
 tangleark = "tangleark.__main__:main"
 
+[dependency-groups]
+offline-build = ["hatchling>=1.27"]
+
 [tool.hatch.build.targets.wheel]
 packages = ["src/tangleark"]
 

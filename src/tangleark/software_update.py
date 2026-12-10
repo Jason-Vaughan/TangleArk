@@ -6,6 +6,7 @@ import fcntl
 import hashlib
 import json
 import os
+import platform
 import re
 import shutil
 import subprocess
@@ -91,6 +92,7 @@ class SoftwareUpdateControl:
         offline: bool,
         current_version: str,
         current_commit: str = "",
+        current_release_date: str = "Unknown",
         trigger: Callable[[], None] | None = None,
     ) -> None:
         self.status_root = status_root.resolve()
@@ -100,6 +102,7 @@ class SoftwareUpdateControl:
         self.offline = offline
         self.current_version = current_version
         self.current_commit = current_commit
+        self.current_release_date = current_release_date
         self.trigger = trigger or _trigger_helper
 
     @property
@@ -116,7 +119,12 @@ class SoftwareUpdateControl:
         )
 
     def public_status(self) -> dict[str, Any]:
-        status = _read_status(self.status_path, self.current_version, self.current_commit)
+        status = _read_status(
+            self.status_path,
+            self.current_version,
+            self.current_commit,
+            self.current_release_date,
+        )
         try:
             rollback = json.loads(
                 (self.status_root.parent / "software" / "last-known-good.json").read_text(
@@ -167,6 +175,7 @@ class SoftwareUpdater:
         offline: bool,
         current_version: str,
         current_commit: str,
+        current_release_date: str = "Unknown",
         trust_key: Path | None = None,
         release_root: Path | None = None,
         transport: Transport | None = None,
@@ -180,6 +189,7 @@ class SoftwareUpdater:
         self.offline = offline
         self.current_version = current_version
         self.current_commit = current_commit
+        self.current_release_date = current_release_date
         self.trust_key = (
             trust_key or project_root / ".github" / "release-signing-key.asc"
         ).resolve()
@@ -332,6 +342,7 @@ class SoftwareUpdater:
             upgrade_archive,
         )
 
+        installed_at = _now()
         self._set_status("downloading", f"Downloading and authenticating {candidate.tag}…")
         with tempfile.TemporaryDirectory(
             prefix="tangleark-software-", dir=self.status_root
@@ -373,7 +384,10 @@ class SoftwareUpdater:
                     commit,
                     release_root=self.release_root,
                     previous_version=self.current_version,
+                    previous_commit=self.current_commit,
+                    previous_installed_at=self.current_release_date,
                     evidence_bundle=tag_bundle,
+                    installed_at=installed_at,
                 )
             except UpgradeError as error:
                 raise SoftwareUpdateError(str(error)) from error
@@ -384,7 +398,7 @@ class SoftwareUpdater:
             f"{candidate.tag} was installed successfully.",
             current_version=candidate.tag,
             current_sha=commit,
-            current_release_date=candidate.published_at,
+            current_release_date=installed_at,
             available_version=None,
             error=None,
             rollback=None,
@@ -414,11 +428,13 @@ class SoftwareUpdater:
                 )
             status.current_version = self.current_version
             status.current_sha = self.current_commit or status.current_sha
+            status.current_release_date = self.current_release_date
             return status
         except FileNotFoundError:
             return SoftwareUpdateStatus(
                 current_version=self.current_version,
                 current_sha=self.current_commit or "Unknown",
+                current_release_date=self.current_release_date,
             )
         except (OSError, TypeError, ValueError, json.JSONDecodeError):
             return SoftwareUpdateStatus(
@@ -426,6 +442,7 @@ class SoftwareUpdater:
                 message="Saved software update status could not be read.",
                 current_version=self.current_version,
                 current_sha=self.current_commit or "Unknown",
+                current_release_date=self.current_release_date,
                 error="invalid saved status",
             )
 
@@ -504,6 +521,7 @@ def _verify_provenance(
     *,
     expected_commit: str | None = None,
     expected_fingerprint: str | None = None,
+    allow_manifest_bound_candidate: bool = False,
 ) -> str:
     if not isinstance(metadata, dict) or set(metadata) != {
         "schema",
@@ -520,6 +538,20 @@ def _verify_provenance(
     commit = metadata.get("commit")
     auth = metadata.get("authentication")
     integrity = metadata.get("integrity")
+    verified_authentication = (
+        isinstance(auth, dict)
+        and auth.get("status") == "verified"
+        and auth.get("fingerprint") in trusted
+        and (expected_fingerprint is None or auth.get("fingerprint") == expected_fingerprint)
+    )
+    manifest_bound_candidate = (
+        allow_manifest_bound_candidate
+        and isinstance(auth, dict)
+        and auth.get("status") == "absent"
+        and auth.get("fingerprint") is None
+        and expected_commit is not None
+        and expected_fingerprint in trusted
+    )
     if (
         metadata.get("schema") != "tangleark.release-provenance/1"
         or metadata.get("repository") != _REPOSITORY
@@ -528,10 +560,7 @@ def _verify_provenance(
         or not _FULL_SHA.fullmatch(commit)
         or (expected_commit is not None and commit != expected_commit)
         or metadata.get("bundle_sha256") != archive_sha
-        or not isinstance(auth, dict)
-        or auth.get("status") != "verified"
-        or auth.get("fingerprint") not in trusted
-        or (expected_fingerprint is not None and auth.get("fingerprint") != expected_fingerprint)
+        or not (verified_authentication or manifest_bound_candidate)
         or not isinstance(integrity, dict)
         or integrity.get("algorithm") != "sha256"
     ):
@@ -546,6 +575,7 @@ def run_update_helper(
     release_root: Path,
     current_version: str,
     current_commit: str,
+    current_installed_at: str = "Unknown",
     trust_key: Path | None = None,
     config_path: Path | None = None,
 ) -> None:
@@ -564,18 +594,19 @@ def run_update_helper(
         from tangleark.upgrade import UpgradeError, recover_archive_upgrade
 
         try:
-            recovered_version = recover_archive_upgrade(release_root, project_root)
+            recovered_release = recover_archive_upgrade(release_root, project_root)
         except UpgradeError as error:
             raise SoftwareUpdateError(str(error)) from error
-        if recovered_version is not None:
+        if recovered_release is not None:
             recovered = SoftwareUpdateStatus(
                 state="rolled_back",
                 message=(
                     "An interrupted software update was recovered. "
-                    f"{recovered_version} remains active."
+                    f"{recovered_release['version']} remains active."
                 ),
-                current_version=recovered_version,
-                current_sha="Unknown",
+                current_version=recovered_release["version"],
+                current_sha=recovered_release["commit"],
+                current_release_date=recovered_release["installed_at"],
                 checked_at=_now(),
                 rollback="The previous authenticated release was restored.",
                 last_result="An interrupted software update was rolled back.",
@@ -597,6 +628,7 @@ def run_update_helper(
             offline=False,
             current_version=current_version,
             current_commit=current_commit,
+            current_release_date=current_installed_at,
             trust_key=trust_key,
             release_root=release_root,
         )
@@ -657,6 +689,8 @@ def import_local_release(
     trust_key: Path,
     tag: str,
     current_version: str = "Unknown",
+    current_commit: str = "Unknown",
+    current_installed_at: str = "Unknown",
     bundle_root: Path | None = None,
 ) -> None:
     """Serialize an authenticated local import with timer and manager requests."""
@@ -672,6 +706,8 @@ def import_local_release(
             trust_key=trust_key,
             tag=tag,
             current_version=current_version,
+            current_commit=current_commit,
+            current_installed_at=current_installed_at,
             bundle_root=bundle_root,
         )
 
@@ -688,6 +724,8 @@ def _import_local_release_locked(
     trust_key: Path,
     tag: str,
     current_version: str,
+    current_commit: str,
+    current_installed_at: str,
     bundle_root: Path | None,
 ) -> None:
     """Authenticate and activate operator-supplied local evidence without network access."""
@@ -701,7 +739,7 @@ def _import_local_release_locked(
         raise SoftwareUpdateError("ordinary local import rejects replay or downgrade releases")
     if bundle_root is None:
         raise SoftwareUpdateError("a self-contained offline bundle is required")
-    wheelhouse, image_archives, tag_bundle = _validate_offline_bundle(
+    wheelhouse, image_archives, tag_bundle, manifest_sha = _validate_offline_bundle(
         bundle_root, archive, checksum, provenance, tag
     )
     if source_repo.resolve() != tag_bundle.resolve():
@@ -718,6 +756,7 @@ def _import_local_release_locked(
         ReleaseAsset(2, checksum.name, "local", checksum.stat().st_size, _sha256(checksum)),
         ReleaseAsset(3, provenance.name, "local", provenance.stat().st_size, _sha256(provenance)),
     )
+    installed_at = _now()
     try:
         retained_bundle = status_root / ".authenticated-tag.bundle"
         commit, fingerprint = authenticate_release_archive(
@@ -727,6 +766,7 @@ def _import_local_release_locked(
             set(_DEFAULT_SIGNERS),
             source=str(source_repo.resolve()),
             evidence_output=retained_bundle,
+            offline_manifest_sha256=manifest_sha,
         )
         _verify_provenance(
             json.loads(provenance.read_text(encoding="utf-8")),
@@ -735,6 +775,7 @@ def _import_local_release_locked(
             _DEFAULT_SIGNERS,
             expected_commit=commit,
             expected_fingerprint=fingerprint,
+            allow_manifest_bound_candidate=True,
         )
         # Docker receives bytes only after the signed tag, exact archive, and
         # provenance have authenticated the Compose digest requirements.
@@ -747,8 +788,11 @@ def _import_local_release_locked(
             release_root=release_root,
             offline=True,
             previous_version=current_version,
+            previous_commit=current_commit,
+            previous_installed_at=current_installed_at,
             evidence_bundle=retained_bundle,
             offline_wheelhouse=wheelhouse,
+            installed_at=installed_at,
         )
     except (OSError, json.JSONDecodeError, UpgradeError) as error:
         raise SoftwareUpdateError(str(error)) from error
@@ -757,7 +801,7 @@ def _import_local_release_locked(
         message=f"{tag} was installed from authenticated local evidence.",
         current_version=tag,
         current_sha=commit,
-        current_release_date="Imported authenticated release",
+        current_release_date=installed_at,
         checked_at=_now(),
         last_result=f"{tag} was installed from a complete authenticated offline bundle.",
     )
@@ -775,7 +819,7 @@ def _validate_offline_bundle(
     checksum: Path,
     provenance: Path,
     tag: str,
-) -> tuple[Path, tuple[Path, ...], Path]:
+) -> tuple[Path, tuple[Path, ...], Path, str]:
     root = bundle_root.resolve()
     if bundle_root.is_symlink() or not root.is_dir():
         raise SoftwareUpdateError("offline bundle root must be a local directory")
@@ -783,14 +827,6 @@ def _validate_offline_bundle(
     images = root / "images"
     if wheelhouse.is_symlink() or not wheelhouse.is_dir():
         raise SoftwareUpdateError("offline bundle wheelhouse is missing")
-    wheels = tuple(wheelhouse.iterdir())
-    if not wheels or any(item.is_symlink() or not item.is_file() for item in wheels):
-        raise SoftwareUpdateError("offline bundle wheelhouse is incomplete or unsafe")
-    image_archives = tuple(sorted(images.glob("*.tar"))) if images.is_dir() else ()
-    if not image_archives or any(
-        item.is_symlink() or not item.is_file() for item in image_archives
-    ):
-        raise SoftwareUpdateError("offline bundle OCI image archives are missing or unsafe")
     expected = root / f"tangleark-{tag}.tar.gz"
     if archive.resolve() != expected.resolve() or archive.is_symlink():
         raise SoftwareUpdateError("release archive must be the exact offline bundle member")
@@ -803,7 +839,118 @@ def _validate_offline_bundle(
     tag_bundle = root / "signed-tag.bundle"
     if tag_bundle.is_symlink() or not tag_bundle.is_file():
         raise SoftwareUpdateError("offline bundle signed tag evidence is missing")
-    return wheelhouse, image_archives, tag_bundle
+    manifest_path = root / "offline-bundle.manifest.json"
+    try:
+        manifest_bytes = manifest_path.read_bytes()
+        manifest = json.loads(manifest_bytes)
+    except (OSError, json.JSONDecodeError) as error:
+        raise SoftwareUpdateError("offline bundle manifest cannot be read") from error
+    if (
+        not isinstance(manifest, dict)
+        or set(manifest) != {"schema", "tag", "architecture", "files"}
+        or manifest.get("schema") != "tangleark.offline-update-bundle/1"
+        or manifest.get("tag") != tag
+        or manifest.get("architecture") != "amd64"
+        or not isinstance(manifest.get("files"), list)
+    ):
+        raise SoftwareUpdateError("offline bundle manifest schema is invalid")
+    if platform.machine().lower() not in {"x86_64", "amd64"}:
+        raise SoftwareUpdateError("this offline-update bundle requires an x86_64/amd64 host")
+    declared: dict[str, dict[str, Any]] = {}
+    for entry in manifest["files"]:
+        if (
+            not isinstance(entry, dict)
+            or set(entry) - {"path", "sha256", "size", "role", "identity"}
+            or set(entry) < {"path", "sha256", "size", "role"}
+            or not isinstance(entry.get("path"), str)
+            or not re.fullmatch(
+                r"(?:wheels|images)/[A-Za-z0-9._+-]+|"
+                r"tangleark-v[^/]+(?:\.tar\.gz(?:\.sha256)?|\.provenance\.json)",
+                entry["path"],
+            )
+            or not _SHA256.fullmatch(str(entry.get("sha256", "")))
+            or not isinstance(entry.get("size"), int)
+            or entry["size"] < 1
+            or entry.get("role") not in {"archive", "checksum", "provenance", "wheel", "image"}
+            or entry["path"] in declared
+        ):
+            raise SoftwareUpdateError("offline bundle manifest entry is invalid")
+        relative = entry["path"]
+        expected_role = (
+            "wheel"
+            if relative.startswith("wheels/")
+            else "image"
+            if relative.startswith("images/")
+            else {
+                expected.name: "archive",
+                expected_checksum.name: "checksum",
+                expected_provenance.name: "provenance",
+            }.get(relative)
+        )
+        if entry["role"] != expected_role or (entry["role"] == "image") != isinstance(
+            entry.get("identity"), str
+        ):
+            raise SoftwareUpdateError("offline bundle manifest role is invalid")
+        declared[entry["path"]] = entry
+    actual = {
+        str(path.relative_to(root))
+        for path in root.rglob("*")
+        if path.is_file() and path.name not in {"signed-tag.bundle", "offline-bundle.manifest.json"}
+    }
+    if actual != set(declared):
+        raise SoftwareUpdateError("offline bundle manifest is incomplete or contains extras")
+    for relative, entry in declared.items():
+        path = root / relative
+        if path.is_symlink() or not path.is_file():
+            raise SoftwareUpdateError("offline bundle contains an unsafe payload path")
+        if path.stat().st_size != entry["size"] or _sha256(path) != entry["sha256"]:
+            raise SoftwareUpdateError("offline bundle payload changed after manifest creation")
+    expected_roles = {
+        expected.name: "archive",
+        expected_checksum.name: "checksum",
+        expected_provenance.name: "provenance",
+    }
+    if any(declared.get(path, {}).get("role") != role for path, role in expected_roles.items()):
+        raise SoftwareUpdateError("offline bundle release evidence roles are incomplete")
+    wheels = tuple(sorted(wheelhouse.iterdir()))
+    if not wheels or any(
+        declared[str(path.relative_to(root))]["role"] != "wheel" for path in wheels
+    ):
+        raise SoftwareUpdateError("offline bundle wheelhouse is incomplete")
+    lock = _archive_member_bytes(archive, f"tangleark-{tag}/uv.lock", _MAX_ARCHIVE).decode()
+    if any(_sha256(path) not in lock for path in wheels):
+        raise SoftwareUpdateError("offline wheel is not hash-bound by the signed uv.lock")
+    image_archives = tuple(sorted(images.glob("*.tar"))) if images.is_dir() else ()
+    required_images = set(_required_oci_images(archive, tag))
+    declared_images = {
+        str(entry.get("identity")) for entry in declared.values() if entry.get("role") == "image"
+    }
+    if (
+        not image_archives
+        or declared_images != required_images
+        or {relative for relative, entry in declared.items() if entry.get("role") == "image"}
+        != {str(path.relative_to(root)) for path in image_archives}
+        or any(declared[str(path.relative_to(root))]["role"] != "image" for path in image_archives)
+    ):
+        raise SoftwareUpdateError("offline bundle OCI payloads are incomplete")
+    return wheelhouse, image_archives, tag_bundle, hashlib.sha256(manifest_bytes).hexdigest()
+
+
+def _archive_member_bytes(archive: Path, member_name: str, limit: int) -> bytes:
+    try:
+        with tarfile.open(archive, "r:gz") as bundle:
+            member = bundle.getmember(member_name)
+            if not member.isfile() or member.size > limit:
+                raise SoftwareUpdateError("signed release member is invalid")
+            stream = bundle.extractfile(member)
+            if stream is None:
+                raise SoftwareUpdateError("signed release member is missing")
+            data = stream.read(limit + 1)
+    except (KeyError, OSError, tarfile.TarError) as error:
+        raise SoftwareUpdateError("signed release member cannot be read") from error
+    if len(data) > limit:
+        raise SoftwareUpdateError("signed release member exceeded its safe limit")
+    return data
 
 
 def _required_oci_images(archive: Path, tag: str) -> tuple[str, ...]:
@@ -889,7 +1036,7 @@ def _rollback_local_release_locked(
     if trust_key is None:
         raise SoftwareUpdateError("release signing key is required for rollback")
     try:
-        tag, commit = rollback_archive_release(
+        tag, commit, installed_at = rollback_archive_release(
             release_root, trust_key, set(_DEFAULT_SIGNERS)
         )
     except (OSError, UpgradeError) as error:
@@ -912,14 +1059,10 @@ def _rollback_local_release_locked(
         message=f"Authenticated rollback restored {tag}.",
         current_version=tag,
         current_sha=commit,
+        current_release_date=installed_at,
         checked_at=_now(),
         rollback=f"{tag} ({commit}) is now active.",
         last_result=f"Authenticated rollback restored {tag}.",
-    )
-    _atomic_write(
-        status_root / "software-update-status.json",
-        (json.dumps(asdict(status), sort_keys=True) + "\n").encode(),
-        mode=0o600,
     )
     _atomic_write(
         status_root / "software-update-status.json",
@@ -963,7 +1106,10 @@ def _read_boolean(path: Path, key: str, default: bool) -> bool:
 
 
 def _read_status(
-    path: Path, current_version: str, current_commit: str = ""
+    path: Path,
+    current_version: str,
+    current_commit: str = "",
+    current_release_date: str = "Unknown",
 ) -> SoftwareUpdateStatus:
     try:
         value = json.loads(path.read_text(encoding="utf-8"))
@@ -974,11 +1120,13 @@ def _read_status(
         status = SoftwareUpdateStatus(**value)
         status.current_version = current_version
         status.current_sha = current_commit or status.current_sha
+        status.current_release_date = current_release_date
         return status
     except FileNotFoundError:
         return SoftwareUpdateStatus(
             current_version=current_version,
             current_sha=current_commit or "Unknown",
+            current_release_date=current_release_date,
         )
     except (OSError, TypeError, ValueError, json.JSONDecodeError):
         return SoftwareUpdateStatus(
@@ -986,6 +1134,7 @@ def _read_status(
             message="Saved software update status could not be read.",
             current_version=current_version,
             current_sha=current_commit or "Unknown",
+            current_release_date=current_release_date,
             error="invalid saved status",
         )
 

@@ -231,9 +231,13 @@ def build_parser() -> argparse.ArgumentParser:
     helper_parser.add_argument("--release-root", type=Path, required=True)
     helper_parser.add_argument("--current-version", required=True)
     helper_parser.add_argument("--current-commit", required=True)
+    helper_parser.add_argument("--current-installed-at", required=True)
     helper_parser.add_argument("--trust-key", type=Path, required=True)
     helper_parser.add_argument("--config-path", type=Path, required=True)
-    import_parser = subcommands.add_parser("software-update-import")
+    import_parser = subcommands.add_parser(
+        "software-update-import",
+        help="import an authenticated amd64/x86_64 offline-update bundle",
+    )
     import_parser.add_argument("--project-root", type=Path, required=True)
     import_parser.add_argument("--status-root", type=Path, required=True)
     import_parser.add_argument("--release-root", type=Path, required=True)
@@ -244,7 +248,14 @@ def build_parser() -> argparse.ArgumentParser:
     import_parser.add_argument("--trust-key", type=Path, required=True)
     import_parser.add_argument("--tag", required=True)
     import_parser.add_argument("--current-version", default=_installed_release_tag())
-    import_parser.add_argument("--bundle", type=Path, required=True)
+    import_parser.add_argument("--current-commit", required=True)
+    import_parser.add_argument("--current-installed-at", required=True)
+    import_parser.add_argument(
+        "--bundle",
+        type=Path,
+        required=True,
+        help="publisher bundle directory (v0.1 offline assets require amd64/x86_64)",
+    )
     rollback_parser = subcommands.add_parser("software-update-rollback")
     rollback_parser.add_argument("--project-root", type=Path, required=True)
     rollback_parser.add_argument("--status-root", type=Path, required=True)
@@ -406,6 +417,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         token = os.environ.get(args.token_env, "")
         manager_origin = os.environ.get("TANGLEARK_MANAGER_ORIGIN", args.manager_origin)
         try:
+            runtime_mode = os.environ.get("TANGLEARK_RUNTIME_MODE", "offline")
+            if runtime_mode not in {"online", "offline"}:
+                raise ManagerError("TANGLEARK_RUNTIME_MODE must be online or offline")
             reload_value = os.environ.get("TANGLEARK_MANAGER_RELOAD_COMMAND")
             reload_command = (
                 parse_reload_command(reload_value)
@@ -423,7 +437,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     archive_origin=args.archive_origin,
                     archive_host_header=args.archive_host_header,
                     manager_origin=manager_origin,
-                    offline_mode=args.offline,
+                    offline_mode=args.offline or runtime_mode == "offline",
                     deploy_root=args.deploy_root,
                     browser_manager_url=os.environ.get("TANGLEARK_BROWSER_MANAGER_URL") or None,
                     zimcheck_executable=args.zimcheck,
@@ -431,6 +445,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                     project_root=args.project_root,
                     release_tag=os.environ.get("TANGLEARK_RELEASE_TAG", _installed_release_tag()),
                     release_commit=os.environ.get("TANGLEARK_RELEASE_COMMIT", ""),
+                    release_installed_at=os.environ.get(
+                        "TANGLEARK_RELEASE_INSTALLED_AT", "Unknown"
+                    ),
                 ),
                 host=args.host,
                 port=args.port,
@@ -448,6 +465,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 release_root=args.release_root,
                 current_version=args.current_version,
                 current_commit=args.current_commit,
+                current_installed_at=args.current_installed_at,
                 trust_key=args.trust_key,
                 config_path=args.config_path,
             )
@@ -469,6 +487,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 trust_key=args.trust_key,
                 tag=args.tag,
                 current_version=args.current_version,
+                current_commit=args.current_commit,
+                current_installed_at=args.current_installed_at,
                 bundle_root=args.bundle,
             )
         except (SoftwareUpdateError, OSError) as error:

@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import ipaddress
+import json
 import os
 import platform
 import re
@@ -16,6 +17,7 @@ import subprocess
 import sys
 import unicodedata
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
@@ -29,7 +31,8 @@ class SetupError(RuntimeError):
 _HOSTNAME = re.compile(r"^(?:localhost|[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?)$")
 _ZIMCHECK_VERSION = re.compile(r"(?<!\S)zim-tools\s+3\.8\.0(?=\s|$)")
 _FIXTURE_SHA256 = "a36bd6cbca9227b8f2428aa542b0c3f5e5c919d797d0bdcd346287a4bbe70b4c"
-_RELEASE_COMPOSE_SHA256 = "916f09fd8b0b08499f3017903a3653e2a83add9139ca64f8313b06c9d9f39c90"
+_RELEASE_COMPOSE_SHA256 = "cf64e59f7acf3c160071d57f3aa669cdde38da3dbb19a95fd1c0775aa4e47486"
+_COMPOSE_PROJECT = re.compile(r"^[a-z0-9][a-z0-9_-]{0,62}$")
 
 
 @dataclass(frozen=True)
@@ -136,6 +139,9 @@ def configure(plan: SetupPlan, *, hostname: str = "localhost") -> Path:
     plan.status_root.mkdir(parents=True, exist_ok=True)
     env_path = deploy_root / ".env"
     default_runtime_mode = "offline" if env_path.exists() else "online"
+    default_compose_project = (
+        "tangleark" if env_path.exists() else f"tangleark-{secrets.token_hex(6)}"
+    )
     previous = _read_env(env_path)
     manager_token = previous.get("TANGLEARK_MANAGER_TOKEN") or secrets.token_urlsafe(32)
     resolved_compose = shlex.join(plan.compose_command or (plan.docker, "compose"))
@@ -153,15 +159,24 @@ def configure(plan: SetupPlan, *, hostname: str = "localhost") -> Path:
         "TANGLEARK_STAGING_PATH": str(plan.staging_root),
         "TANGLEARK_STATUS_PATH": str(plan.status_root),
         "TANGLEARK_COMPOSE_COMMAND": configured_compose,
+        # Existing installations used Compose's historical `tangleark`
+        # identity.  Preserve it during migration; fresh installations get a
+        # collision-resistant identity that remains external to release slots.
+        "TANGLEARK_COMPOSE_PROJECT": previous.get(
+            "TANGLEARK_COMPOSE_PROJECT", default_compose_project
+        ),
         # This operator-owned installation value is the authority used by both
         # the manager and the restart-independent updater.  Absence is Online
         # only for a freshly generated file; readers otherwise fail closed.
-        "TANGLEARK_RUNTIME_MODE": previous.get(
-            "TANGLEARK_RUNTIME_MODE", default_runtime_mode
+        "TANGLEARK_RUNTIME_MODE": previous.get("TANGLEARK_RUNTIME_MODE", default_runtime_mode),
+        "TANGLEARK_RELEASE_INSTALLED_AT": previous.get(
+            "TANGLEARK_RELEASE_INSTALLED_AT", datetime.now(UTC).isoformat()
         ),
     }
     if values["TANGLEARK_RUNTIME_MODE"] not in {"online", "offline"}:
         raise SetupError("TANGLEARK_RUNTIME_MODE must be online or offline")
+    if not _COMPOSE_PROJECT.fullmatch(values["TANGLEARK_COMPOSE_PROJECT"]):
+        raise SetupError("TANGLEARK_COMPOSE_PROJECT is invalid")
     for optional in (
         "TANGLEARK_BROWSER_MANAGER_URL",
         "TANGLEARK_MANAGER_ORIGIN",
@@ -205,6 +220,9 @@ def start(plan: SetupPlan) -> None:
     compose = compose_invocation(
         plan.project_root, plan.compose_command or (plan.docker, "compose")
     )
+    _assert_compose_identity_available(
+        plan.project_root, plan.compose_command or (plan.docker, "compose")
+    )
     _run([*compose, "config", "--quiet"], cwd=deploy)
     _run([*compose, "pull"], cwd=deploy)
     _run([*compose, "up", "-d", "--wait", "--pull", "never"], cwd=deploy)
@@ -240,6 +258,7 @@ def install_manager_service(
     python_executable: Path | None = None,
     release_commit: str | None = None,
     release_tag: str | None = None,
+    release_installed_at: str | None = None,
     config_path: Path | None = None,
 ) -> Path:
     """Atomically install a hardened user service for the loopback-only manager."""
@@ -256,7 +275,7 @@ def install_manager_service(
     env_path = (config_path or root / "deploy" / ".env").resolve()
     if _read_regular_optional(env_path) is None:
         raise SetupError("deploy/.env is missing; configure the deployment first")
-    environment = _read_env(env_path)
+    environment = _ensure_deployment_authorities(env_path)
     runtime_mode = environment.get("TANGLEARK_RUNTIME_MODE", "offline")
     if runtime_mode not in {"online", "offline"}:
         raise SetupError("deploy/.env must define TANGLEARK_RUNTIME_MODE as online or offline")
@@ -315,6 +334,8 @@ def install_manager_service(
     )
     if release_tag:
         release_line += f"Environment=TANGLEARK_RELEASE_TAG={release_tag}\n"
+    installed_at = release_installed_at or environment["TANGLEARK_RELEASE_INSTALLED_AT"]
+    release_line += f"Environment=TANGLEARK_RELEASE_INSTALLED_AT={installed_at}\n"
     content = f"""[Unit]
 Description=TangleArk authenticated library manager
 After=network.target
@@ -346,6 +367,7 @@ WantedBy=default.target
         unit_root=service_path.parent,
         config_path=env_path,
         runtime_mode=runtime_mode,
+        current_installed_at=installed_at,
     )
     return service_path
 
@@ -366,6 +388,7 @@ def _install_software_update_units(
     unit_root: Path,
     config_path: Path,
     runtime_mode: str,
+    current_installed_at: str,
 ) -> None:
     """Install a separate restart-independent updater service and timer."""
     software_root = plan.status_root.parent / "software"
@@ -397,6 +420,8 @@ def _install_software_update_units(
         release_tag,
         "--current-commit",
         release_commit,
+        "--current-installed-at",
+        current_installed_at,
         "--trust-key",
         str(trust_key),
         "--config-path",
@@ -492,6 +517,36 @@ def atomic_write(destination: Path, data: bytes, *, mode: int = 0o600) -> None:
         os.close(directory)
 
 
+def _ensure_deployment_authorities(env_path: Path) -> dict[str, str]:
+    """Persist fail-closed migration defaults before any service uses them."""
+    environment = _read_env(env_path)
+    changed = False
+    if "TANGLEARK_RUNTIME_MODE" not in environment:
+        environment["TANGLEARK_RUNTIME_MODE"] = "offline"
+        changed = True
+    if "TANGLEARK_COMPOSE_PROJECT" not in environment:
+        environment["TANGLEARK_COMPOSE_PROJECT"] = "tangleark"
+        changed = True
+    if "TANGLEARK_RELEASE_INSTALLED_AT" not in environment:
+        environment["TANGLEARK_RELEASE_INSTALLED_AT"] = datetime.now(UTC).isoformat()
+        changed = True
+    if environment["TANGLEARK_RUNTIME_MODE"] not in {"online", "offline"}:
+        raise SetupError("TANGLEARK_RUNTIME_MODE must be online or offline")
+    if not _COMPOSE_PROJECT.fullmatch(environment["TANGLEARK_COMPOSE_PROJECT"]):
+        raise SetupError("TANGLEARK_COMPOSE_PROJECT is invalid")
+    if not environment["TANGLEARK_RELEASE_INSTALLED_AT"]:
+        raise SetupError("TANGLEARK_RELEASE_INSTALLED_AT is invalid")
+    if changed:
+        atomic_write(
+            env_path,
+            "".join(
+                f"{key}={_env_value(value)}\n" for key, value in sorted(environment.items())
+            ).encode(),
+            mode=0o600,
+        )
+    return environment
+
+
 def compose_invocation(
     project_root: Path, prefix: tuple[str, ...], *, env_path: Path | None = None
 ) -> tuple[str, ...]:
@@ -506,8 +561,14 @@ def compose_invocation(
         raise SetupError("deploy directory must not be a symlink")
     _require_reviewed_compose(root, compose_file)
     _reject_compose_injection(prefix)
+    environment = _ensure_deployment_authorities(env_file)
+    project_name = environment.get("TANGLEARK_COMPOSE_PROJECT")
+    if not isinstance(project_name, str) or not _COMPOSE_PROJECT.fullmatch(project_name):
+        raise SetupError("deploy/.env has no valid durable Compose project identity")
     return (
         *prefix,
+        "--project-name",
+        project_name,
         "--env-file",
         str(env_file.resolve()),
         "--file",
@@ -515,6 +576,58 @@ def compose_invocation(
         "--project-directory",
         str(deploy.resolve()),
     )
+
+
+def _assert_compose_identity_available(
+    project_root: Path,
+    prefix: tuple[str, ...],
+    *,
+    env_path: Path | None = None,
+    allowed_config_paths: set[Path] | None = None,
+) -> None:
+    """Reject a durable Compose identity already owned by another config."""
+    selected_env = (env_path or project_root / "deploy" / ".env").resolve()
+    environment = _ensure_deployment_authorities(selected_env)
+    identity = environment.get("TANGLEARK_COMPOSE_PROJECT")
+    if not isinstance(identity, str) or not _COMPOSE_PROJECT.fullmatch(identity):
+        raise SetupError("deploy/.env has no valid durable Compose project identity")
+    _reject_compose_injection(prefix)
+    try:
+        result = subprocess.run(
+            [*prefix, "ls", "--all", "--format", "json"],
+            cwd=project_root,
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        projects = json.loads(result.stdout or "[]")
+    except (
+        OSError,
+        subprocess.CalledProcessError,
+        subprocess.TimeoutExpired,
+        json.JSONDecodeError,
+    ) as error:
+        raise SetupError("could not preflight durable Compose project identity") from error
+    if not isinstance(projects, list):
+        raise SetupError("Docker Compose project inventory is invalid")
+    expected = (project_root / "deploy" / "compose.yaml").resolve()
+    allowed = {path.resolve() for path in (allowed_config_paths or {expected})}
+    if expected not in allowed:
+        raise SetupError("active Compose config is outside the installation allowlist")
+    for project in projects:
+        if not isinstance(project, dict) or project.get("Name") != identity:
+            continue
+        configs = project.get("ConfigFiles", "")
+        configured = (
+            {Path(item.strip()).resolve() for item in configs.split(",") if item.strip()}
+            if isinstance(configs, str)
+            else set()
+        )
+        if not configured or not configured.issubset(allowed):
+            raise SetupError(
+                f"Compose project identity {identity!r} belongs to another installation"
+            )
 
 
 def _validated_bind(address: str, *, dangerous_bind_override: bool) -> str:

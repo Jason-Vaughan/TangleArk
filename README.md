@@ -98,13 +98,51 @@ both on fresh installs and after migration; choosing Off writes an explicit dura
 
 Offline import requires one self-contained directory: the exact release archive and checksum,
 provenance, `signed-tag.bundle`, a complete `wheels/` wheelhouse for the locked environment, and
-`images/*.tar` containing every digest-pinned OCI image named by the signed Compose file. The import
-authenticates the signed tag and exact archive, lets `uv` verify all locked wheel hashes with
-`--offline --no-index`, loads the OCI archives, and verifies every signed image digest before
+`images/*.tar` containing every digest-pinned OCI image named by the signed Compose file. Its exact
+manifest digest must appear once as `TangleArk-Offline-Manifest-SHA256` in the signed tag annotation.
+The amd64 wheelhouse includes and is network-isolation-tested against every supported CPython ABI,
+3.11 through 3.14.
+**Offline-update architecture:** the v0.1 offline-update asset is explicitly amd64/x86_64-only,
+and import rejects every other host architecture before loading an image. Ordinary online
+installation continues to support both x86_64 and arm64.
+
+### Coming soon
+
+Authenticated arm64 offline-update bundles are tracked in
+[GitHub issue #18](https://github.com/Jason-Vaughan/TangleArk/issues?q=is%3Aissue+18). Until that issue is
+closed in a release, arm64 operators must use the authenticated online update path.
+The release workflows reproducibly build this directory with
+`scripts/build-offline-update-bundle.sh`; the pre-tag workflow reports the digest that the release
+signer must put in the tag. The import authenticates that signed binding and exact archive, rejects
+missing/extra/changed files, lets `uv` verify all locked wheel hashes with
+`--offline --no-cache --no-index`, loads the OCI archives, and verifies every signed image digest before
 activation. It never pulls or uses a package cache. Ordinary import rejects replay, downgrade, and
 prerelease tags. A prior authenticated release is restored separately with
 `software-update-rollback`; the manager Settings page exposes the same explicit action when a
 durable last-known-good selection exists.
+
+One local command imports the publisher-produced directory (paths shown explicitly so no ambient
+repository, cache, or evidence is selected):
+
+```bash
+uv run tangleark software-update-import \
+  --bundle /media/tangleark-v0.1.2-offline \
+  --archive /media/tangleark-v0.1.2-offline/tangleark-v0.1.2.tar.gz \
+  --checksum /media/tangleark-v0.1.2-offline/tangleark-v0.1.2.tar.gz.sha256 \
+  --provenance /media/tangleark-v0.1.2-offline/tangleark-v0.1.2.provenance.json \
+  --source-repo /media/tangleark-v0.1.2-offline/signed-tag.bundle \
+  --trust-key /var/lib/tangleark/trust/release-signing-key.asc \
+  --tag v0.1.2 --project-root /srv/tangleark/current \
+  --status-root /var/lib/tangleark/status --release-root /var/lib/tangleark/software \
+  --current-version v0.1.1 --current-commit FULL_40_CHARACTER_SHA \
+  --current-installed-at 2026-12-01T00:00:00+00:00
+```
+
+`TANGLEARK_COMPOSE_PROJECT` is also durable operator-owned configuration. Fresh installations get a
+collision-resistant project name; migration preserves the historical `tangleark` identity. Every
+setup, upgrade, recovery, rollback, and health path passes the exact name with `--project-name` and
+refuses an identity already owned by another Compose configuration, so installations cannot address
+each other's containers, networks, volumes, or environment.
 
 Release bundles are generated only from a tag that resolves to the current exact commit. The
 candidate flag is reserved for CI's pre-tag extracted-source smoke test and must not be used for a

@@ -1350,8 +1350,8 @@ def test_ci_pins_uv_and_keeps_authentication_distinct_from_integrity() -> None:
     json.dumps(provenance)
 
 
-def test_stable_tag_build_authenticates_and_attests_the_final_git_archive() -> None:
-    """The stable bundle is authenticated before build, provenance, and attestation."""
+def test_stable_tag_promotes_authenticates_and_attests_the_exact_candidate() -> None:
+    """The stable bundle promotes pre-tag bytes through authentication and attestation."""
     workflow = RELEASE_ATTESTATION.read_text(encoding="utf-8")
     assert 'tags: ["v*"]' in workflow
     assert "tags: [v0.1.0]" not in workflow
@@ -1379,7 +1379,8 @@ def test_stable_tag_build_authenticates_and_attests_the_final_git_archive() -> N
     assert '--tag "$GITHUB_REF_NAME"' in workflow
     assert '--expected-commit "$RELEASE_COMMIT"' in workflow
     assert '--trust "$TRUSTED_RELEASE_FINGERPRINT"' in workflow
-    assert './scripts/build-release-bundle.sh "$GITHUB_REF_NAME"' in workflow
+    assert "pre-tag-tangleark-$GITHUB_REF_NAME-$RELEASE_COMMIT" in workflow
+    assert "build-release-bundle.sh" not in workflow
     assert "scripts/release_hygiene.py provenance-emit" in workflow
     assert "scripts/release_hygiene.py provenance-verify" in workflow
     assert workflow.count("--require-authentication") == 2
@@ -1407,7 +1408,7 @@ def test_stable_tag_build_authenticates_and_attests_the_final_git_archive() -> N
     ):
         assert artifact in workflow
     assert "retention-days: 7" in workflow
-    assert "gh release" not in workflow
+    assert "gh release upload" in workflow
 
 
 def test_pre_tag_producer_binds_validated_inputs_to_public_main() -> None:
@@ -1508,7 +1509,49 @@ def test_pre_tag_producer_has_minimal_permissions_and_cannot_publish() -> None:
         "softprops/action-gh-release",
     ):
         assert forbidden not in lowered
+
+
+def test_final_release_promotes_exact_attested_candidate_without_rebuilding() -> None:
+    workflow = RELEASE_ATTESTATION.read_text(encoding="utf-8")
+    assert "pre-tag-tangleark-$GITHUB_REF_NAME-$RELEASE_COMMIT" in workflow
+    assert workflow.count("gh attestation verify") >= 2
+    assert "offline-manifest-digest.txt" in workflow
+    assert "gh release upload" in workflow
+    assert "--clobber" not in workflow
+    assert "--draft" in workflow
+    assert 'if [ "$initial_draft" = false ]' in workflow
+    assert 'test "$initial_draft" = true' in workflow
+    assert workflow.count('test "$(sort <<<"$existing")" = "$expected_names"') == 2
+    assert 'cmp "$offline/tangleark-$GITHUB_REF_NAME.tar.gz"' in workflow
+    assert 'cmp "$offline/tangleark-$GITHUB_REF_NAME.tar.gz.sha256"' in workflow
+    assert "tangleark-$GITHUB_REF_NAME-offline.tar.gz" in workflow
+    assert "build-release-bundle.sh" not in workflow
+    assert "build-offline-update-bundle.sh" not in workflow
     assert "persist-credentials: false" in workflow
+    assert "prove-offline-oci-bundle.sh" in workflow
+    assert "for version in 3.11 3.12 3.13 3.14" in workflow
+    assert 'sudo rm -rf "$project/.venv"' in workflow
+    assert 'test -f "$completed/$version"' in workflow
+    proof = (ROOT / "scripts/prove-offline-oci-bundle.sh").read_text(encoding="utf-8")
+    assert "--network none" in proof
+    assert '--volume "$temporary:$temporary"' in proof
+    assert '--volume "$source_root:$source_root:ro"' in proof
+    assert 'entry.get("role") == "image"' in proof
+    assert "compose up --detach --wait --pull never" in proof
+    assert "{{.State.Health.Status}}" in proof
+    builder = (ROOT / "scripts/build-offline-update-bundle.sh").read_text(encoding="utf-8")
+    assert "for python_version in 3.11 3.12 3.13 3.14" in builder
+    assert "--platform manylinux2014_x86_64" in builder
+
+
+def test_ci_requires_real_systemd_updater_confinement_proof() -> None:
+    workflow = CI.read_text(encoding="utf-8")
+    command = (
+        "sudo sh scripts/prove-updater-systemd-sandbox.sh --system "
+        '"$RUNNER_TEMP/updater-sandbox-proof"'
+    )
+    assert command in workflow
+    assert f"{command} || true" not in workflow
 
 
 def test_release_public_key_and_fingerprint_are_reviewable(tmp_path: Path) -> None:

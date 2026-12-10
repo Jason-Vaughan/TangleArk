@@ -60,6 +60,8 @@ def test_settings_explains_complete_software_update_and_rollback_status() -> Non
     ):
         assert phrase in manager_module._MANAGER_JS
     assert "/api/software-updates/rollback" in manager_module._MANAGER_JS
+    assert "softwareAutomatic.disabled=false" in manager_module._MANAGER_JS
+    assert "Offline mode overrides the saved Automatic" in manager_module._MANAGER_JS
 
 
 def test_browser_manager_config_requires_an_explicit_matching_secure_origin(tmp_path: Path) -> None:

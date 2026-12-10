@@ -46,6 +46,10 @@ jobs:
         if: matrix.python-version == '3.12'
         run: uv run --python "${{ matrix.python-version }}" ruff check .
 
+      - name: Prove updater systemd write confinement
+        if: matrix.python-version == '3.12'
+        run: sudo sh scripts/prove-updater-systemd-sandbox.sh --system "$RUNNER_TEMP/updater-sandbox-proof"
+
       - name: Test
         run: uv run --python "${{ matrix.python-version }}" pytest
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import stat
 import tarfile
 from pathlib import Path
@@ -75,6 +76,7 @@ def test_missing_preference_means_on_for_fresh_and_migrated_installations(tmp_pa
     )
     assert fresh.automatic is True
     assert migrated.automatic is True
+
 
 def test_manager_control_only_persists_request_and_offline_denies_trigger(tmp_path: Path) -> None:
     triggers: list[bool] = []
@@ -155,7 +157,13 @@ def test_helper_exits_immediately_after_recovery_with_target_arguments(
     status_root = tmp_path / "status"
     status_root.mkdir()
     monkeypatch.setattr(
-        upgrade_module, "recover_archive_upgrade", lambda _root, _initial: "v0.1.1"
+        upgrade_module,
+        "recover_archive_upgrade",
+        lambda _root, _initial: {
+            "version": "v0.1.1",
+            "commit": "2" * 40,
+            "installed_at": "2026-12-01T00:00:00+00:00",
+        },
     )
     monkeypatch.setattr(
         software_module,
@@ -174,6 +182,8 @@ def test_helper_exits_immediately_after_recovery_with_target_arguments(
     status = json.loads((status_root / "software-update-status.json").read_text())
     assert status["state"] == "rolled_back"
     assert status["current_version"] == "v0.1.1"
+    assert status["current_sha"] == "2" * 40
+    assert status["current_release_date"] == "2026-12-01T00:00:00+00:00"
 
 
 def test_helper_drains_request_written_while_processing(tmp_path: Path, monkeypatch) -> None:
@@ -379,12 +389,23 @@ def test_install_authenticates_checksum_provenance_tag_and_content(
 
 
 def test_authenticated_local_import_needs_no_network(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(software_module.platform, "machine", lambda: "x86_64")
     tag, commit = "v0.1.2", "3" * 40
     fingerprint = "FEA22F2ABAB00E7DB017556F139A02DEA33E9491"
     bundle_root = tmp_path / "bundle"
     bundle_root.mkdir()
     archive = bundle_root / f"tangleark-{tag}.tar.gz"
-    archive.write_bytes(b"offline release")
+    wheel_bytes = b"wheel"
+    wheel_sha = hashlib.sha256(wheel_bytes).hexdigest()
+    image = "example.invalid/runtime@sha256:" + "a" * 64
+    source = tmp_path / f"tangleark-{tag}"
+    (source / "deploy").mkdir(parents=True)
+    (source / "deploy/compose.yaml").write_text(
+        f"services:\n  app:\n    image: {image}\n", encoding="utf-8"
+    )
+    (source / "uv.lock").write_text(f"sha256:{wheel_sha}\n", encoding="utf-8")
+    with tarfile.open(archive, "w:gz") as release_bundle:
+        release_bundle.add(source, arcname=source.name)
     digest = hashlib.sha256(archive.read_bytes()).hexdigest()
     checksum = bundle_root / f"{archive.name}.sha256"
     checksum.write_text(f"{digest}  {archive.name}\n", encoding="utf-8")
@@ -409,11 +430,14 @@ def test_authenticated_local_import_needs_no_network(tmp_path: Path, monkeypatch
         ),
         encoding="utf-8",
     )
-    monkeypatch.setattr(
-        upgrade_module,
-        "authenticate_release_archive",
-        lambda *_args, **_kwargs: (commit, fingerprint),
-    )
+    events: list[str] = []
+
+    def authenticate(*_args, **kwargs):
+        assert re.fullmatch(r"[0-9a-f]{64}", kwargs["offline_manifest_sha256"])
+        events.append("authenticated")
+        return commit, fingerprint
+
+    monkeypatch.setattr(upgrade_module, "authenticate_release_archive", authenticate)
     activated: list[str] = []
     monkeypatch.setattr(
         upgrade_module,
@@ -425,10 +449,42 @@ def test_authenticated_local_import_needs_no_network(tmp_path: Path, monkeypatch
     source_repo = bundle_root / "signed-tag.bundle"
     source_repo.write_bytes(b"signed tag bundle")
     (bundle_root / "wheels").mkdir()
-    (bundle_root / "wheels/dependency.whl").write_bytes(b"wheel")
+    (bundle_root / "wheels/dependency.whl").write_bytes(wheel_bytes)
     (bundle_root / "images").mkdir()
     (bundle_root / "images/runtime.tar").write_bytes(b"oci")
-    monkeypatch.setattr(software_module, "_load_offline_images", lambda *_args: None)
+    roles = {
+        archive.name: ("archive", None),
+        checksum.name: ("checksum", None),
+        provenance.name: ("provenance", None),
+        "wheels/dependency.whl": ("wheel", None),
+        "images/runtime.tar": ("image", image),
+    }
+    files = []
+    for relative, (role, identity) in roles.items():
+        path = bundle_root / relative
+        entry = {
+            "path": relative,
+            "role": role,
+            "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+            "size": path.stat().st_size,
+        }
+        if identity is not None:
+            entry["identity"] = identity
+        files.append(entry)
+    (bundle_root / "offline-bundle.manifest.json").write_text(
+        json.dumps(
+            {
+                "schema": "tangleark.offline-update-bundle/1",
+                "tag": tag,
+                "architecture": "amd64",
+                "files": files,
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        software_module, "_load_offline_images", lambda *_args: events.append("images-loaded")
+    )
 
     import_local_release(
         project_root=tmp_path,
@@ -444,8 +500,16 @@ def test_authenticated_local_import_needs_no_network(tmp_path: Path, monkeypatch
     )
 
     assert activated == [commit]
+    assert events == ["authenticated", "images-loaded"]
     status = json.loads((tmp_path / "status/software-update-status.json").read_text())
     assert status["state"] == "installed"
+    monkeypatch.setattr(software_module.platform, "machine", lambda: "aarch64")
+    with pytest.raises(SoftwareUpdateError, match="requires an x86_64/amd64 host"):
+        software_module._validate_offline_bundle(bundle_root, archive, checksum, provenance, tag)
+    monkeypatch.setattr(software_module.platform, "machine", lambda: "x86_64")
+    (bundle_root / "wheels/extra.whl").write_bytes(b"extra")
+    with pytest.raises(SoftwareUpdateError, match="extras"):
+        software_module._validate_offline_bundle(bundle_root, archive, checksum, provenance, tag)
 
 
 def test_missing_or_invalid_runtime_mode_is_fail_closed_without_manager(
@@ -518,7 +582,7 @@ def test_oci_bundle_load_and_digest_inspection_use_local_subprocess_only(
     log = tmp_path / "commands.log"
     docker = tools / "docker"
     docker.write_text(
-        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$TANGLEARK_TEST_LOG\"\n",
+        '#!/bin/sh\nprintf \'%s\\n\' "$*" >> "$TANGLEARK_TEST_LOG"\n',
         encoding="utf-8",
     )
     docker.chmod(0o755)

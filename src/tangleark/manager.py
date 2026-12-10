@@ -88,6 +88,7 @@ class ManagerConfig:
     project_root: Path = Path(".")
     release_tag: str = "Unknown"
     release_commit: str = ""
+    release_installed_at: str = "Unknown"
 
 
 def parse_reload_command(value: str) -> tuple[str, ...]:
@@ -145,6 +146,7 @@ class ManagerState:
             offline=config.offline_mode,
             current_version=config.release_tag,
             current_commit=config.release_commit,
+            current_release_date=config.release_installed_at,
         )
         if recovered_interruption:
             self._publish_operation()
@@ -897,6 +899,9 @@ _MANAGER_HTML = """<!doctype html>
 <p id="software-status" class="notice">Connect to view software update status.</p>
 <button id="software-install" type="button" hidden>Install authenticated update</button>
 <button id="software-rollback" class="secondary" type="button" hidden>Restore authenticated previous release</button>
+<p class="meta">Offline-update bundles in v0.1 require amd64/x86_64. Online installation
+continues to support amd64 and arm64; authenticated arm64 offline bundles are coming soon
+(tracked in GitHub issue #18).</p>
 </section>
 </main></body></html>"""
 
@@ -975,14 +980,16 @@ function renderStatus(status){const running=status.operation.state==='running';c
   else if(!running&&lastCheckMessage)text=lastCheckMessage;
   operation.textContent=text}
 function renderSoftware(status){const update=status.software_update;softwareAutomatic.checked=update.automatic;
-  softwareAutomatic.disabled=update.offline;softwareCheck.disabled=update.offline;
+  softwareAutomatic.disabled=false;softwareCheck.disabled=update.offline;
   softwareStatus.textContent=`State: ${update.state}. ${update.message} `+
     `Current installed release: ${update.current_version} (${update.current_sha}). `+
     `Installed release date: ${update.current_release_date}. `+
     `Available version: ${update.available_version||'None'}. `+
     `Last checked: ${update.checked_at||'Not yet checked'}. Last result: ${update.last_result}`+
     (update.error?` Error: ${update.error}.`:'')+
-    (update.rollback?` Rollback outcome: ${update.rollback}`:'');softwareInstall.hidden=update.state!=='available';
+    (update.rollback?` Rollback outcome: ${update.rollback}`:'')+
+    (update.offline?` Offline mode overrides the saved Automatic ${update.automatic?'On':'Off'} preference; it remains editable.`:'');
+  softwareInstall.hidden=update.state!=='available';
   softwareRollback.hidden=!update.rollback_available;
   softwareInstall.disabled=update.offline}
 async function refresh(){try{const [catalog,status]=await Promise.all([api('/api/libraries'),api('/api/status')]);

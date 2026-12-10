@@ -56,6 +56,8 @@ def test_archive_success_uses_full_sha_slot_and_external_configuration(
         commit,
         release_root=release_root,
         evidence_bundle=evidence,
+        previous_commit="1" * 40,
+        previous_installed_at="2026-12-01T00:00:00+00:00",
     )
 
     assert result == release_root / "releases" / commit
@@ -125,6 +127,8 @@ def test_archive_upgrade_forced_health_failure_restores_previous_release(
             "v0.1.2",
             "3" * 40,
             release_root=tmp_path / "status" / "software-releases",
+            previous_commit="1" * 40,
+            previous_installed_at="2026-12-01T00:00:00+00:00",
         )
 
     assert unit.read_bytes() == b"old unit"
@@ -170,6 +174,23 @@ def test_interrupted_archive_transaction_recovers_prior_pointer_and_unit(
     bad_slot.mkdir()
     current = release_root / "current"
     current.symlink_to(bad_slot)
+    old_artifact = release_root / "artifacts" / old_slot.name
+    old_artifact.mkdir(parents=True)
+    old_archive = old_artifact / "release.tar.gz"
+    old_archive.write_bytes(b"authenticated old release")
+    (old_artifact / "signed-tag.bundle").write_bytes(b"signed tag")
+    (old_artifact / "release.json").write_text(
+        json.dumps(
+            {
+                "schema": "tangleark.authenticated-release/1",
+                "tag": "v0.1.1",
+                "commit": old_slot.name,
+                "archive_sha256": hashlib.sha256(old_archive.read_bytes()).hexdigest(),
+                "installed_at": "2026-12-01T00:00:00+00:00",
+            }
+        ),
+        encoding="utf-8",
+    )
     journal = release_root / "transaction.json"
     journal.write_text(
         json.dumps(
@@ -187,6 +208,8 @@ def test_interrupted_archive_transaction_recovers_prior_pointer_and_unit(
                 "timer_enabled": True,
                 "timer_active": False,
                 "previous_version": "v0.1.1",
+                "previous_commit": "1" * 40,
+                "previous_installed_at": "2026-12-01T00:00:00+00:00",
             }
         ),
         encoding="utf-8",
@@ -234,7 +257,11 @@ def test_interrupted_archive_transaction_recovers_prior_pointer_and_unit(
     assert unit.with_name("tangleark-software-update.timer").read_bytes() == b"old timer"
     assert restored_timer == [(True, False)]
     assert deployments == [old_slot]
-    assert recovered == "v0.1.1"
+    assert recovered == {
+        "version": "v0.1.1",
+        "commit": "1" * 40,
+        "installed_at": "2026-12-01T00:00:00+00:00",
+    }
     assert not journal.exists()
     assert not bad_slot.exists()
 
@@ -344,9 +371,11 @@ def test_explicit_rollback_reauthenticates_lkg_and_swaps_durable_selection(
         (artifact / "release.json").write_text(
             json.dumps(
                 {
+                    "schema": "tangleark.authenticated-release/1",
                     "tag": tag,
                     "commit": commit,
                     "archive_sha256": hashlib.sha256(archive.read_bytes()).hexdigest(),
+                    "installed_at": "2026-12-01T00:00:00+00:00",
                 }
             ),
             encoding="utf-8",
@@ -372,11 +401,15 @@ def test_explicit_rollback_reauthenticates_lkg_and_swaps_durable_selection(
     monkeypatch.setattr(upgrade_impl, "_deploy", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(upgrade_impl, "_health_check_release", lambda *_args, **_kwargs: None)
 
-    tag, commit = upgrade_impl.rollback_archive_release(
+    tag, commit, installed_at = upgrade_impl.rollback_archive_release(
         root, tmp_path / "trust.asc", {"A1B2C3"}
     )
 
-    assert (tag, commit) == ("v0.1.2", previous_commit)
+    assert (tag, commit, installed_at) == (
+        "v0.1.2",
+        previous_commit,
+        "2026-12-01T00:00:00+00:00",
+    )
     assert authenticated == ["v0.1.2"]
     assert (root / "current").resolve() == previous_slot
     next_lkg = json.loads((root / "last-known-good.json").read_text(encoding="utf-8"))
@@ -403,8 +436,7 @@ def test_offline_deploy_uses_only_bundle_wheelhouse_and_forbids_pull(
     for name in ("docker", "uv", "systemctl"):
         tool = tools / name
         tool.write_text(
-            "#!/bin/sh\nprintf '%s\\n' \"$(basename \"$0\") $*\" "
-            '>> "$TANGLEARK_TEST_COMMAND_LOG"\n',
+            '#!/bin/sh\nprintf \'%s\\n\' "$(basename "$0") $*" >> "$TANGLEARK_TEST_COMMAND_LOG"\n',
             encoding="utf-8",
         )
         tool.chmod(0o755)
@@ -424,7 +456,8 @@ def test_offline_deploy_uses_only_bundle_wheelhouse_and_forbids_pull(
 
     commands = log.read_text(encoding="utf-8")
     assert (
-        f"uv sync --locked --offline --no-index --find-links {wheelhouse.resolve()}" in commands
+        f"uv sync --locked --offline --no-cache --no-index --find-links {wheelhouse.resolve()}"
+        in commands
     )
     assert "docker compose" in commands
     assert " pull" not in commands
@@ -477,6 +510,8 @@ def test_timer_query_dbus_failure_aborts_before_journal_or_switch(
             "v0.1.2",
             "6" * 40,
             release_root=release_root,
+            previous_commit="1" * 40,
+            previous_installed_at="2026-12-01T00:00:00+00:00",
         )
 
     assert not (release_root / "transaction.json").exists()
@@ -496,6 +531,9 @@ def test_offline_recovery_deploy_never_syncs_or_pulls(
     env.write_text("TANGLEARK_PORT=8080\n", encoding="utf-8")
     observed: list[list[str]] = []
     monkeypatch.setattr(upgrade_impl, "compose_invocation", lambda _root, prefix: prefix)
+    monkeypatch.setattr(
+        upgrade_impl, "_assert_compose_identity_available", lambda *_args, **_kwargs: None
+    )
     monkeypatch.setattr(upgrade_impl, "_manager_unit_installed", lambda: False)
     monkeypatch.setattr(upgrade_impl, "_run", lambda arguments, *, cwd: observed.append(arguments))
 
@@ -558,6 +596,9 @@ def _tools(monkeypatch, observed: list[tuple[list[str], Path]]) -> None:
     monkeypatch.setattr(upgrade_impl, "_snapshot_unit", lambda _path: None)
     monkeypatch.setattr(upgrade_impl, "user_systemd_unit", lambda: Path("/tmp/unit"))
     monkeypatch.setattr(upgrade_impl, "compose_invocation", lambda _root, prefix: prefix)
+    monkeypatch.setattr(
+        upgrade_impl, "_assert_compose_identity_available", lambda *_args, **_kwargs: None
+    )
     monkeypatch.setattr(
         upgrade_impl,
         "_run",
@@ -624,6 +665,9 @@ def test_failed_upgrade_redeploys_previous_exact_commit(tmp_path: Path, monkeypa
     monkeypatch.setattr(upgrade_impl, "user_systemd_unit", lambda: Path("/tmp/unit"))
     monkeypatch.setattr(upgrade_impl, "_restore_unit", lambda *_args: None)
     monkeypatch.setattr(upgrade_impl, "compose_invocation", lambda _root, prefix: prefix)
+    monkeypatch.setattr(
+        upgrade_impl, "_assert_compose_identity_available", lambda *_args, **_kwargs: None
+    )
     failed_once = False
 
     def run(argv: list[str], *, cwd: Path) -> None:

@@ -83,6 +83,16 @@ def test_header_and_offline_help_keep_the_mvp_contract_local() -> None:
     assert 'aria-controls="help-dialog"' in INDEX
     assert '<dialog class="help-dialog" id="help-dialog"' in INDEX
     assert "Available without internet" in INDEX
+    assert "Available now" in INDEX
+    assert "Coming soon" in INDEX
+    assert "These are planned capabilities, not controls or features in this release." in INDEX
+    for future_capability in (
+        "Library marketplace and additional libraries",
+        "Maps",
+        "ARK mode",
+        "Automatic software updates",
+    ):
+        assert future_capability in INDEX
     assert "Offline snapshots may be incomplete, outdated, or inaccurate." in INDEX
     for risk in ("medical", "navigation", "emergency", "legal", "safety-critical"):
         assert risk in INDEX
@@ -103,21 +113,48 @@ def test_header_and_offline_help_keep_the_mvp_contract_local() -> None:
 
 def test_help_keyboard_focus_and_responsive_header_contracts() -> None:
     """Keep dialog keyboard behavior and narrow header placement explicit."""
-    assert "helpDialog.showModal()" in _function_source("openHelp")
-    assert "helpTitle.focus()" in _function_source("openHelp")
-    assert "helpDialog.close()" in _function_source("closeHelp")
-    assert "helpButton.focus()" in _function_source("closeHelp")
+    opening = _function_source("openHelp")
+    assert "history.pushState" in opening
+    assert 'helpLocation("help-home")' in opening
+    assert "helpDialog.showModal()" in opening
+    assert "helpTitle.focus()" in opening
+    closing = _function_source("closeHelp")
+    assert "history.go(-depth)" in closing
+    assert "history.replaceState" in closing
+    assert "helpDialog.close()" in closing
+    assert "helpButton.focus()" in closing
     navigation = _function_source("navigateHelp")
     assert "event.preventDefault()" in navigation
-    assert "target.scrollIntoView" in navigation
-    assert "target.focus({ preventScroll: true })" in navigation
-    assert 'helpNav.addEventListener("click", navigateHelp)' in INDEX
+    assert "history.pushState" in navigation
+    assert "showHelpRoute(route)" in navigation
+    back = _function_source("backHelp")
+    assert "history.back()" in back
+    assert 'showHelpRoute("help-home", { restoreRoute: returnRoute })' in back
+    assert 'helpBack.addEventListener("click", backHelp)' in INDEX
+    assert 'helpDialog.addEventListener("click", navigateHelp)' in INDEX
+    assert "syncHelpFromLocation()" in INDEX
     assert 'if (event.key !== "Escape") return;' in INDEX
     assert 'helpDialog.addEventListener("close", () => helpButton.focus())' in INDEX
     assert '"library help theme"' in INDEX
     assert '"archive archive archive"' in INDEX
     assert '"settings settings settings"' in INDEX
     assert "grid-template-columns: minmax(0, 1fr) auto auto" in INDEX
+
+
+def test_automatic_software_update_help_is_truthful_and_has_no_fake_controls() -> None:
+    """Describe the planned policy without presenting it as shipped UI."""
+    section = INDEX.split('id="help-software-updates"', 1)[1].split("</section>", 1)[0]
+    assert "Coming soon:" in section
+    assert "not available in this release" in section
+    assert "will be <strong>On</strong> by default" in section
+    assert "<strong>Off</strong> in Settings" in section
+    assert "<strong>Check now</strong>" in section
+    assert "only an authenticated release" in section
+    assert "restore the last working release" in section
+    assert "never download Wikipedia or another library" in section
+    assert "<button" not in section
+    assert "<input" not in section
+    assert "<select" not in section
 
 
 def test_support_redaction_is_deterministic() -> None:
@@ -479,12 +516,22 @@ def test_help_and_settings_link_behavior_in_a_real_browser() -> None:
         settingsLink.click();
       };
       observeSettings();
+      const shellHistoryLength = history.length;
       document.querySelector("#help-button").click();
       document.body.dataset.helpOpen = String(document.querySelector("#help-dialog").open);
       document.body.dataset.focusOpen = document.activeElement.id;
+      document.body.dataset.helpLanding = String(
+        !document.querySelector("#help-home").hidden
+        && document.querySelector("#help-home h3").textContent === "Available now"
+      );
+      document.body.dataset.helpOpenHistory = String(
+        history.length === shellHistoryLength + 1 && window.location.hash === "#help-home"
+      );
+      document.querySelector('.help-nav a[href="#help-support"]').click();
       const supportForm = document.querySelector("#support-form");
       const supportDownload = document.querySelector("#support-download");
       const supportPreview = document.querySelector("#support-preview");
+      document.body.dataset.supportFocused = String(document.activeElement.id === "help-support");
       document.body.dataset.downloadGated = String(supportDownload.hidden);
       supportForm.elements.summary.value = "Search problem";
       supportForm.elements.actual.value = "No results appeared";
@@ -493,37 +540,66 @@ def test_help_and_settings_link_behavior_in_a_real_browser() -> None:
       supportForm.requestSubmit();
       document.body.dataset.previewVisible = String(!supportPreview.hidden);
       document.body.dataset.downloadConfirmed = String(!supportDownload.hidden);
-      document.querySelector("#help-dialog").dispatchEvent(
-        new KeyboardEvent("keydown", {key: "Escape", bubbles: true})
-      );
+      document.querySelector("#help-back").click();
       setTimeout(() => {
-        document.body.dataset.helpClosed = String(!document.querySelector("#help-dialog").open);
-        document.body.dataset.focusClosed = document.activeElement.id;
-        const result = document.createElement("a");
-        result.className = "result";
-        result.href = "/content/wikipedia_en_all_maxi_2026-11/History_test";
-        result.dataset.title = "History test";
-        document.querySelector("#search-results").append(result);
-        result.click();
-        document.body.dataset.readerEntered = String(document.body.dataset.view === "reader");
-        const readerHistoryLength = history.length;
-        document.querySelector("#help-button").click();
-        document.querySelector('.help-nav a[href="#help-safety"]').click();
-        document.body.dataset.helpHistoryStable = String(
-          history.length === readerHistoryLength && window.location.hash === ""
+        document.body.dataset.helpBackHome = String(
+          !document.querySelector("#help-home").hidden && window.location.hash === "#help-home"
         );
-        document.body.dataset.helpTargetFocused = String(
-          document.activeElement.id === "help-safety"
+        document.body.dataset.helpBackFocus = String(
+          document.activeElement.matches('.help-nav a[href="#help-support"]')
         );
-        document.querySelector("#help-close").click();
-        document.querySelector("#reader-back").click();
+        document.querySelector("#help-dialog").dispatchEvent(
+          new KeyboardEvent("keydown", {key: "Escape", bubbles: true})
+        );
         setTimeout(() => {
-          const url = new URL(window.location.href);
-          document.body.dataset.oneBackShell = String(
-            document.body.dataset.view !== "reader" && !url.searchParams.has("article")
+          document.body.dataset.helpClosed = String(!document.querySelector("#help-dialog").open);
+          document.body.dataset.focusClosed = document.activeElement.id;
+          const result = document.createElement("a");
+          result.className = "result";
+          result.href = "/content/wikipedia_en_all_maxi_2026-11/History_test";
+          result.dataset.title = "History test";
+          document.querySelector("#search-results").append(result);
+          result.click();
+          document.body.dataset.readerEntered = String(document.body.dataset.view === "reader");
+          const readerHistoryLength = history.length;
+          document.querySelector("#help-button").click();
+          const helpMenuHistoryLength = history.length;
+          document.querySelector('.help-nav a[href="#help-safety"]').click();
+          document.body.dataset.helpHistoryPushed = String(
+            history.length === helpMenuHistoryLength + 1
+            && window.location.hash === "#help-safety"
           );
+          document.body.dataset.helpTargetFocused = String(
+            document.activeElement.id === "help-safety"
+          );
+          document.querySelector("#help-back").click();
+          setTimeout(() => {
+            document.body.dataset.helpHistoryBack = String(
+              window.location.hash === "#help-home"
+              && !document.querySelector("#help-home").hidden
+            );
+            document.body.dataset.helpHistoryFocus = String(
+              document.activeElement.matches('.help-nav a[href="#help-safety"]')
+            );
+            document.querySelector("#help-close").click();
+            setTimeout(() => {
+              document.body.dataset.helpCloseReader = String(
+                !document.querySelector("#help-dialog").open
+                && document.body.dataset.view === "reader"
+                && new URL(window.location.href).searchParams.has("article")
+                && history.length >= readerHistoryLength
+              );
+              document.querySelector("#reader-back").click();
+              setTimeout(() => {
+                const url = new URL(window.location.href);
+                document.body.dataset.oneBackShell = String(
+                  document.body.dataset.view !== "reader" && !url.searchParams.has("article")
+                );
+              }, 50);
+            }, 50);
+          }, 50);
         }, 50);
-      }, 0);
+      }, 50);
     </script>"""
     instrumented = INDEX.replace("</body>", f"{probe}</body>").encode()
 
@@ -602,15 +678,121 @@ def test_help_and_settings_link_behavior_in_a_real_browser() -> None:
     assert 'data-settings-clicked="https://settings.example.test/"' in completed.stdout
     assert 'data-help-open="true"' in completed.stdout
     assert 'data-focus-open="help-title"' in completed.stdout
+    assert 'data-help-landing="true"' in completed.stdout
+    assert 'data-help-open-history="true"' in completed.stdout
+    assert 'data-support-focused="true"' in completed.stdout
     assert 'data-download-gated="true"' in completed.stdout
     assert 'data-preview-visible="true"' in completed.stdout
     assert 'data-download-confirmed="true"' in completed.stdout
+    assert 'data-help-back-home="true"' in completed.stdout
+    assert 'data-help-back-focus="true"' in completed.stdout
     assert 'data-help-closed="true"' in completed.stdout
     assert 'data-focus-closed="help-button"' in completed.stdout
     assert 'data-reader-entered="true"' in completed.stdout
-    assert 'data-help-history-stable="true"' in completed.stdout
+    assert 'data-help-history-pushed="true"' in completed.stdout
     assert 'data-help-target-focused="true"' in completed.stdout
+    assert 'data-help-history-back="true"' in completed.stdout
+    assert 'data-help-history-focus="true"' in completed.stdout
+    assert 'data-help-close-reader="true"' in completed.stdout
     assert 'data-one-back-shell="true"' in completed.stdout
+
+
+@pytest.mark.skipif(
+    _chrome() is None,
+    reason="Chrome/Chromium unavailable for Help deep-link proof",
+)
+def test_help_deep_link_and_back_work_from_the_offline_local_shell() -> None:
+    """Open a local Help subsection directly and return to its menu in place."""
+    probe = """<script>
+      const initialHistoryLength = history.length;
+      document.body.dataset.deepHelpOpen = String(document.querySelector("#help-dialog").open);
+      document.body.dataset.deepHelpFocused = document.activeElement.id;
+      document.body.dataset.deepHelpOnly = String(
+        !document.querySelector("#help-safety").hidden
+        && document.querySelector("#help-home").hidden
+        && !document.querySelector("#help-back").hidden
+      );
+      document.querySelector("#help-back").click();
+      setTimeout(() => {
+        document.body.dataset.deepHelpHome = String(
+          window.location.hash === "#help-home"
+          && !document.querySelector("#help-home").hidden
+          && document.querySelector("#help-safety").hidden
+        );
+        document.body.dataset.deepHelpFocusRestored = String(
+          document.activeElement.matches('.help-nav a[href="#help-safety"]')
+        );
+        document.body.dataset.deepHelpHistoryStable = String(
+          history.length === initialHistoryLength
+        );
+        document.querySelector("#help-close").click();
+        document.body.dataset.deepHelpClosed = String(
+          !document.querySelector("#help-dialog").open && window.location.hash === ""
+        );
+      }, 50);
+    </script>"""
+    instrumented = INDEX.replace("</body>", f"{probe}</body>").encode()
+
+    class DeepHelpHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            path = urlsplit(self.path).path
+            if path == "/":
+                _send(
+                    self,
+                    instrumented,
+                    "text/html; charset=utf-8",
+                    (
+                        "default-src 'self'; script-src 'self' 'unsafe-inline'; "
+                        "style-src 'self' 'unsafe-inline'; connect-src 'self'; "
+                        "frame-src 'self'; object-src 'none'; base-uri 'none'"
+                    ),
+                )
+            elif path == "/catalog/v2/entries":
+                _send(
+                    self,
+                    b"<?xml version='1.0'?><feed xmlns='http://www.w3.org/2005/Atom'/>",
+                    "application/atom+xml",
+                    "default-src 'none'",
+                )
+            elif path in ("/status/manager.json", "/status/update.json"):
+                self.send_response(404)
+                self.end_headers()
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+        def log_message(self, _format: str, *_args: object) -> None:
+            return
+
+    with _server(DeepHelpHandler) as server, tempfile.TemporaryDirectory() as profile:
+        completed = subprocess.run(
+            [
+                _chrome() or "",
+                "--headless=new",
+                "--disable-background-networking",
+                "--disable-component-update",
+                "--disable-default-apps",
+                "--disable-extensions",
+                "--disable-sync",
+                "--no-first-run",
+                f"--user-data-dir={profile}",
+                "--virtual-time-budget=1000",
+                "--dump-dom",
+                f"http://127.0.0.1:{server.server_port}/#help-safety",
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+
+    assert 'data-deep-help-open="true"' in completed.stdout
+    assert 'data-deep-help-focused="help-safety"' in completed.stdout
+    assert 'data-deep-help-only="true"' in completed.stdout
+    assert 'data-deep-help-home="true"' in completed.stdout
+    assert 'data-deep-help-focus-restored="true"' in completed.stdout
+    assert 'data-deep-help-history-stable="true"' in completed.stdout
+    assert 'data-deep-help-closed="true"' in completed.stdout
 
 
 @pytest.mark.skipif(

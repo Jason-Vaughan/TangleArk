@@ -117,8 +117,135 @@ def test_host_local_reset_revokes_revision_and_is_audited(tmp_path: Path) -> Non
 
     assert auth.public_state() == {"mode": "setup"}
     assert auth.authenticate(session.bearer) is None
-    assert "settings_password_reset" in audit.read_text(encoding="utf-8")
+    state_after_reset = path.read_bytes()
+    audit_after_reset = audit.read_bytes()
+    events = [json.loads(line)["event"] for line in audit.read_text(encoding="utf-8").splitlines()]
+    assert events == ["settings_password_reset_prepared", "settings_password_reset_committed"]
     assert ROOT_SECRET not in audit.read_text(encoding="utf-8")
+
+    # Re-entry after a crash following COMMIT is deterministic and does not
+    # manufacture a second reset transaction.
+    reset_settings_password(path, audit)
+    assert path.read_bytes() == state_after_reset
+    assert audit.read_bytes() == audit_after_reset
+
+
+def test_host_local_reset_audit_failure_preserves_state_and_session(tmp_path: Path) -> None:
+    path = tmp_path / "private" / "settings-auth.json"
+    blocked_audit_parent = tmp_path / "blocked-audit-parent"
+    blocked_audit_parent.write_text("not a directory", encoding="utf-8")
+    audit = blocked_audit_parent / "audit.jsonl"
+    initialize_fresh_auth(path)
+    auth = SettingsAuth(path, ROOT_SECRET)
+    session = auth.create_password(
+        "long enough password", "long enough password", legacy_access_code=None
+    )
+    prior_serialized = path.read_bytes()
+
+    with pytest.raises(AuthError, match="could not be audited"):
+        reset_settings_password(path, audit)
+
+    assert path.read_bytes() == prior_serialized
+    assert auth.public_state() == {"mode": "password"}
+    assert auth.authenticate(session.bearer) == session
+
+
+def test_host_local_reset_state_write_failure_leaves_prepare_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "private" / "settings-auth.json"
+    audit = tmp_path / "status" / "audit.jsonl"
+    initialize_fresh_auth(path)
+    auth = SettingsAuth(path, ROOT_SECRET)
+    session = auth.create_password(
+        "long enough password", "long enough password", legacy_access_code=None
+    )
+    prior_serialized = path.read_bytes()
+    real_atomic_write = auth_module._atomic_private_write
+
+    def interrupt_state_write(candidate: Path, data: bytes) -> None:
+        if candidate == path:
+            raise AuthError("simulated state interruption")
+        real_atomic_write(candidate, data)
+
+    monkeypatch.setattr(auth_module, "_atomic_private_write", interrupt_state_write)
+
+    with pytest.raises(AuthError, match="state interruption"):
+        reset_settings_password(path, audit)
+
+    assert path.read_bytes() == prior_serialized
+    assert auth.authenticate(session.bearer) == session
+    records = [json.loads(line) for line in audit.read_text(encoding="utf-8").splitlines()]
+    assert [record["event"] for record in records] == ["settings_password_reset_prepared"]
+
+
+def test_host_local_reset_repairs_partial_prepare_before_new_transaction(tmp_path: Path) -> None:
+    path = tmp_path / "private" / "settings-auth.json"
+    audit = tmp_path / "status" / "audit.jsonl"
+    initialize_fresh_auth(path)
+    auth = SettingsAuth(path, ROOT_SECRET)
+    auth.create_password("long enough password", "long enough password", legacy_access_code=None)
+    audit.parent.mkdir()
+    audit.write_bytes(b'{"event":"settings_password_reset_prepared","txid":"interrupted')
+
+    reset_settings_password(path, audit)
+
+    records = [json.loads(line) for line in audit.read_text(encoding="utf-8").splitlines()]
+    assert [record["event"] for record in records] == [
+        "settings_password_reset_prepared",
+        "settings_password_reset_committed",
+    ]
+    assert len({record["txid"] for record in records}) == 1
+
+
+def test_host_local_reset_commit_interruption_recovers_same_transaction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "private" / "settings-auth.json"
+    audit = tmp_path / "status" / "audit.jsonl"
+    initialize_fresh_auth(path)
+    auth = SettingsAuth(path, ROOT_SECRET)
+    session = auth.create_password(
+        "long enough password", "long enough password", legacy_access_code=None
+    )
+    real_append_audit = auth_module._append_audit
+    commit_interrupted = False
+
+    def interrupt_commit(candidate: Path, event: str, **details: object) -> None:
+        nonlocal commit_interrupted
+        if event == "settings_password_reset_committed" and not commit_interrupted:
+            commit_interrupted = True
+            raise AuthError("simulated commit interruption")
+        real_append_audit(candidate, event, **details)
+
+    monkeypatch.setattr(auth_module, "_append_audit", interrupt_commit)
+
+    with pytest.raises(AuthError, match="commit interruption"):
+        reset_settings_password(path, audit)
+
+    interrupted_state = path.read_bytes()
+    state = json.loads(interrupted_state)
+    txid = state["reset_audit"]["txid"]
+    assert auth.public_state() == {"mode": "setup"}
+    assert auth.authenticate(session.bearer) is None
+    assert [
+        json.loads(line)["event"] for line in audit.read_text(encoding="utf-8").splitlines()
+    ] == ["settings_password_reset_prepared"]
+
+    with audit.open("ab") as stream:
+        stream.write(b'{"event":"settings_password_reset_committed","txid":"interrupted')
+        stream.flush()
+        os.fsync(stream.fileno())
+
+    reset_settings_password(path, audit)
+
+    assert path.read_bytes() == interrupted_state
+    records = [json.loads(line) for line in audit.read_text(encoding="utf-8").splitlines()]
+    assert [record["event"] for record in records] == [
+        "settings_password_reset_prepared",
+        "settings_password_reset_committed",
+    ]
+    assert {record["txid"] for record in records} == {txid}
 
 
 def test_symlink_state_is_rejected(tmp_path: Path) -> None:

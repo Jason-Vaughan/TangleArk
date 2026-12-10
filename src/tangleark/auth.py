@@ -109,6 +109,8 @@ class SettingsAuth:
                     "password": self._password_record(password),
                     "updated_at": datetime.now(UTC).isoformat(),
                 }
+                if "reset_audit" in state:
+                    updated["reset_audit"] = state["reset_audit"]
                 self._write_state(updated)
         self._revoke_sessions()
         return self._new_session(revision)
@@ -294,16 +296,56 @@ def reset_settings_password(path: Path, audit_path: Path) -> None:
     auth = SettingsAuth(path, "reset-authority-placeholder-00000000")
     with auth._state_lock():
         state = auth._read_state()
+        prior_evidence = state.get("reset_audit")
+        if isinstance(prior_evidence, dict):
+            prepared, committed = _reset_audit_status(audit_path, prior_evidence)
+            if not prepared:
+                raise AuthError("Settings reset audit evidence cannot be reconciled")
+            if not committed:
+                _append_reset_commit(
+                    audit_path, prior_evidence, int(prior_evidence["prior_revision"]) + 1
+                )
+            if state["password"] is None:
+                return
+
+        txid = secrets.token_hex(16)
+        prepared_at = datetime.now(UTC).isoformat()
+        actor_uid = os.getuid()
+        prior_revision = int(state["revision"])
+        reset_evidence: dict[str, object] = {
+            "event": "settings_password_reset",
+            "txid": txid,
+            "prepared_at": prepared_at,
+            "actor_uid": actor_uid,
+            "prior_revision": prior_revision,
+        }
+        _append_audit(
+            audit_path,
+            "settings_password_reset_prepared",
+            txid=txid,
+            prepared_at=prepared_at,
+            actor_uid=actor_uid,
+            prior_revision=prior_revision,
+            target_revision=prior_revision + 1,
+        )
         auth._write_state(
             {
                 "schema": _SCHEMA,
-                "revision": int(state["revision"]) + 1,
+                "revision": prior_revision + 1,
                 "legacy_enabled": False,
                 "password": None,
                 "updated_at": datetime.now(UTC).isoformat(),
+                "reset_audit": reset_evidence,
             }
         )
-    _append_audit(audit_path, "settings_password_reset", actor_uid=os.getuid())
+        persisted = auth._read_state()
+        if (
+            persisted.get("reset_audit") != reset_evidence
+            or persisted.get("revision") != prior_revision + 1
+            or persisted.get("password") is not None
+        ):
+            raise AuthError("Settings reset state transaction could not be verified")
+        _append_reset_commit(audit_path, reset_evidence, prior_revision + 1)
 
 
 def _legacy_state() -> dict[str, object]:
@@ -314,7 +356,7 @@ def _validate_loaded_state(value: object) -> dict[str, Any]:
     required = {"schema", "revision", "legacy_enabled", "password", "updated_at"}
     if (
         not isinstance(value, dict)
-        or set(value) != required
+        or set(value) not in (required, required | {"reset_audit"})
         or value.get("schema") != _SCHEMA
         or isinstance(value.get("revision"), bool)
         or not isinstance(value.get("revision"), int)
@@ -327,6 +369,9 @@ def _validate_loaded_state(value: object) -> dict[str, Any]:
         datetime.fromisoformat(value["updated_at"])
     except ValueError as error:
         raise AuthError("Settings authentication state is invalid") from error
+    reset_audit = value.get("reset_audit")
+    if reset_audit is not None:
+        _validate_reset_audit(reset_audit, int(value["revision"]))
     password = value.get("password")
     if password is None:
         return value
@@ -347,6 +392,30 @@ def _validate_loaded_state(value: object) -> dict[str, Any]:
     if len(salt) != 16 or len(digest) != 32:
         raise AuthError("Settings authentication state is invalid")
     return value
+
+
+def _validate_reset_audit(value: object, revision: int) -> None:
+    if (
+        not isinstance(value, dict)
+        or set(value) != {"event", "txid", "prepared_at", "actor_uid", "prior_revision"}
+        or value.get("event") != "settings_password_reset"
+        or not isinstance(value.get("txid"), str)
+        or len(value["txid"]) != 32
+        or any(character not in "0123456789abcdef" for character in value["txid"])
+        or not isinstance(value.get("prepared_at"), str)
+        or isinstance(value.get("actor_uid"), bool)
+        or not isinstance(value.get("actor_uid"), int)
+        or value["actor_uid"] < 0
+        or isinstance(value.get("prior_revision"), bool)
+        or not isinstance(value.get("prior_revision"), int)
+        or value["prior_revision"] < 0
+        or revision < value["prior_revision"] + 1
+    ):
+        raise AuthError("Settings reset audit evidence is invalid")
+    try:
+        datetime.fromisoformat(value["prepared_at"])
+    except ValueError as error:
+        raise AuthError("Settings reset audit evidence is invalid") from error
 
 
 def _ensure_private_directory(path: Path) -> None:
@@ -403,22 +472,116 @@ def _fsync_directory(path: Path) -> None:
         os.close(directory)
 
 
+def _ensure_durable_directory(path: Path) -> None:
+    existing_ancestor = path
+    while not existing_ancestor.exists() and existing_ancestor != existing_ancestor.parent:
+        existing_ancestor = existing_ancestor.parent
+    path.mkdir(parents=True, exist_ok=True)
+    cursor = path
+    while True:
+        _fsync_directory(cursor)
+        if cursor == existing_ancestor:
+            break
+        cursor = cursor.parent
+
+
 def _append_audit(path: Path, event: str, **details: object) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
     record = {"at": datetime.now(UTC).isoformat(), "event": event, **details}
+    serialized = json.dumps(record, sort_keys=True).encode() + b"\n"
     try:
+        _ensure_durable_directory(path.parent)
         descriptor = os.open(
             path,
-            os.O_APPEND | os.O_CREAT | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0),
+            os.O_APPEND | os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0),
             0o600,
         )
         if not stat.S_ISREG(os.fstat(descriptor).st_mode):
             os.close(descriptor)
             raise AuthError("Settings reset audit must be a regular file")
-        os.fchmod(descriptor, 0o600)
-        with os.fdopen(descriptor, "a", encoding="utf-8") as stream:
-            stream.write(json.dumps(record, sort_keys=True) + "\n")
-            stream.flush()
-            os.fsync(stream.fileno())
+        try:
+            os.fchmod(descriptor, 0o600)
+            fcntl.flock(descriptor, fcntl.LOCK_EX)
+            _read_and_repair_audit(descriptor)
+            os.lseek(descriptor, 0, os.SEEK_END)
+            _write_descriptor(descriptor, serialized)
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+        _fsync_directory(path.parent)
     except OSError as error:
         raise AuthError("Settings reset could not be audited") from error
+
+
+def _append_reset_commit(path: Path, evidence: dict[str, object], revision: int) -> None:
+    _append_audit(
+        path,
+        "settings_password_reset_committed",
+        txid=evidence["txid"],
+        prepared_at=evidence["prepared_at"],
+        actor_uid=evidence["actor_uid"],
+        prior_revision=evidence["prior_revision"],
+        revision=revision,
+    )
+
+
+def _reset_audit_status(path: Path, evidence: dict[str, object]) -> tuple[bool, bool]:
+    try:
+        descriptor = os.open(path, os.O_RDWR | getattr(os, "O_NOFOLLOW", 0))
+    except FileNotFoundError:
+        return False, False
+    except OSError as error:
+        raise AuthError("Settings reset audit could not be reconciled") from error
+    try:
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode):
+            raise AuthError("Settings reset audit must be a regular file")
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        serialized = _read_and_repair_audit(descriptor)
+        records = [json.loads(line) for line in serialized.decode("utf-8").splitlines() if line]
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise AuthError("Settings reset audit could not be reconciled") from error
+    finally:
+        if descriptor >= 0:
+            os.close(descriptor)
+
+    txid = evidence["txid"]
+    prepared = False
+    committed = False
+    for record in records:
+        if not isinstance(record, dict) or record.get("txid") != txid:
+            continue
+        event = record.get("event")
+        if event == "settings_password_reset_prepared":
+            prepared = prepared or (
+                record.get("prepared_at") == evidence["prepared_at"]
+                and record.get("actor_uid") == evidence["actor_uid"]
+                and record.get("prior_revision") == evidence["prior_revision"]
+                and record.get("target_revision") == int(evidence["prior_revision"]) + 1
+            )
+        elif event == "settings_password_reset_committed":
+            committed = committed or (
+                record.get("prepared_at") == evidence["prepared_at"]
+                and record.get("actor_uid") == evidence["actor_uid"]
+                and record.get("prior_revision") == evidence["prior_revision"]
+                and record.get("revision") == int(evidence["prior_revision"]) + 1
+            )
+    if committed and not prepared:
+        raise AuthError("Settings reset audit commit has no matching preparation")
+    return prepared, committed
+
+
+def _read_and_repair_audit(descriptor: int) -> bytes:
+    os.lseek(descriptor, 0, os.SEEK_SET)
+    chunks: list[bytes] = []
+    while True:
+        chunk = os.read(descriptor, 64 * 1024)
+        if not chunk:
+            break
+        chunks.append(chunk)
+    serialized = b"".join(chunks)
+    if serialized and not serialized.endswith(b"\n"):
+        complete_length = serialized.rfind(b"\n") + 1
+        os.ftruncate(descriptor, complete_length)
+        os.fsync(descriptor)
+        serialized = serialized[:complete_length]
+    return serialized

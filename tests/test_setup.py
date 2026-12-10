@@ -378,6 +378,23 @@ def test_manager_service_rejects_relative_python_interpreter(tmp_path: Path) -> 
 
 
 @pytest.mark.parametrize(
+    ("value", "expected"),
+    (
+        ("/srv/%h/archive", "/srv/%%h/archive"),
+        ("/srv/%h archive", '"/srv/%%h archive"'),
+    ),
+)
+def test_systemd_quote_escapes_percent_specifiers(value: str, expected: str) -> None:
+    assert setup_impl._systemd_quote(value) == expected
+
+
+@pytest.mark.parametrize("control", ("\n", "\r", "\0", "\x1f", "\x7f", "\x85"))
+def test_systemd_quote_rejects_control_characters(control: str) -> None:
+    with pytest.raises(SetupError, match="control characters"):
+        setup_impl._systemd_quote(f"safe{control}ExecStart=/bin/false")
+
+
+@pytest.mark.parametrize(
     "reload_command",
     (
         "sudo /usr/bin/docker compose restart --no-deps kiwix",

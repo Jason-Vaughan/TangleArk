@@ -14,6 +14,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -611,9 +612,12 @@ def _env_value(value: str) -> str:
 
 
 def _systemd_quote(value: str) -> str:
-    if not value or any(character.isspace() or character in '\\"' for character in value):
-        return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
-    return value
+    if any(unicodedata.category(character) == "Cc" for character in value):
+        raise SetupError("systemd unit values must not contain control characters")
+    escaped = value.replace("%", "%%")
+    if not escaped or any(character.isspace() or character in '\\"' for character in escaped):
+        return '"' + escaped.replace("\\", "\\\\").replace('"', '\\"') + '"'
+    return escaped
 
 
 def _sha256(path: Path) -> str:

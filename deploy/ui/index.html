@@ -945,27 +945,24 @@
 
           <section class="help-landing help-view" id="help-home" tabindex="-1">
             <h3>Available now</h3>
-            <p>TangleArk v0.1.1 can search and read the installed English Wikipedia snapshot without internet access. It shows snapshot details, switches between libraries already installed when more than one is present, provides local authenticated Settings when configured, and creates a redacted support report without sending it anywhere.</p>
-            <p>An administrator can also install a signed TangleArk release manually. The upgrade is authenticated before use and automatically restores the last working release if deployment fails.</p>
+            <p>TangleArk v0.1.2 can search and read the installed English Wikipedia snapshot without internet access. It shows snapshot details, switches between libraries already installed when more than one is present, provides local authenticated Settings when configured, and creates a redacted support report without sending it anywhere.</p>
+            <p>Authenticated software updates are also available. Automatic checks are <strong>On</strong> by default; an administrator can choose <strong>On</strong> or <strong>Off</strong> and use <strong>Check now</strong> in Settings.</p>
             <nav class="help-nav" aria-label="Available Help sections">
               <a href="#help-start">Getting started</a>
               <a href="#help-content">Using installed content</a>
               <a href="#help-safety">Safety</a>
               <a href="#help-troubleshooting">Troubleshooting</a>
               <a href="#help-support">Support report</a>
+              <a href="#help-software-updates">Software updates</a>
             </nav>
 
             <h3>Coming soon</h3>
             <p>These are planned capabilities, not controls or features in this release.</p>
             <ul>
-              <li><strong>Library marketplace and additional libraries:</strong> previewing and adding more reviewed knowledge collections.</li>
-              <li><strong>Maps:</strong> downloadable offline map collections and local navigation tools.</li>
-              <li><strong>ARK mode:</strong> guided operation for a deliberately isolated local network.</li>
-              <li><strong>Automatic software updates:</strong> simple update preferences for the TangleArk application, separate from library downloads.</li>
+              <li><strong>Downloadable libraries:</strong> previewing and adding more reviewed knowledge collections through a library marketplace.</li>
+              <li><strong>Maps and ARK mode:</strong> downloadable offline maps and guided operation for a deliberately isolated local network.</li>
+              <li><strong>Authenticated arm64 offline-update bundles:</strong> tracked in GitHub issue #18. Normal authenticated online updates already support arm64.</li>
             </ul>
-            <nav class="help-nav" aria-label="Coming soon Help sections">
-              <a href="#help-software-updates">How automatic software updates will work</a>
-            </nav>
           </section>
 
           <section class="help-section help-view" id="help-start" tabindex="-1" hidden>
@@ -975,7 +972,7 @@
 
           <section class="help-section help-view" id="help-content" tabindex="-1" hidden>
             <h3>Use installed content</h3>
-            <p>Use the library selector when more than one archive is already installed. The v0.1.1 registry ships English Wikipedia only. Additional libraries and a library marketplace are coming soon.</p>
+            <p>Use the library selector when more than one archive is already installed. The v0.1.2 registry ships English Wikipedia only. Additional downloadable libraries, previews, and a library marketplace are coming soon.</p>
             <p>When local authenticated Settings are available, an administrator can check the reviewed Wikipedia catalog, install a validated snapshot, activate an installed snapshot, or restore an older installed snapshot. Those library actions are separate from TangleArk software upgrades.</p>
             <p>Keep backups on storage separate from the TangleArk host. The installed snapshot remains readable without a WAN connection.</p>
           </section>
@@ -997,9 +994,9 @@
 
           <section class="help-section help-view" id="help-software-updates" tabindex="-1" hidden>
             <h3>Automatic software updates</h3>
-            <p><strong>Coming soon:</strong> automatic software updates are not available in this release, and this Help does not add an update switch or a Check now control.</p>
-            <p>When introduced, automatic software updates will be <strong>On</strong> by default. An administrator will be able to choose <strong>Off</strong> in Settings or use <strong>Check now</strong> to look immediately for a newer TangleArk release.</p>
-            <p>TangleArk will accept only an authenticated release. It will update the application atomically and restore the last working release if the new one fails. Software updating will never download Wikipedia or another library; library downloads will remain a separate, explicit administrator action.</p>
+            <p>Automatic software-update checks are <strong>On</strong> by default. An administrator can choose <strong>On</strong> or <strong>Off</strong> in Settings, or use <strong>Check now</strong> to look immediately for a newer TangleArk release.</p>
+            <p>TangleArk accepts only an authenticated release. It installs the application atomically and automatically restores the last working release if the new one fails. Software updates never download Wikipedia or another library; library downloads remain a separate, explicit administrator action.</p>
+            <p>Online updates support both x86_64 and arm64. In Offline/ARK mode, software updating makes zero external requests and permits only authenticated local import or rollback. The v0.1.2 offline-import bundle is limited to amd64/x86_64; authenticated arm64 offline-update bundles are coming soon in GitHub issue #18.</p>
           </section>
 
           <section class="help-section help-view" id="help-support" tabindex="-1" hidden>

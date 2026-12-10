@@ -22,7 +22,7 @@ RELEASE_ATTESTATION = ROOT / ".github" / "workflows" / "release-attestation.yml"
 PRE_TAG_ARTIFACT = ROOT / ".github" / "workflows" / "pre-tag-artifact.yml"
 RELEASE_KEY = ROOT / ".github" / "release-signing-key.asc"
 RELEASE_FINGERPRINT = "FEA22F2ABAB00E7DB017556F139A02DEA33E9491"
-EVIDENCE_TAG = "v0.1.1"
+EVIDENCE_TAG = "v0.1.2"
 EVIDENCE_COMMIT = "b" * 40
 RESTORED_COMMIT = "a" * 40
 _SPEC = importlib.util.spec_from_file_location("release_hygiene", SCRIPT)
@@ -276,7 +276,7 @@ def test_evidence_url_validator_rejects_ambiguous_and_near_match_locations(url: 
 
 
 def test_release_evidence_accepts_one_exact_complete_envelope(tmp_path: Path) -> None:
-    bundle = tmp_path / "tangleark-v0.1.1.tar.gz"
+    bundle = tmp_path / "tangleark-v0.1.2.tar.gz"
     bundle.write_bytes(b"exact release bundle")
     digest = hygiene.sha256_file(bundle)
 

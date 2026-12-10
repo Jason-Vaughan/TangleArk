@@ -220,7 +220,10 @@ def install_manager_service(
     if release_commit is not None and not re.fullmatch(r"[0-9a-f]{40}", release_commit):
         raise SetupError("manager unit release commit must be a full SHA")
     service_path = user_systemd_unit(user_config_root)
-    python = (python_executable or Path(sys.executable)).resolve()
+    python = python_executable or Path(sys.executable)
+    if not python.is_absolute():
+        raise SetupError("manager Python executable must be absolute")
+    python = Path(os.path.abspath(python))
     root = plan.project_root
     env_path = root / "deploy" / ".env"
     if _read_regular_optional(env_path) is None:

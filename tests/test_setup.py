@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -321,6 +322,59 @@ def test_manager_service_uses_loopback_and_only_required_write_paths(tmp_path: P
     )
     assert privileged_service.read_bytes() == privileged_before
     assert privileged_service.stat().st_mode & 0o777 == 0o600
+
+
+def test_manager_service_preserves_runnable_venv_interpreter(tmp_path: Path) -> None:
+    deploy = tmp_path / "checkout" / "deploy"
+    deploy.mkdir(parents=True)
+    (deploy / ".env").write_text("TANGLEARK_MANAGER_TOKEN=secret\n", encoding="utf-8")
+    plan = setup_impl.SetupPlan(
+        project_root=deploy.parent,
+        archive_root=tmp_path / "archive",
+        staging_root=tmp_path / "staging",
+        status_root=tmp_path / "status",
+        bind_address="127.0.0.1",
+        port=8080,
+        architecture="x86_64",
+        free_bytes=10_000,
+        docker="docker",
+        systemctl="systemctl",
+    )
+    venv_python = Path(sys.prefix) / "bin" / "python"
+    subprocess.run([venv_python, "-c", "import tangleark"], check=True)
+
+    service = install_manager_service(
+        plan,
+        user_config_root=tmp_path / "config",
+        python_executable=venv_python,
+    )
+
+    assert f"ExecStart={venv_python} -m tangleark" in service.read_text(encoding="utf-8")
+
+
+def test_manager_service_rejects_relative_python_interpreter(tmp_path: Path) -> None:
+    deploy = tmp_path / "checkout" / "deploy"
+    deploy.mkdir(parents=True)
+    (deploy / ".env").write_text("TANGLEARK_MANAGER_TOKEN=secret\n", encoding="utf-8")
+    plan = setup_impl.SetupPlan(
+        project_root=deploy.parent,
+        archive_root=tmp_path / "archive",
+        staging_root=tmp_path / "staging",
+        status_root=tmp_path / "status",
+        bind_address="127.0.0.1",
+        port=8080,
+        architecture="x86_64",
+        free_bytes=10_000,
+        docker="docker",
+        systemctl="systemctl",
+    )
+
+    with pytest.raises(SetupError, match="Python executable must be absolute"):
+        install_manager_service(
+            plan,
+            user_config_root=tmp_path / "config",
+            python_executable=Path(".venv/bin/python"),
+        )
 
 
 @pytest.mark.parametrize(

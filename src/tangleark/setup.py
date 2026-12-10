@@ -394,23 +394,14 @@ def _settings_auth_path(plan: SetupPlan) -> Path:
 
 def _initialize_fresh_settings_auth(path: Path) -> None:
     """Mark a fresh install without importing target-release code during A/B activation."""
-    if _read_regular_optional(path) is not None:
-        return
-    atomic_write(
-        path,
-        json.dumps(
-            {
-                "schema": 1,
-                "revision": 0,
-                "legacy_enabled": False,
-                "password": None,
-                "updated_at": datetime.now(UTC).isoformat(),
-            },
-            sort_keys=True,
-        ).encode()
-        + b"\n",
-        mode=0o600,
-    )
+    # Import lazily: an older updater helper loads a target setup.py before it
+    # switches to the target virtual environment, but never calls configure().
+    from tangleark.auth import AuthError, initialize_fresh_auth
+
+    try:
+        initialize_fresh_auth(path)
+    except AuthError as error:
+        raise SetupError(str(error)) from error
 
 
 def _installed_release_tag() -> str:

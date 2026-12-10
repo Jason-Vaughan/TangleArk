@@ -88,26 +88,28 @@ class SettingsAuth:
         *,
         legacy_access_code: str | None,
     ) -> Session:
-        self._validate_password(password, confirmation)
-        with self._state_lock():
-            state = self._read_state()
-            if state["password"] is not None:
-                raise AuthError("Settings password is already configured")
-            if state["legacy_enabled"] and (
-                legacy_access_code is None
-                or not hmac.compare_digest(legacy_access_code.encode(), self._root_secret)
-            ):
-                self._record_failure()
-                raise AuthError("Existing Settings access code was not accepted")
-            revision = int(state["revision"]) + 1
-            updated = {
-                "schema": _SCHEMA,
-                "revision": revision,
-                "legacy_enabled": False,
-                "password": self._password_record(password),
-                "updated_at": datetime.now(UTC).isoformat(),
-            }
-            self._write_state(updated)
+        with self._login_lock:
+            self._check_rate_limit()
+            self._validate_password(password, confirmation)
+            with self._state_lock():
+                state = self._read_state()
+                if state["password"] is not None:
+                    raise AuthError("Settings password is already configured")
+                if state["legacy_enabled"] and (
+                    legacy_access_code is None
+                    or not hmac.compare_digest(legacy_access_code.encode(), self._root_secret)
+                ):
+                    self._record_failure()
+                    raise AuthError("Existing Settings access code was not accepted")
+                revision = int(state["revision"]) + 1
+                updated = {
+                    "schema": _SCHEMA,
+                    "revision": revision,
+                    "legacy_enabled": False,
+                    "password": self._password_record(password),
+                    "updated_at": datetime.now(UTC).isoformat(),
+                }
+                self._write_state(updated)
         self._revoke_sessions()
         return self._new_session(revision)
 
@@ -222,16 +224,7 @@ class SettingsAuth:
         finally:
             if descriptor >= 0:
                 os.close(descriptor)
-        if (
-            not isinstance(state, dict)
-            or state.get("schema") != _SCHEMA
-            or not isinstance(state.get("revision"), int)
-            or state["revision"] < 0
-            or not isinstance(state.get("legacy_enabled"), bool)
-            or (state.get("password") is not None and not isinstance(state["password"], dict))
-        ):
-            raise AuthError("Settings authentication state is invalid")
-        return state
+        return _validate_loaded_state(state)
 
     @contextlib.contextmanager
     def _state_lock(self) -> Iterator[None]:
@@ -262,22 +255,36 @@ class SettingsAuth:
 
 def initialize_fresh_auth(path: Path) -> None:
     """Create a fresh-install marker without overwriting an existing credential."""
-    if path.exists():
+    if not path.is_absolute():
+        raise AuthError("Settings authentication state path must be absolute")
+    state = {
+        "schema": _SCHEMA,
+        "revision": 0,
+        "legacy_enabled": False,
+        "password": None,
+        "updated_at": datetime.now(UTC).isoformat(),
+    }
+    _ensure_private_directory(path.parent)
+    try:
+        descriptor = os.open(
+            path,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+            0o600,
+        )
+    except FileExistsError:
+        SettingsAuth(path, "fresh-state-validation-secret-0000").public_state()
         return
-    _atomic_private_write(
-        path,
-        json.dumps(
-            {
-                "schema": _SCHEMA,
-                "revision": 0,
-                "legacy_enabled": False,
-                "password": None,
-                "updated_at": datetime.now(UTC).isoformat(),
-            },
-            sort_keys=True,
-        ).encode()
-        + b"\n",
-    )
+    except OSError as error:
+        raise AuthError("Settings authentication state could not be created safely") from error
+    try:
+        os.fchmod(descriptor, 0o600)
+        _write_descriptor(descriptor, json.dumps(state, sort_keys=True).encode() + b"\n")
+        os.fsync(descriptor)
+    except OSError as error:
+        raise AuthError("Settings authentication state could not be created safely") from error
+    finally:
+        os.close(descriptor)
+    _fsync_directory(path.parent)
 
 
 def reset_settings_password(path: Path, audit_path: Path) -> None:
@@ -303,6 +310,45 @@ def _legacy_state() -> dict[str, object]:
     return {"schema": _SCHEMA, "revision": 0, "legacy_enabled": True, "password": None}
 
 
+def _validate_loaded_state(value: object) -> dict[str, Any]:
+    required = {"schema", "revision", "legacy_enabled", "password", "updated_at"}
+    if (
+        not isinstance(value, dict)
+        or set(value) != required
+        or value.get("schema") != _SCHEMA
+        or isinstance(value.get("revision"), bool)
+        or not isinstance(value.get("revision"), int)
+        or value["revision"] < 0
+        or value.get("legacy_enabled") is not False
+        or not isinstance(value.get("updated_at"), str)
+    ):
+        raise AuthError("Settings authentication state is invalid")
+    try:
+        datetime.fromisoformat(value["updated_at"])
+    except ValueError as error:
+        raise AuthError("Settings authentication state is invalid") from error
+    password = value.get("password")
+    if password is None:
+        return value
+    if (
+        not isinstance(password, dict)
+        or set(password) != {"algorithm", "n", "r", "p", "salt", "digest"}
+        or password.get("algorithm") != "scrypt"
+        or password.get("n") != _SCRYPT_N
+        or password.get("r") != _SCRYPT_R
+        or password.get("p") != _SCRYPT_P
+    ):
+        raise AuthError("Settings authentication state is invalid")
+    try:
+        salt = bytes.fromhex(password["salt"])
+        digest = bytes.fromhex(password["digest"])
+    except (KeyError, TypeError, ValueError) as error:
+        raise AuthError("Settings authentication state is invalid") from error
+    if len(salt) != 16 or len(digest) != 32:
+        raise AuthError("Settings authentication state is invalid")
+    return value
+
+
 def _ensure_private_directory(path: Path) -> None:
     path.mkdir(parents=True, exist_ok=True, mode=0o700)
     info = path.lstat()
@@ -324,22 +370,12 @@ def _atomic_private_write(path: Path, data: bytes) -> None:
             0o600,
         )
         os.fchmod(descriptor, 0o600)
-        view = memoryview(data)
-        offset = 0
-        while offset < len(view):
-            written = os.write(descriptor, view[offset:])
-            if written <= 0:
-                raise OSError("private state write did not complete")
-            offset += written
+        _write_descriptor(descriptor, data)
         os.fsync(descriptor)
         os.close(descriptor)
         descriptor = None
         os.replace(temporary, path)
-        directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(directory)
-        finally:
-            os.close(directory)
+        _fsync_directory(path.parent)
     except OSError as error:
         raise AuthError("Settings authentication state could not be written safely") from error
     finally:
@@ -347,6 +383,24 @@ def _atomic_private_write(path: Path, data: bytes) -> None:
             os.close(descriptor)
         with contextlib.suppress(FileNotFoundError):
             temporary.unlink()
+
+
+def _write_descriptor(descriptor: int, data: bytes) -> None:
+    view = memoryview(data)
+    offset = 0
+    while offset < len(view):
+        written = os.write(descriptor, view[offset:])
+        if written <= 0:
+            raise OSError("private state write did not complete")
+        offset += written
+
+
+def _fsync_directory(path: Path) -> None:
+    directory = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
 
 
 def _append_audit(path: Path, event: str, **details: object) -> None:

@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+import tangleark.auth as auth_module
 from tangleark.auth import (
     AuthError,
     SettingsAuth,
@@ -63,6 +64,29 @@ def test_missing_state_migrates_existing_access_code_without_breaking_internal_h
     assert auth.csrf_valid(login.bearer, login.csrf)
 
 
+def test_legacy_password_creation_is_serialized_and_rate_limited(tmp_path: Path) -> None:
+    path = tmp_path / "private" / "settings-auth.json"
+    auth = SettingsAuth(path, ROOT_SECRET)
+
+    for _attempt in range(8):
+        with pytest.raises(AuthError, match="access code"):
+            auth.create_password(
+                "new password value", "new password value", legacy_access_code="wrong"
+            )
+    with pytest.raises(AuthError, match="temporarily unavailable"):
+        auth.create_password(
+            "new password value", "new password value", legacy_access_code=ROOT_SECRET
+        )
+
+
+def test_ephemeral_session_table_is_bounded(tmp_path: Path) -> None:
+    auth = SettingsAuth(tmp_path / "private" / "settings-auth.json", ROOT_SECRET)
+    sessions = [auth.login(ROOT_SECRET) for _attempt in range(65)]
+
+    assert auth.authenticate(sessions[0].bearer) is None
+    assert auth.authenticate(sessions[-1].bearer) == sessions[-1]
+
+
 def test_confirmation_policy_and_wrong_password_fail_closed(tmp_path: Path) -> None:
     path = tmp_path / "private" / "settings-auth.json"
     initialize_fresh_auth(path)
@@ -104,6 +128,8 @@ def test_symlink_state_is_rejected(tmp_path: Path) -> None:
     path.symlink_to(target)
 
     with pytest.raises(AuthError, match="opened safely"):
+        initialize_fresh_auth(path)
+    with pytest.raises(AuthError, match="opened safely"):
         SettingsAuth(path, ROOT_SECRET).public_state()
 
 
@@ -123,3 +149,33 @@ def test_publicly_readable_state_and_non_regular_lock_are_rejected(tmp_path: Pat
         SettingsAuth(path, ROOT_SECRET).create_password(
             "long enough password", "long enough password", legacy_access_code=None
         )
+
+
+def test_existing_or_raced_fresh_state_is_validated_fail_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "private" / "settings-auth.json"
+    path.parent.mkdir()
+    path.write_text("{}\n", encoding="utf-8")
+    path.chmod(0o600)
+    with pytest.raises(AuthError, match="state is invalid"):
+        initialize_fresh_auth(path)
+
+    path.unlink()
+    target = tmp_path / "attacker.json"
+    target.write_text("{}\n", encoding="utf-8")
+    real_open = auth_module.os.open
+    raced = False
+
+    def racing_open(candidate, flags, mode=0o777, *, dir_fd=None):
+        nonlocal raced
+        if Path(candidate) == path and flags & os.O_EXCL and not raced:
+            raced = True
+            path.symlink_to(target)
+        if dir_fd is None:
+            return real_open(candidate, flags, mode)
+        return real_open(candidate, flags, mode, dir_fd=dir_fd)
+
+    monkeypatch.setattr(auth_module.os, "open", racing_open)
+    with pytest.raises(AuthError, match="opened safely"):
+        initialize_fresh_auth(path)

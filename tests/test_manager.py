@@ -387,6 +387,10 @@ def test_manager_assets_use_strict_csp_and_no_html_injection_sink(manager_server
     assert "localStorage" not in script
     assert "sessionBearer" in script
     assert "sessionCsrf" in script
+    assert "renderAuth('signed-in')" in script
+    assert "clearAuthFields()" in script
+    assert "authSubmit.hidden=signedIn" in script
+    assert 'id="password-row"' in html
 
 
 def test_fresh_settings_password_onboarding_issues_ephemeral_session(tmp_path: Path) -> None:

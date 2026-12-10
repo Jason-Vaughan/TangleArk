@@ -976,7 +976,7 @@ _MANAGER_HTML = """<!doctype html>
 <p id="auth-status" class="notice">Checking Settings protection…</p>
 <div id="legacy-row" class="auth-field" hidden><label for="access-code">Existing Settings access code</label>
 <input id="access-code" type="password" autocomplete="current-password"></div>
-<div class="auth-field"><label id="password-label" for="settings-password">Settings password</label>
+<div id="password-row" class="auth-field"><label id="password-label" for="settings-password">Settings password</label>
 <input id="settings-password" type="password" autocomplete="current-password"></div>
 <div id="confirm-row" class="auth-field" hidden><label for="settings-confirmation">Confirm password</label>
 <input id="settings-confirmation" type="password" autocomplete="new-password"></div>
@@ -1034,8 +1034,12 @@ const headers=()=>({'Authorization':'Bearer '+sessionBearer,
   'X-TangleArk-CSRF':sessionCsrf,'Content-Type':'application/json'});
 async function api(path,options={}){options.headers=headers();const response=await fetch(path,options);
   const body=await response.json();if(!response.ok)throw Error(body.error||response.status);return body}
-function renderAuth(mode){authMode=mode;const setup=mode==='setup',legacy=mode==='legacy';
-  byId('legacy-row').hidden=!legacy;byId('confirm-row').hidden=!(setup||legacy);
+function clearAuthFields(){password.value='';confirmation.value='';accessCode.value=''}
+function renderAuth(mode){authMode=mode;clearAuthFields();
+  const setup=mode==='setup',legacy=mode==='legacy',signedIn=mode==='signed-in';
+  byId('password-row').hidden=signedIn;byId('legacy-row').hidden=signedIn||!legacy;
+  byId('confirm-row').hidden=signedIn||!(setup||legacy);authSubmit.hidden=signedIn;
+  if(signedIn){authStatus.textContent='Signed in to Settings for this browser session.';return}
   byId('password-label').textContent=setup||legacy?'Create Settings password':'Settings password';
   password.autocomplete=setup||legacy?'new-password':'current-password';
   authSubmit.textContent=setup?'Create password':legacy?'Replace access code with password':'Sign in';
@@ -1053,9 +1057,8 @@ authSubmit.addEventListener('click',async()=>{authSubmit.disabled=true;try{let r
     if(authMode==='legacy')payload.access_code=accessCode.value;
     result=await fetch('/api/auth/setup',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)})}
   const body=await result.json();if(!result.ok)throw Error(body.error||result.status);
-  sessionBearer=body.bearer;sessionCsrf=body.csrf;password.value='';confirmation.value='';accessCode.value='';
-  authMode='password';authStatus.textContent='Signed in to Settings for this browser session.';await refresh()}
-  catch(error){authStatus.textContent=error.message}finally{authSubmit.disabled=false}});
+  sessionBearer=body.bearer;sessionCsrf=body.csrf;renderAuth('signed-in');await refresh()}
+  catch(error){clearAuthFields();authStatus.textContent=error.message}finally{authSubmit.disabled=false}});
 const element=(tag,text,className)=>{const node=document.createElement(tag);if(text!==undefined)node.textContent=text;
   if(className)node.className=className;return node};
 function action(label,handler,className){const button=element('button',label,className);button.type='button';

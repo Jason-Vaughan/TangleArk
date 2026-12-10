@@ -19,6 +19,7 @@ SCRIPT = ROOT / "scripts" / "release_hygiene.py"
 BUNDLE = ROOT / "scripts" / "build-release-bundle.sh"
 CI = ROOT / ".github" / "workflows" / "ci.yml"
 RELEASE_ATTESTATION = ROOT / ".github" / "workflows" / "release-attestation.yml"
+PRE_TAG_ARTIFACT = ROOT / ".github" / "workflows" / "pre-tag-artifact.yml"
 RELEASE_KEY = ROOT / ".github" / "release-signing-key.asc"
 RELEASE_FINGERPRINT = "27BFDC73359D2D1BEB13AA074AF51AD48F6128A1"
 EVIDENCE_TAG = "v0.1.1"
@@ -1393,6 +1394,72 @@ def test_stable_tag_build_authenticates_and_attests_the_final_git_archive() -> N
         assert artifact in workflow
     assert "retention-days: 7" in workflow
     assert "gh release" not in workflow
+
+
+def test_pre_tag_producer_binds_validated_inputs_to_public_main() -> None:
+    """The dispatch accepts only an exact public-main commit and stable tag."""
+    workflow = PRE_TAG_ARTIFACT.read_text(encoding="utf-8")
+    assert "workflow_dispatch:" in workflow
+    assert "push:" not in workflow
+    assert "pull_request:" not in workflow
+    for input_name in ("commit", "tag"):
+        assert f"      {input_name}:\n" in workflow
+    assert workflow.count("        required: true") == 2
+    assert workflow.count("        type: string") == 2
+    validation = workflow.index("- name: Validate exact dispatch inputs")
+    main_checkout = workflow.index("- name: Check out public main for reachability proof")
+    reachability = workflow.index("- name: Require candidate commit on public main and unused tag")
+    exact_checkout = workflow.index("- name: Check out exact candidate commit")
+    binding = workflow.index("- name: Bind checkout to dispatch inputs")
+    assert validation < main_checkout < reachability < exact_checkout < binding
+    assert "RELEASE_COMMIT: ${{ inputs.commit }}" in workflow
+    assert "RELEASE_TAG: ${{ inputs.tag }}" in workflow
+    assert '[[ "$RELEASE_COMMIT" =~ ^[0-9a-f]{40}$ ]]' in workflow
+    assert '[[ "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]*)' in workflow
+    assert 'test "$GITHUB_REPOSITORY" = "Jason-Vaughan/TangleArk"' in workflow
+    assert 'git merge-base --is-ancestor "$RELEASE_COMMIT" refs/remotes/origin/main' in workflow
+    assert 'git ls-remote --tags origin "refs/tags/$RELEASE_TAG"' in workflow
+    assert "ref: ${{ inputs.commit }}" in workflow
+    assert 'test "$(git rev-parse --verify HEAD)" = "$RELEASE_COMMIT"' in workflow
+
+
+def test_pre_tag_producer_attests_before_upload_and_exposes_immutable_receipts() -> None:
+    """The exact candidate is built, attested, uploaded, then linked immutably."""
+    workflow = PRE_TAG_ARTIFACT.read_text(encoding="utf-8")
+    build = workflow.index("- name: Build deterministic pre-tag candidate")
+    provenance = workflow.index("- name: Emit and verify commit-bound provenance")
+    attest = workflow.index("- name: Attest exact candidate bundle")
+    upload = workflow.index("- name: Upload pre-tag candidate evidence")
+    evidence = workflow.index("- name: Expose immutable producer evidence")
+    assert build < provenance < attest < upload < evidence
+    assert './scripts/build-release-bundle.sh "$RELEASE_TAG" --candidate' in workflow
+    assert "scripts/release_hygiene.py provenance-emit" in workflow
+    assert "scripts/release_hygiene.py provenance-verify" in workflow
+    assert workflow.count('--expected-commit "$RELEASE_COMMIT"') == 2
+    assert "actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2" in workflow
+    assert "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2" in workflow
+    for artifact in (".tar.gz", ".tar.gz.sha256", ".provenance.json"):
+        assert f"dist/tangleark-${{{{ inputs.tag }}}}{artifact}" in workflow
+    assert "/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT" in workflow
+    assert "${{ steps.attest.outputs.attestation-url }}" in workflow
+
+
+def test_pre_tag_producer_has_minimal_permissions_and_cannot_publish() -> None:
+    """The producer may attest and upload but cannot mutate repository releases."""
+    workflow = PRE_TAG_ARTIFACT.read_text(encoding="utf-8")
+    assert "permissions:\n  contents: read" in workflow
+    for permission in ("id-token: write", "attestations: write", "artifact-metadata: write"):
+        assert permission in workflow
+    lowered = workflow.lower()
+    for forbidden in (
+        "contents: write",
+        "git push",
+        "gh release",
+        "create-release",
+        "softprops/action-gh-release",
+    ):
+        assert forbidden not in lowered
+    assert "persist-credentials: false" in workflow
 
 
 def test_release_public_key_and_fingerprint_are_reviewable() -> None:

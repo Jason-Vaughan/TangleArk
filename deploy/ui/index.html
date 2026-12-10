@@ -341,6 +341,41 @@
         font-size: 1.2rem;
       }
 
+      .help-back {
+        min-height: 42px;
+        margin: 0 0 20px;
+        padding: 8px 13px;
+        border: 1px solid var(--border);
+        border-radius: 999px;
+        background: var(--surface-strong);
+        color: var(--text);
+        cursor: pointer;
+        font-weight: 650;
+      }
+
+      .help-back[hidden],
+      .help-view[hidden] {
+        display: none;
+      }
+
+      .help-landing h3 {
+        margin: 26px 0 8px;
+        font-size: 1.3rem;
+      }
+
+      .help-landing h3:first-child {
+        margin-top: 0;
+      }
+
+      .help-landing p,
+      .help-landing li {
+        color: var(--muted);
+      }
+
+      .help-landing strong {
+        color: var(--text);
+      }
+
       .help-nav {
         display: flex;
         flex-wrap: wrap;
@@ -906,31 +941,51 @@
             <button class="dialog-close" id="help-close" type="button" aria-label="Close Help">×</button>
           </header>
 
-          <nav class="help-nav" aria-label="Help sections">
-            <a href="#help-start">Getting started</a>
-            <a href="#help-content">Using content</a>
-            <a href="#help-safety">Safety</a>
-            <a href="#help-troubleshooting">Troubleshooting</a>
-            <a href="#help-support">Support report</a>
-          </nav>
+          <button class="help-back" id="help-back" type="button" hidden>← Back</button>
 
-          <section class="help-section" id="help-start" tabindex="-1">
+          <section class="help-landing help-view" id="help-home" tabindex="-1">
+            <h3>Available now</h3>
+            <p>TangleArk v0.1.1 can search and read the installed English Wikipedia snapshot without internet access. It shows snapshot details, switches between libraries already installed when more than one is present, provides local authenticated Settings when configured, and creates a redacted support report without sending it anywhere.</p>
+            <p>An administrator can also install a signed TangleArk release manually. The upgrade is authenticated before use and automatically restores the last working release if deployment fails.</p>
+            <nav class="help-nav" aria-label="Available Help sections">
+              <a href="#help-start">Getting started</a>
+              <a href="#help-content">Using installed content</a>
+              <a href="#help-safety">Safety</a>
+              <a href="#help-troubleshooting">Troubleshooting</a>
+              <a href="#help-support">Support report</a>
+            </nav>
+
+            <h3>Coming soon</h3>
+            <p>These are planned capabilities, not controls or features in this release.</p>
+            <ul>
+              <li><strong>Library marketplace and additional libraries:</strong> previewing and adding more reviewed knowledge collections.</li>
+              <li><strong>Maps:</strong> downloadable offline map collections and local navigation tools.</li>
+              <li><strong>ARK mode:</strong> guided operation for a deliberately isolated local network.</li>
+              <li><strong>Automatic software updates:</strong> simple update preferences for the TangleArk application, separate from library downloads.</li>
+            </ul>
+            <nav class="help-nav" aria-label="Coming soon Help sections">
+              <a href="#help-software-updates">How automatic software updates will work</a>
+            </nav>
+          </section>
+
+          <section class="help-section help-view" id="help-start" tabindex="-1" hidden>
             <h3>Getting started</h3>
             <p>Search the installed library, choose a result, and read it locally. TangleArk browsing and this Help remain available when the internet is disconnected.</p>
           </section>
 
-          <section class="help-section" id="help-content" tabindex="-1">
-            <h3>Browse, update, import, and remove content</h3>
-            <p>Use the library selector when more than one archive is installed. Content management is available only through the local manager when your administrator enables it. Updates and imports should never replace the last working archive until validation succeeds.</p>
-            <p>Keep backups on storage separate from the TangleArk host. Connected mode can check for updates, Offline mode uses installed content only, and ARK mode is intended for a deliberately isolated local network.</p>
+          <section class="help-section help-view" id="help-content" tabindex="-1" hidden>
+            <h3>Use installed content</h3>
+            <p>Use the library selector when more than one archive is already installed. The v0.1.1 registry ships English Wikipedia only. Additional libraries and a library marketplace are coming soon.</p>
+            <p>When local authenticated Settings are available, an administrator can check the reviewed Wikipedia catalog, install a validated snapshot, activate an installed snapshot, or restore an older installed snapshot. Those library actions are separate from TangleArk software upgrades.</p>
+            <p>Keep backups on storage separate from the TangleArk host. The installed snapshot remains readable without a WAN connection.</p>
           </section>
 
-          <section class="help-section safety-disclaimer" id="help-safety" tabindex="-1">
+          <section class="help-section safety-disclaimer help-view" id="help-safety" tabindex="-1" hidden>
             <h3>Safety disclaimer</h3>
             <p><strong>Offline snapshots may be incomplete, outdated, or inaccurate.</strong> Do not use an offline archive as the sole source for medical, navigation, emergency, legal, or other safety-critical decisions. Confirm important information with current authoritative sources whenever possible.</p>
           </section>
 
-          <section class="help-section" id="help-troubleshooting" tabindex="-1">
+          <section class="help-section help-view" id="help-troubleshooting" tabindex="-1" hidden>
             <h3>Troubleshooting and common questions</h3>
             <ul>
               <li>If search is unavailable, confirm that an archive is installed and reload the page.</li>
@@ -940,7 +995,14 @@
             </ul>
           </section>
 
-          <section class="help-section" id="help-support" tabindex="-1">
+          <section class="help-section help-view" id="help-software-updates" tabindex="-1" hidden>
+            <h3>Automatic software updates</h3>
+            <p><strong>Coming soon:</strong> automatic software updates are not available in this release, and this Help does not add an update switch or a Check now control.</p>
+            <p>When introduced, automatic software updates will be <strong>On</strong> by default. An administrator will be able to choose <strong>Off</strong> in Settings or use <strong>Check now</strong> to look immediately for a newer TangleArk release.</p>
+            <p>TangleArk will accept only an authenticated release. It will update the application atomically and restore the last working release if the new one fails. Software updating will never download Wikipedia or another library; library downloads will remain a separate, explicit administrator action.</p>
+          </section>
+
+          <section class="help-section help-view" id="help-support" tabindex="-1" hidden>
             <h3>Create an offline support report</h3>
             <p>Describe the problem, preview the redacted text, then confirm a local download. TangleArk does not collect diagnostics or send this report anywhere.</p>
             <form class="support-form" id="support-form">
@@ -1050,7 +1112,9 @@
         const helpDialog = document.querySelector("#help-dialog");
         const helpTitle = document.querySelector("#help-title");
         const helpClose = document.querySelector("#help-close");
-        const helpNav = document.querySelector(".help-nav");
+        const helpBack = document.querySelector("#help-back");
+        const helpViews = Array.from(helpDialog.querySelectorAll(".help-view"));
+        const helpRouteIds = new Set(helpViews.map((view) => view.id));
         const supportForm = document.querySelector("#support-form");
         const supportPreview = document.querySelector("#support-preview");
         const supportDownload = document.querySelector("#support-download");
@@ -1062,6 +1126,8 @@
         let libraries = [];
         let selectedLibrary = null;
         let pendingSupportReport = "";
+        let currentHelpRoute = "";
+        let helpViewStack = [];
 
         function canonicalContentURL(candidate) {
           if (typeof candidate !== "string" || !candidate || candidate !== candidate.trim()) return null;
@@ -1245,24 +1311,94 @@
           supportDownload.hidden = true;
         }
 
+        function helpRouteFromLocation() {
+          const route = window.location.hash.slice(1);
+          return helpRouteIds.has(route) ? route : "";
+        }
+
+        function showHelpRoute(route, { focus = true, restoreFocus = null } = {}) {
+          const target = helpViews.find((view) => view.id === route);
+          if (!target) return false;
+          helpViews.forEach((view) => {
+            view.hidden = view !== target;
+          });
+          currentHelpRoute = route;
+          helpBack.hidden = route === "help-home";
+          if (!focus) return true;
+          if (route === "help-home") {
+            (restoreFocus || helpTitle).focus({ preventScroll: true });
+            if (restoreFocus) {
+              setTimeout(() => {
+                if (currentHelpRoute === "help-home" && helpDialog.open) {
+                  restoreFocus.focus({ preventScroll: true });
+                }
+              }, 0);
+            }
+          } else {
+            target.focus({ preventScroll: true });
+          }
+          return true;
+        }
+
         function openHelp() {
+          if (helpDialog.open) return;
+          helpViewStack = [{ route: "help-home", invoker: null }];
           helpDialog.showModal();
+          showHelpRoute("help-home", { focus: false });
           helpTitle.focus();
         }
 
         function closeHelp() {
-          helpDialog.close();
+          helpViewStack = [];
+          currentHelpRoute = "";
+          if (helpDialog.open) helpDialog.close();
           helpButton.focus();
         }
 
         function navigateHelp(event) {
-          const link = event.target.closest('a[href^="#"]');
+          const link = event.target.closest('.help-nav a[href^="#help-"]');
           if (!link) return;
-          const target = helpDialog.querySelector(link.getAttribute("href"));
-          if (!target) return;
+          const route = link.hash.slice(1);
+          if (!helpRouteIds.has(route)) return;
           event.preventDefault();
-          target.scrollIntoView({ block: "start", behavior: "auto" });
-          target.focus({ preventScroll: true });
+          helpViewStack.push({ route, invoker: link });
+          showHelpRoute(route);
+        }
+
+        function backHelp() {
+          if (helpViewStack.length <= 1) return;
+          const departed = helpViewStack.pop();
+          const previous = helpViewStack.at(-1);
+          showHelpRoute(previous.route, { restoreFocus: departed.invoker });
+        }
+
+        function openHelpFromLocation() {
+          const route = helpRouteFromLocation();
+          if (!route) return;
+          helpViewStack = [{ route: "help-home", invoker: null }];
+          if (route !== "help-home") {
+            const invoker = helpDialog.querySelector(`.help-nav a[href="#${route}"]`);
+            helpViewStack.push({ route, invoker });
+          }
+          if (!helpDialog.open) helpDialog.showModal();
+          showHelpRoute(route);
+        }
+
+        function containHelpFocus(event) {
+          if (event.key !== "Tab") return;
+          const controls = Array.from(
+            helpDialog.querySelectorAll('button:not([disabled]), a[href], input, select, textarea')
+          ).filter((control) => !control.closest("[hidden]"));
+          if (!controls.length) return;
+          const first = controls[0];
+          const last = controls.at(-1);
+          if (event.shiftKey && document.activeElement === first) {
+            event.preventDefault();
+            last.focus();
+          } else if (!event.shiftKey && document.activeElement === last) {
+            event.preventDefault();
+            first.focus();
+          }
         }
 
         async function readBoundedText(response, limit, label) {
@@ -1472,13 +1608,16 @@
 
         helpButton.addEventListener("click", openHelp);
         helpClose.addEventListener("click", closeHelp);
-        helpNav.addEventListener("click", navigateHelp);
+        helpBack.addEventListener("click", backHelp);
+        helpDialog.addEventListener("click", navigateHelp);
         helpDialog.addEventListener("keydown", (event) => {
+          containHelpFocus(event);
           if (event.key !== "Escape") return;
           event.preventDefault();
           closeHelp();
         });
         helpDialog.addEventListener("close", () => helpButton.focus());
+        window.addEventListener("hashchange", openHelpFromLocation);
         supportForm.addEventListener("submit", previewSupportReport);
         supportForm.addEventListener("input", () => {
           pendingSupportReport = "";
@@ -1686,6 +1825,7 @@
         if (canonicalContentURL(initialArticle)) {
           openReader(initialArticle, "Offline article", { updateHistory: false });
         }
+        openHelpFromLocation();
       })();
     </script>
   </body>

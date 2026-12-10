@@ -96,7 +96,8 @@ value through deployment configuration and reinstall/restart the units; the mana
 or override it. The automatic-update preference is **On** when its preference record is missing,
 both on fresh installs and after migration; choosing Off writes an explicit durable record.
 
-Offline import uses two separately published release assets. The attested
+Offline import requires three public release files: the attested payload, its unchanged checksum,
+and separate signed-tag evidence. The
 `tangleark-TAG-offline.tar.gz` is built with its final public name and promoted byte-for-byte from
 the pre-tag workflow. It contains the exact release archive and checksum, candidate provenance, a
 complete `wheels/`

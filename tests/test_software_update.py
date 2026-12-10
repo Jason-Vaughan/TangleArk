@@ -434,6 +434,7 @@ def test_authenticated_local_import_needs_no_network(tmp_path: Path, monkeypatch
 
     def authenticate(*_args, **kwargs):
         assert re.fullmatch(r"[0-9a-f]{64}", kwargs["offline_manifest_sha256"])
+        assert Path(kwargs["source"]) == source_repo.resolve()
         events.append("authenticated")
         return commit, fingerprint
 
@@ -446,7 +447,7 @@ def test_authenticated_local_import_needs_no_network(tmp_path: Path, monkeypatch
             authenticated_commit
         ),
     )
-    source_repo = bundle_root / "signed-tag.bundle"
+    source_repo = tmp_path / "signed-tag.bundle"
     source_repo.write_bytes(b"signed tag bundle")
     (bundle_root / "wheels").mkdir()
     (bundle_root / "wheels/dependency.whl").write_bytes(wheel_bytes)
@@ -503,6 +504,24 @@ def test_authenticated_local_import_needs_no_network(tmp_path: Path, monkeypatch
     assert events == ["authenticated", "images-loaded"]
     status = json.loads((tmp_path / "status/software-update-status.json").read_text())
     assert status["state"] == "installed"
+    with pytest.raises(SoftwareUpdateError, match="outside the offline payload"):
+        import_local_release(
+            project_root=tmp_path,
+            status_root=tmp_path / "status",
+            release_root=tmp_path / "software",
+            archive=archive,
+            checksum=checksum,
+            provenance=provenance,
+            source_repo=archive,
+            trust_key=tmp_path / "trust" / "release-signing-key.asc",
+            tag=tag,
+            bundle_root=bundle_root,
+        )
+    inserted_tag = bundle_root / "signed-tag.bundle"
+    inserted_tag.write_bytes(b"must remain a separate release asset")
+    with pytest.raises(SoftwareUpdateError, match="extras"):
+        software_module._validate_offline_bundle(bundle_root, archive, checksum, provenance, tag)
+    inserted_tag.unlink()
     monkeypatch.setattr(software_module.platform, "machine", lambda: "aarch64")
     with pytest.raises(SoftwareUpdateError, match="requires an x86_64/amd64 host"):
         software_module._validate_offline_bundle(bundle_root, archive, checksum, provenance, tag)

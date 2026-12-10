@@ -901,7 +901,8 @@ _MANAGER_HTML = """<!doctype html>
 <button id="software-rollback" class="secondary" type="button" hidden>Restore authenticated previous release</button>
 <p class="meta">Offline-update bundles in v0.1 require amd64/x86_64. Online installation
 continues to support amd64 and arm64; authenticated arm64 offline bundles are coming soon
-(tracked in GitHub issue #18).</p>
+(tracked in GitHub issue #18). Offline import requires the unchanged attested payload plus its
+separately published signed-tag evidence.</p>
 </section>
 </main></body></html>"""
 

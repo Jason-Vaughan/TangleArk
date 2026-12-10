@@ -128,9 +128,10 @@ jobs:
           grep -E '^TangleArk-Offline-Manifest-SHA256: [0-9a-f]{64}$' offline-manifest-digest.txt
           tar --sort=name --mtime='UTC 1970-01-01' --owner=0 --group=0 --numeric-owner \
             -C dist -cf - "tangleark-$RELEASE_TAG-offline" \
-            | gzip -n >"dist/tangleark-$RELEASE_TAG-offline-candidate.tar.gz"
-          sha256sum "dist/tangleark-$RELEASE_TAG-offline-candidate.tar.gz" \
-            >"dist/tangleark-$RELEASE_TAG-offline-candidate.tar.gz.sha256"
+            | gzip -n >"dist/tangleark-$RELEASE_TAG-offline.tar.gz"
+          ( cd dist && sha256sum "tangleark-$RELEASE_TAG-offline.tar.gz" ) \
+            >"dist/tangleark-$RELEASE_TAG-offline.tar.gz.sha256"
+          ( cd dist && sha256sum -c "tangleark-$RELEASE_TAG-offline.tar.gz.sha256" )
 
       - name: Prove locked install from empty cache with no network
         run: |
@@ -174,11 +175,11 @@ jobs:
         with:
           subject-path: ${{ github.workspace }}/dist/tangleark-${{ inputs.tag }}.tar.gz
 
-      - name: Attest exact offline candidate bytes
+      - name: Attest exact final-named offline bytes
         id: offline-attest
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
-          subject-path: ${{ github.workspace }}/dist/tangleark-${{ inputs.tag }}-offline-candidate.tar.gz
+          subject-path: ${{ github.workspace }}/dist/tangleark-${{ inputs.tag }}-offline.tar.gz
 
       - name: Upload pre-tag candidate evidence
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -188,8 +189,8 @@ jobs:
             dist/tangleark-${{ inputs.tag }}.tar.gz
             dist/tangleark-${{ inputs.tag }}.tar.gz.sha256
             dist/tangleark-${{ inputs.tag }}.provenance.json
-            dist/tangleark-${{ inputs.tag }}-offline-candidate.tar.gz
-            dist/tangleark-${{ inputs.tag }}-offline-candidate.tar.gz.sha256
+            dist/tangleark-${{ inputs.tag }}-offline.tar.gz
+            dist/tangleark-${{ inputs.tag }}-offline.tar.gz.sha256
             offline-manifest-digest.txt
           if-no-files-found: error
           retention-days: 7

@@ -739,11 +739,17 @@ def _import_local_release_locked(
         raise SoftwareUpdateError("ordinary local import rejects replay or downgrade releases")
     if bundle_root is None:
         raise SoftwareUpdateError("a self-contained offline bundle is required")
-    wheelhouse, image_archives, tag_bundle, manifest_sha = _validate_offline_bundle(
+    wheelhouse, image_archives, manifest_sha = _validate_offline_bundle(
         bundle_root, archive, checksum, provenance, tag
     )
-    if source_repo.resolve() != tag_bundle.resolve():
-        raise SoftwareUpdateError("signed tag source must be the exact offline bundle member")
+    if source_repo.is_symlink() or not source_repo.is_file():
+        raise SoftwareUpdateError("separate signed tag evidence must be a regular local file")
+    try:
+        source_repo.resolve().relative_to(bundle_root.resolve())
+    except ValueError:
+        pass
+    else:
+        raise SoftwareUpdateError("signed tag evidence must remain outside the offline payload")
     archive_sha = _sha256(archive)
     expected_name = f"tangleark-{tag}.tar.gz"
     if checksum.read_text(encoding="utf-8").strip() != f"{archive_sha}  {expected_name}":
@@ -819,7 +825,7 @@ def _validate_offline_bundle(
     checksum: Path,
     provenance: Path,
     tag: str,
-) -> tuple[Path, tuple[Path, ...], Path, str]:
+) -> tuple[Path, tuple[Path, ...], str]:
     root = bundle_root.resolve()
     if bundle_root.is_symlink() or not root.is_dir():
         raise SoftwareUpdateError("offline bundle root must be a local directory")
@@ -836,9 +842,6 @@ def _validate_offline_bundle(
         raise SoftwareUpdateError("release checksum must be the exact offline bundle member")
     if provenance.resolve() != expected_provenance.resolve() or provenance.is_symlink():
         raise SoftwareUpdateError("release provenance must be the exact offline bundle member")
-    tag_bundle = root / "signed-tag.bundle"
-    if tag_bundle.is_symlink() or not tag_bundle.is_file():
-        raise SoftwareUpdateError("offline bundle signed tag evidence is missing")
     manifest_path = root / "offline-bundle.manifest.json"
     try:
         manifest_bytes = manifest_path.read_bytes()
@@ -895,7 +898,7 @@ def _validate_offline_bundle(
     actual = {
         str(path.relative_to(root))
         for path in root.rglob("*")
-        if path.is_file() and path.name not in {"signed-tag.bundle", "offline-bundle.manifest.json"}
+        if path.is_file() and path.name != "offline-bundle.manifest.json"
     }
     if actual != set(declared):
         raise SoftwareUpdateError("offline bundle manifest is incomplete or contains extras")
@@ -933,7 +936,7 @@ def _validate_offline_bundle(
         or any(declared[str(path.relative_to(root))]["role"] != "image" for path in image_archives)
     ):
         raise SoftwareUpdateError("offline bundle OCI payloads are incomplete")
-    return wheelhouse, image_archives, tag_bundle, hashlib.sha256(manifest_bytes).hexdigest()
+    return wheelhouse, image_archives, hashlib.sha256(manifest_bytes).hexdigest()
 
 
 def _archive_member_bytes(archive: Path, member_name: str, limit: int) -> bytes:

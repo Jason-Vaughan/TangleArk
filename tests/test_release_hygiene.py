@@ -1513,6 +1513,7 @@ def test_pre_tag_producer_has_minimal_permissions_and_cannot_publish() -> None:
 
 def test_final_release_promotes_exact_attested_candidate_without_rebuilding() -> None:
     workflow = RELEASE_ATTESTATION.read_text(encoding="utf-8")
+    producer = PRE_TAG_ARTIFACT.read_text(encoding="utf-8")
     assert "pre-tag-tangleark-$GITHUB_REF_NAME-$RELEASE_COMMIT" in workflow
     assert workflow.count("gh attestation verify") >= 2
     assert "offline-manifest-digest.txt" in workflow
@@ -1525,6 +1526,14 @@ def test_final_release_promotes_exact_attested_candidate_without_rebuilding() ->
     assert 'cmp "$offline/tangleark-$GITHUB_REF_NAME.tar.gz"' in workflow
     assert 'cmp "$offline/tangleark-$GITHUB_REF_NAME.tar.gz.sha256"' in workflow
     assert "tangleark-$GITHUB_REF_NAME-offline.tar.gz" in workflow
+    assert "tangleark-$RELEASE_TAG-offline.tar.gz" in producer
+    assert "offline-candidate.tar.gz" not in workflow
+    assert "offline-candidate.tar.gz" not in producer
+    assert "tangleark-$GITHUB_REF_NAME.signed-tag.bundle" in workflow
+    assert 'git bundle create "dist/tangleark-$GITHUB_REF_NAME.signed-tag.bundle"' in workflow
+    assert 'git bundle create "$offline/' not in workflow
+    assert "--sort=name" not in workflow
+    assert "gzip -n" not in workflow
     assert "build-release-bundle.sh" not in workflow
     assert "build-offline-update-bundle.sh" not in workflow
     assert "persist-credentials: false" in workflow

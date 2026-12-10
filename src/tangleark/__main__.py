@@ -244,7 +244,12 @@ def build_parser() -> argparse.ArgumentParser:
     import_parser.add_argument("--archive", type=Path, required=True)
     import_parser.add_argument("--checksum", type=Path, required=True)
     import_parser.add_argument("--provenance", type=Path, required=True)
-    import_parser.add_argument("--source-repo", type=Path, required=True)
+    import_parser.add_argument(
+        "--signed-tag-bundle",
+        type=Path,
+        required=True,
+        help="separately published signed-tag bundle outside the offline payload directory",
+    )
     import_parser.add_argument("--trust-key", type=Path, required=True)
     import_parser.add_argument("--tag", required=True)
     import_parser.add_argument("--current-version", default=_installed_release_tag())
@@ -483,7 +488,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 archive=args.archive,
                 checksum=args.checksum,
                 provenance=args.provenance,
-                source_repo=args.source_repo,
+                source_repo=args.signed_tag_bundle,
                 trust_key=args.trust_key,
                 tag=args.tag,
                 current_version=args.current_version,

@@ -76,12 +76,12 @@ jobs:
           mv "$RUNNER_TEMP/pre-tag/dist" dist
           mv "$RUNNER_TEMP/pre-tag/offline-manifest-digest.txt" .
           ( cd dist && sha256sum -c "tangleark-$GITHUB_REF_NAME.tar.gz.sha256" )
-          ( cd dist && sha256sum -c "tangleark-$GITHUB_REF_NAME-offline-candidate.tar.gz.sha256" )
+          ( cd dist && sha256sum -c "tangleark-$GITHUB_REF_NAME-offline.tar.gz.sha256" )
           gh attestation verify "dist/tangleark-$GITHUB_REF_NAME.tar.gz" \
             --repo "$GITHUB_REPOSITORY"
-          gh attestation verify "dist/tangleark-$GITHUB_REF_NAME-offline-candidate.tar.gz" \
+          gh attestation verify "dist/tangleark-$GITHUB_REF_NAME-offline.tar.gz" \
             --repo "$GITHUB_REPOSITORY"
-          tar -xzf "dist/tangleark-$GITHUB_REF_NAME-offline-candidate.tar.gz" -C dist
+          tar -xzf "dist/tangleark-$GITHUB_REF_NAME-offline.tar.gz" -C dist
           offline="dist/tangleark-$GITHUB_REF_NAME-offline"
           cmp "$offline/tangleark-$GITHUB_REF_NAME.tar.gz" \
             "dist/tangleark-$GITHUB_REF_NAME.tar.gz"
@@ -122,12 +122,10 @@ jobs:
           offline="dist/tangleark-$GITHUB_REF_NAME-offline"
           manifest_sha=$(sha256sum "$offline/offline-bundle.manifest.json" | cut -d' ' -f1)
           test "$marker" = "TangleArk-Offline-Manifest-SHA256: $manifest_sha"
-          git bundle create "$offline/signed-tag.bundle" "refs/tags/$GITHUB_REF_NAME"
-          tar --sort=name --mtime='UTC 1970-01-01' --owner=0 --group=0 --numeric-owner \
-            -C dist -cf - "tangleark-$GITHUB_REF_NAME-offline" \
-            | gzip -n >"dist/tangleark-$GITHUB_REF_NAME-offline.tar.gz"
-          sha256sum "dist/tangleark-$GITHUB_REF_NAME-offline.tar.gz" \
-            >"dist/tangleark-$GITHUB_REF_NAME-offline.tar.gz.sha256"
+          git bundle create "dist/tangleark-$GITHUB_REF_NAME.signed-tag.bundle" \
+            "refs/tags/$GITHUB_REF_NAME"
+          ( cd dist && sha256sum -c \
+            "tangleark-$GITHUB_REF_NAME-offline.tar.gz.sha256" )
 
       - name: Prove locked install from empty cache with no network
         run: |
@@ -193,10 +191,15 @@ jobs:
         with:
           subject-path: ${{ github.workspace }}/dist/tangleark-${{ github.ref_name }}.tar.gz
 
-      - name: Attest final offline release bundle
+      - name: Re-attest unchanged final-named offline bytes
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-path: ${{ github.workspace }}/dist/tangleark-${{ github.ref_name }}-offline.tar.gz
+
+      - name: Attest separate signed-tag evidence
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: ${{ github.workspace }}/dist/tangleark-${{ github.ref_name }}.signed-tag.bundle
 
       - name: Publish persistent authenticated release assets
         env:
@@ -213,6 +216,7 @@ jobs:
             "dist/tangleark-$GITHUB_REF_NAME.provenance.json"
             "dist/tangleark-$GITHUB_REF_NAME-offline.tar.gz"
             "dist/tangleark-$GITHUB_REF_NAME-offline.tar.gz.sha256"
+            "dist/tangleark-$GITHUB_REF_NAME.signed-tag.bundle"
           )
           existing=$(gh release view "$GITHUB_REF_NAME" --json assets --jq '.assets[].name')
           expected_names=$(printf '%s\n' "${assets[@]##*/}" | sort)
@@ -254,5 +258,6 @@ jobs:
             dist/tangleark-${{ github.ref_name }}.provenance.json
             dist/tangleark-${{ github.ref_name }}-offline.tar.gz
             dist/tangleark-${{ github.ref_name }}-offline.tar.gz.sha256
+            dist/tangleark-${{ github.ref_name }}.signed-tag.bundle
           if-no-files-found: error
           retention-days: 7

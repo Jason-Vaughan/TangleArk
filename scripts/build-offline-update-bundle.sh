@@ -102,9 +102,6 @@ manifest = {
 PY
 rm "$images_tsv"
 
-if [ "$mode" != "--candidate" ]; then
-  git bundle create "$bundle/signed-tag.bundle" "refs/tags/$tag"
-fi
 manifest_sha=$(python3 - "$bundle/offline-bundle.manifest.json" <<'PY'
 import hashlib, pathlib, sys
 print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())

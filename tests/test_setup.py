@@ -116,10 +116,23 @@ def test_configure_is_idempotent_and_preserves_generated_secret(
 
     assert path.read_text(encoding="utf-8") == first
     assert "TANGLEARK_MANAGER_TOKEN=" in first
+    assert "TANGLEARK_RUNTIME_MODE=online" in first
     assert "TANGLEARK_ROUTE_IDENTITY=" not in first
     assert f"TANGLEARK_STAGING_PATH={tmp_path / 'staging'}" in first
     assert path.stat().st_mode & 0o777 == 0o600
     assert (archive / "tangleark_fixture.zim").read_bytes() == b"fixture"
+
+    path.write_text(
+        "\n".join(
+            line
+            for line in first.splitlines()
+            if not line.startswith("TANGLEARK_RUNTIME_MODE=")
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    configure(plan)
+    assert "TANGLEARK_RUNTIME_MODE=offline" in path.read_text(encoding="utf-8")
 
     retired_sharing_values = {
         "TANGLEARK_ROUTE_IDENTITY": f"ta1_{'x' * 43}",
@@ -228,8 +241,12 @@ def test_start_uses_only_images_pulled_during_the_validated_phase(
     ]
     assert ([*compose, "up", "-d", "--wait", "--pull", "never"], deploy) in observed
     assert all("HOSTILE" not in " ".join(command) for command, _cwd in observed)
-    assert observed[-2] == (
+    assert observed[-3] == (
         ["systemctl", "--user", "enable", "--now", "tangleark-manager.service"],
+        tmp_path,
+    )
+    assert observed[-2] == (
+        ["systemctl", "--user", "enable", "--now", "tangleark-software-update.timer"],
         tmp_path,
     )
     assert observed[-1] == (
@@ -279,6 +296,22 @@ def test_manager_service_uses_loopback_and_only_required_write_paths(tmp_path: P
     assert "RestrictSUIDSGID=true" in content
     assert "ProtectSystem=strict" in content
     assert service.stat().st_mode & 0o777 == 0o600
+    helper = service.with_name("tangleark-software-update.service")
+    timer = service.with_name("tangleark-software-update.timer")
+    helper_content = helper.read_text(encoding="utf-8")
+    assert "software-update-helper" in helper_content
+    assert "Type=oneshot" in helper_content
+    assert "EnvironmentFile=" not in helper_content
+    assert "IPAddressDeny=any" in helper_content
+    assert "IPAddressAllow=localhost" in helper_content
+    assert "ReadWritePaths=" in helper_content
+    assert str(service.parent) in helper_content
+    assert service.parent.name == "tangleark-managed"
+    assert str(service.parent.parent / "unrelated.service") not in helper_content
+    assert str(status.parent / "software") not in content
+    assert "OnUnitActiveSec=24h" in timer.read_text(encoding="utf-8")
+    assert helper.stat().st_mode & 0o777 == 0o600
+    assert timer.stat().st_mode & 0o777 == 0o600
 
     (deploy / ".env").write_text(
         "TANGLEARK_MANAGER_TOKEN=secret\n"

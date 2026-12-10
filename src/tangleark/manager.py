@@ -34,6 +34,7 @@ from tangleark.library import (
     mutation_lease,
 )
 from tangleark.registry import RegistryError
+from tangleark.software_update import SoftwareUpdateControl, SoftwareUpdateError
 from tangleark.updates import UpdateCandidate, UpdateDiscoveryError, discover_updates
 
 _MAX_KIWIX_CATALOG_BYTES = 1_048_576
@@ -84,6 +85,9 @@ class ManagerConfig:
         "--no-deps",
         "kiwix",
     )
+    project_root: Path = Path(".")
+    release_tag: str = "Unknown"
+    release_commit: str = ""
 
 
 def parse_reload_command(value: str) -> tuple[str, ...]:
@@ -136,6 +140,12 @@ class ManagerState:
         self.cancel_requested = threading.Event()
         self.available_updates: dict[str, UpdateCandidate] = {}
         self._check_generation = 0
+        self.software = SoftwareUpdateControl(
+            status_root=config.status_path.parent,
+            offline=config.offline_mode,
+            current_version=config.release_tag,
+            current_commit=config.release_commit,
+        )
         if recovered_interruption:
             self._publish_operation()
             self._audit(
@@ -572,6 +582,11 @@ def _handler(state: ManagerState) -> type[BaseHTTPRequestHandler]:
                             "capacity": state.capacity_status(),
                             "offline_mode": state.config.offline_mode,
                             "archive_origin": state.config.archive_origin,
+                            "software_update": state.software.public_status(),
+                            "release": {
+                                "version": state.config.release_tag,
+                                "commit": state.config.release_commit,
+                            },
                         },
                     )
                 elif path == "/api/libraries":
@@ -585,7 +600,7 @@ def _handler(state: ManagerState) -> type[BaseHTTPRequestHandler]:
                     )
                 else:
                     self._json(HTTPStatus.NOT_FOUND, {"error": "not found"})
-            except (LibraryError, RegistryError, OSError) as error:
+            except (SoftwareUpdateError, LibraryError, RegistryError, OSError) as error:
                 self._json(HTTPStatus.BAD_REQUEST, {"error": str(error)})
 
         def do_POST(self) -> None:
@@ -600,6 +615,23 @@ def _handler(state: ManagerState) -> type[BaseHTTPRequestHandler]:
                 path = urlsplit(self.path).path
                 if path == "/api/libraries/check-updates":
                     self._json(HTTPStatus.OK, {"updates": state.check_updates()})
+                elif path == "/api/software-updates/preference":
+                    state.software.set_automatic(payload.get("automatic"))
+                    self._json(HTTPStatus.OK, {"software_update": state.software.public_status()})
+                elif path == "/api/software-updates/check":
+                    self._json(
+                        HTTPStatus.ACCEPTED, {"software_update": state.software.request("check")}
+                    )
+                elif path == "/api/software-updates/install":
+                    self._json(
+                        HTTPStatus.ACCEPTED,
+                        {"software_update": state.software.request("install")},
+                    )
+                elif path == "/api/software-updates/rollback":
+                    self._json(
+                        HTTPStatus.ACCEPTED,
+                        {"software_update": state.software.request("rollback")},
+                    )
                 elif path == "/api/libraries/install":
                     state.start_fetch(
                         _required(payload, "collection_id"),
@@ -627,7 +659,13 @@ def _handler(state: ManagerState) -> type[BaseHTTPRequestHandler]:
                     self._json(HTTPStatus.OK, {"ok": True, "trash_path": str(destination)})
                 else:
                     self._json(HTTPStatus.NOT_FOUND, {"error": "not found"})
-            except (ManagerError, LibraryError, RegistryError, ValueError) as error:
+            except (
+                ManagerError,
+                SoftwareUpdateError,
+                LibraryError,
+                RegistryError,
+                ValueError,
+            ) as error:
                 self._json(HTTPStatus.BAD_REQUEST, {"error": str(error)})
 
         def _authenticated(self) -> bool:
@@ -853,6 +891,13 @@ _MANAGER_HTML = """<!doctype html>
 <button id="cancel" class="secondary" type="button" hidden>Cancel download</button></div>
 <div id="operation" class="notice">Connect to view local status.</div>
 <div id="libraries"></div></section>
+<section class="card"><div class="section-title"><h2>Software updates</h2>
+<button id="software-check" class="secondary" type="button">Check now</button></div>
+<label class="row"><input id="software-automatic" type="checkbox"> Automatic software updates</label>
+<p id="software-status" class="notice">Connect to view software update status.</p>
+<button id="software-install" type="button" hidden>Install authenticated update</button>
+<button id="software-rollback" class="secondary" type="button" hidden>Restore authenticated previous release</button>
+</section>
 </main></body></html>"""
 
 _MANAGER_CSS = """
@@ -878,6 +923,9 @@ _MANAGER_JS = r"""
 const byId=(id)=>document.getElementById(id);
 const token=byId('token'),libraries=byId('libraries'),operation=byId('operation');
 const cancel=byId('cancel'),checkUpdates=byId('check-updates');
+const softwareCheck=byId('software-check'),softwareAutomatic=byId('software-automatic');
+const softwareStatus=byId('software-status'),softwareInstall=byId('software-install');
+const softwareRollback=byId('software-rollback');
 let availableUpdates=new Map(),lastCheckMessage='',offlineMode=false;
 const headers=()=>({'Authorization':'Bearer '+token.value,
   'X-TangleArk-CSRF':token.value,'Content-Type':'application/json'});
@@ -926,9 +974,20 @@ function renderStatus(status){const running=status.operation.state==='running';c
   if(!running&&status.offline_mode)text='Offline mode — online checks and installs are disabled.';
   else if(!running&&lastCheckMessage)text=lastCheckMessage;
   operation.textContent=text}
+function renderSoftware(status){const update=status.software_update;softwareAutomatic.checked=update.automatic;
+  softwareAutomatic.disabled=update.offline;softwareCheck.disabled=update.offline;
+  softwareStatus.textContent=`State: ${update.state}. ${update.message} `+
+    `Current installed release: ${update.current_version} (${update.current_sha}). `+
+    `Installed release date: ${update.current_release_date}. `+
+    `Available version: ${update.available_version||'None'}. `+
+    `Last checked: ${update.checked_at||'Not yet checked'}. Last result: ${update.last_result}`+
+    (update.error?` Error: ${update.error}.`:'')+
+    (update.rollback?` Rollback outcome: ${update.rollback}`:'');softwareInstall.hidden=update.state!=='available';
+  softwareRollback.hidden=!update.rollback_available;
+  softwareInstall.disabled=update.offline}
 async function refresh(){try{const [catalog,status]=await Promise.all([api('/api/libraries'),api('/api/status')]);
   offlineMode=status.offline_mode===true;checkUpdates.disabled=offlineMode;
-  renderLibraries(catalog.libraries,status);renderStatus(status)}catch(error){operation.textContent=error.message}}
+  renderLibraries(catalog.libraries,status);renderStatus(status);renderSoftware(status)}catch(error){operation.textContent=error.message}}
 byId('connect').addEventListener('click',refresh);
 checkUpdates.addEventListener('click',async()=>{checkUpdates.disabled=true;availableUpdates.clear();
   lastCheckMessage='';operation.textContent='Checking the official Kiwix catalog…';
@@ -942,5 +1001,19 @@ checkUpdates.addEventListener('click',async()=>{checkUpdates.disabled=true;avail
   finally{checkUpdates.disabled=offlineMode}});
 cancel.addEventListener('click',async()=>{try{await api('/api/libraries/cancel',{method:'POST',body:'{}'});await refresh()}
   catch(error){operation.textContent=error.message}});
+softwareAutomatic.addEventListener('change',async()=>{try{await api('/api/software-updates/preference',
+  {method:'POST',body:JSON.stringify({automatic:softwareAutomatic.checked})});await refresh()}
+  catch(error){softwareStatus.textContent=error.message}});
+softwareCheck.addEventListener('click',async()=>{softwareCheck.disabled=true;softwareStatus.textContent='Checking now…';
+  try{const result=await api('/api/software-updates/check',{method:'POST',body:'{}'});
+    softwareStatus.textContent=result.software_update.message;await refresh()}
+  catch(error){softwareStatus.textContent=error.message}finally{softwareCheck.disabled=offlineMode}});
+softwareInstall.addEventListener('click',async()=>{softwareInstall.disabled=true;softwareStatus.textContent='Installing update…';
+  try{await api('/api/software-updates/install',{method:'POST',body:'{}'});await refresh()}
+  catch(error){softwareStatus.textContent=error.message}finally{softwareInstall.disabled=false}});
+softwareRollback.addEventListener('click',async()=>{softwareRollback.disabled=true;
+  softwareStatus.textContent='Authenticating and restoring the previous release…';
+  try{await api('/api/software-updates/rollback',{method:'POST',body:'{}'});await refresh()}
+  catch(error){softwareStatus.textContent=error.message}finally{softwareRollback.disabled=false}});
 window.setInterval(()=>{if(token.value)refresh()},2000);
 """

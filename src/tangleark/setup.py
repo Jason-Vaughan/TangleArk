@@ -16,6 +16,7 @@ import subprocess
 import sys
 import unicodedata
 from dataclasses import dataclass
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
 from tangleark.manager import ManagerError, parse_reload_command
@@ -134,6 +135,7 @@ def configure(plan: SetupPlan, *, hostname: str = "localhost") -> Path:
     plan.staging_root.mkdir(parents=True, exist_ok=True)
     plan.status_root.mkdir(parents=True, exist_ok=True)
     env_path = deploy_root / ".env"
+    default_runtime_mode = "offline" if env_path.exists() else "online"
     previous = _read_env(env_path)
     manager_token = previous.get("TANGLEARK_MANAGER_TOKEN") or secrets.token_urlsafe(32)
     resolved_compose = shlex.join(plan.compose_command or (plan.docker, "compose"))
@@ -151,7 +153,15 @@ def configure(plan: SetupPlan, *, hostname: str = "localhost") -> Path:
         "TANGLEARK_STAGING_PATH": str(plan.staging_root),
         "TANGLEARK_STATUS_PATH": str(plan.status_root),
         "TANGLEARK_COMPOSE_COMMAND": configured_compose,
+        # This operator-owned installation value is the authority used by both
+        # the manager and the restart-independent updater.  Absence is Online
+        # only for a freshly generated file; readers otherwise fail closed.
+        "TANGLEARK_RUNTIME_MODE": previous.get(
+            "TANGLEARK_RUNTIME_MODE", default_runtime_mode
+        ),
     }
+    if values["TANGLEARK_RUNTIME_MODE"] not in {"online", "offline"}:
+        raise SetupError("TANGLEARK_RUNTIME_MODE must be online or offline")
     for optional in (
         "TANGLEARK_BROWSER_MANAGER_URL",
         "TANGLEARK_MANAGER_ORIGIN",
@@ -198,10 +208,23 @@ def start(plan: SetupPlan) -> None:
     _run([*compose, "config", "--quiet"], cwd=deploy)
     _run([*compose, "pull"], cwd=deploy)
     _run([*compose, "up", "-d", "--wait", "--pull", "never"], cwd=deploy)
-    install_manager_service(plan)
+    manager_unit = install_manager_service(plan)
+    for name in (
+        "tangleark-manager.service",
+        "tangleark-software-update.service",
+        "tangleark-software-update.timer",
+    ):
+        _run(
+            [plan.systemctl, "--user", "link", "--force", str(manager_unit.parent / name)],
+            cwd=plan.project_root,
+        )
     _run([plan.systemctl, "--user", "daemon-reload"], cwd=plan.project_root)
     _run(
         [plan.systemctl, "--user", "enable", "--now", "tangleark-manager.service"],
+        cwd=plan.project_root,
+    )
+    _run(
+        [plan.systemctl, "--user", "enable", "--now", "tangleark-software-update.timer"],
         cwd=plan.project_root,
     )
     _run(
@@ -216,20 +239,27 @@ def install_manager_service(
     user_config_root: Path | None = None,
     python_executable: Path | None = None,
     release_commit: str | None = None,
+    release_tag: str | None = None,
+    config_path: Path | None = None,
 ) -> Path:
     """Atomically install a hardened user service for the loopback-only manager."""
     if release_commit is not None and not re.fullmatch(r"[0-9a-f]{40}", release_commit):
         raise SetupError("manager unit release commit must be a full SHA")
+    if release_tag is not None and not re.fullmatch(r"v\d+\.\d+\.\d+", release_tag):
+        raise SetupError("manager unit release tag must be a stable version")
     service_path = user_systemd_unit(user_config_root)
     python = python_executable or Path(sys.executable)
     if not python.is_absolute():
         raise SetupError("manager Python executable must be absolute")
     python = Path(os.path.abspath(python))
     root = plan.project_root
-    env_path = root / "deploy" / ".env"
+    env_path = (config_path or root / "deploy" / ".env").resolve()
     if _read_regular_optional(env_path) is None:
         raise SetupError("deploy/.env is missing; configure the deployment first")
     environment = _read_env(env_path)
+    runtime_mode = environment.get("TANGLEARK_RUNTIME_MODE", "offline")
+    if runtime_mode not in {"online", "offline"}:
+        raise SetupError("deploy/.env must define TANGLEARK_RUNTIME_MODE as online or offline")
     hostname = environment.get("TANGLEARK_HOSTNAME", "localhost")
     if not _HOSTNAME.fullmatch(hostname):
         raise SetupError("deploy/.env contains an invalid TANGLEARK_HOSTNAME")
@@ -271,7 +301,11 @@ def install_manager_service(
         str(root / "deploy"),
         "--zimcheck",
         plan.zimcheck,
+        "--project-root",
+        str(root),
     ]
+    if runtime_mode == "offline":
+        arguments.append("--offline")
     writable_paths = [plan.archive_root, plan.staging_root, plan.status_root]
     if uses_sudo:
         writable_paths.append(Path("/run/sudo"))
@@ -279,6 +313,8 @@ def install_manager_service(
     release_line = (
         f"Environment=TANGLEARK_RELEASE_COMMIT={release_commit}\n" if release_commit else ""
     )
+    if release_tag:
+        release_line += f"Environment=TANGLEARK_RELEASE_TAG={release_tag}\n"
     content = f"""[Unit]
 Description=TangleArk authenticated library manager
 After=network.target
@@ -302,7 +338,112 @@ LockPersonality=true
 WantedBy=default.target
 """
     atomic_write(service_path, content.encode(), mode=0o600)
+    _install_software_update_units(
+        plan,
+        python=python,
+        release_tag=release_tag or _installed_release_tag(),
+        release_commit=release_commit or ("0" * 40),
+        unit_root=service_path.parent,
+        config_path=env_path,
+        runtime_mode=runtime_mode,
+    )
     return service_path
+
+
+def _installed_release_tag() -> str:
+    try:
+        return f"v{version('tangleark')}"
+    except PackageNotFoundError:
+        return "v0.0.0"
+
+
+def _install_software_update_units(
+    plan: SetupPlan,
+    *,
+    python: Path,
+    release_tag: str,
+    release_commit: str,
+    unit_root: Path,
+    config_path: Path,
+    runtime_mode: str,
+) -> None:
+    """Install a separate restart-independent updater service and timer."""
+    software_root = plan.status_root.parent / "software"
+    trust_root = plan.status_root.parent / "trust"
+    trust_key = trust_root / "release-signing-key.asc"
+    if not trust_key.exists():
+        key = _read_regular_optional(plan.project_root / ".github" / "release-signing-key.asc")
+        if key is None:
+            key = _read_regular_optional(
+                Path(__file__).resolve().parents[2] / ".github" / "release-signing-key.asc"
+            )
+        if key is None:
+            raise SetupError("release signing public key is missing")
+        atomic_write(trust_key, key, mode=0o644)
+    elif _read_regular_optional(trust_key) is None:
+        raise SetupError("external release signing public key is not a regular file")
+    arguments = [
+        str(python),
+        "-m",
+        "tangleark",
+        "software-update-helper",
+        "--project-root",
+        str(plan.project_root),
+        "--status-root",
+        str(plan.status_root),
+        "--release-root",
+        str(software_root),
+        "--current-version",
+        release_tag,
+        "--current-commit",
+        release_commit,
+        "--trust-key",
+        str(trust_key),
+        "--config-path",
+        str(config_path),
+    ]
+    writable_paths = (
+        plan.status_root,
+        software_root,
+        # Atomic sibling-temp publication requires write access to the
+        # containing directory.  This directory is dedicated to TangleArk's
+        # three units, so the updater gains no authority over unrelated units.
+        unit_root,
+    )
+    writable = " ".join(_systemd_quote(str(path)) for path in writable_paths)
+    network_isolation = (
+        "IPAddressDeny=any\nIPAddressAllow=localhost\n" if runtime_mode == "offline" else ""
+    )
+    service = f"""[Unit]
+Description=TangleArk authenticated software updater
+After=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory={_systemd_quote(str(plan.project_root))}
+ExecStart={" ".join(_systemd_quote(argument) for argument in arguments)}
+NoNewPrivileges=true
+PrivateTmp=true
+{network_isolation}ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths={writable}
+RestrictSUIDSGID=true
+LockPersonality=true
+"""
+    timer = """[Unit]
+Description=Check for authenticated TangleArk software releases
+
+[Timer]
+OnBootSec=5m
+OnUnitActiveSec=24h
+Persistent=true
+Unit=tangleark-software-update.service
+
+[Install]
+WantedBy=timers.target
+"""
+    atomic_write(unit_root / "tangleark-software-update.service", service.encode(), mode=0o600)
+    atomic_write(unit_root / "tangleark-software-update.timer", timer.encode(), mode=0o600)
 
 
 def user_systemd_unit(user_config_root: Path | None = None) -> Path:
@@ -316,7 +457,7 @@ def user_systemd_unit(user_config_root: Path | None = None) -> Path:
         raise SetupError("XDG_CONFIG_HOME must be absolute")
     if root.is_symlink():
         raise SetupError("XDG_CONFIG_HOME must not be a symlink")
-    return root / "systemd" / "user" / "tangleark-manager.service"
+    return root / "systemd" / "user" / "tangleark-managed" / "tangleark-manager.service"
 
 
 def atomic_write(destination: Path, data: bytes, *, mode: int = 0o600) -> None:
@@ -351,11 +492,13 @@ def atomic_write(destination: Path, data: bytes, *, mode: int = 0o600) -> None:
         os.close(directory)
 
 
-def compose_invocation(project_root: Path, prefix: tuple[str, ...]) -> tuple[str, ...]:
+def compose_invocation(
+    project_root: Path, prefix: tuple[str, ...], *, env_path: Path | None = None
+) -> tuple[str, ...]:
     """Return a Compose prefix bound to the tracked file and explicit environment."""
     root = project_root.resolve()
     deploy = root / "deploy"
-    env_file = deploy / ".env"
+    env_file = (env_path or deploy / ".env").resolve()
     compose_file = deploy / "compose.yaml"
     _require_regular_file(env_file, "deploy/.env")
     _require_regular_file(compose_file, "deploy/compose.yaml")

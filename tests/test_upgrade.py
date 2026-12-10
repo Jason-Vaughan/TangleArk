@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import stat
 import subprocess
+import tarfile
 from pathlib import Path
 
 import pytest
@@ -16,6 +19,491 @@ _REAL_GIT = upgrade_impl.shutil.which("git")
 _PREVIOUS = "a" * 40
 _TARGET = "b" * 40
 _TRUSTED = {"A1B2C3"}
+
+
+def test_archive_success_uses_full_sha_slot_and_external_configuration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    previous = tmp_path / "previous"
+    (previous / "deploy").mkdir(parents=True)
+    env_bytes = b"TANGLEARK_PORT=8080\nTANGLEARK_MANAGER_TOKEN=" + (b"x" * 32) + b"\n"
+    (previous / "deploy" / ".env").write_bytes(env_bytes)
+    source = tmp_path / "source" / "tangleark-v0.1.2"
+    (source / "deploy").mkdir(parents=True)
+    (source / "deploy" / "compose.yaml").write_text("services: {}\n", encoding="utf-8")
+    archive = tmp_path / "release.tar.gz"
+    with tarfile.open(archive, "w:gz") as bundle:
+        bundle.add(source, arcname=source.name)
+    unit = tmp_path / "tangleark-manager.service"
+    unit.write_bytes(b"old unit")
+    monkeypatch.setattr(upgrade_impl, "user_systemd_unit", lambda: unit)
+    monkeypatch.setattr(upgrade_impl, "_upgrade_tools", lambda: ("docker", "uv", "systemctl"))
+    monkeypatch.setattr(upgrade_impl, "_unit_state", lambda *_args: False)
+    monkeypatch.setattr(upgrade_impl, "_install_archive_unit", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(upgrade_impl, "_deploy", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(upgrade_impl, "_health_check_release", lambda *_args, **_kwargs: None)
+    commands: list[list[str]] = []
+    monkeypatch.setattr(upgrade_impl, "_run", lambda arguments, *, cwd: commands.append(arguments))
+    commit = "5" * 40
+    release_root = tmp_path / "software"
+    evidence = tmp_path / "signed-tag.bundle"
+    evidence.write_bytes(b"retained signed tag")
+
+    result = upgrade_impl.upgrade_archive(
+        previous,
+        archive,
+        "v0.1.2",
+        commit,
+        release_root=release_root,
+        evidence_bundle=evidence,
+    )
+
+    assert result == release_root / "releases" / commit
+    assert (release_root / "current").resolve() == result
+    assert (release_root / "config" / "deploy.env").read_bytes() == env_bytes
+    assert not (result / "deploy" / ".env").exists()
+    assert not (release_root / "transaction.json").exists()
+    assert ["systemctl", "--user", "enable", "--now", "tangleark-software-update.timer"] in commands
+
+
+def test_archive_upgrade_forced_health_failure_restores_previous_release(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    previous = tmp_path / "previous"
+    (previous / "deploy").mkdir(parents=True)
+    (previous / "deploy" / ".env").write_text("TANGLEARK_PORT=8080\n", encoding="utf-8")
+    source = tmp_path / "source" / "tangleark-v0.1.2"
+    (source / "deploy").mkdir(parents=True)
+    (source / "src" / "tangleark").mkdir(parents=True)
+    archive = tmp_path / "release.tar.gz"
+    with tarfile.open(archive, "w:gz") as bundle:
+        bundle.add(source, arcname=source.name)
+
+    unit = tmp_path / "tangleark-manager.service"
+    unit.write_bytes(b"old unit")
+    helper_unit = unit.with_name("tangleark-software-update.service")
+    timer_unit = unit.with_name("tangleark-software-update.timer")
+    helper_unit.write_bytes(b"old helper --current-version v0.1.1")
+    timer_unit.write_bytes(b"old timer")
+    monkeypatch.setattr(upgrade_impl, "user_systemd_unit", lambda: unit)
+    monkeypatch.setattr(upgrade_impl, "_upgrade_tools", lambda: ("docker", "uv", "systemctl"))
+    monkeypatch.setattr(upgrade_impl.shutil, "which", lambda name: name)
+    monkeypatch.setattr(upgrade_impl, "_unit_state", lambda *_args: True)
+    restored_timer: list[tuple[bool, bool]] = []
+    monkeypatch.setattr(
+        upgrade_impl,
+        "_restore_timer_state",
+        lambda _systemctl, *, enabled, active, unit_present, cwd: restored_timer.append(
+            (enabled, active)
+        ),
+    )
+
+    def install_target(_root: Path, _commit: str, _tag: str, **_kwargs) -> None:
+        unit.write_bytes(b"new unit")
+        helper_unit.write_bytes(b"new helper --current-version v0.1.2")
+        timer_unit.write_bytes(b"new timer")
+
+    deployments: list[Path] = []
+
+    def deploy(root: Path, _docker: str, _uv: str, _systemctl: str, **_kwargs) -> None:
+        deployments.append(root)
+
+    monkeypatch.setattr(upgrade_impl, "_install_archive_unit", install_target)
+    monkeypatch.setattr(upgrade_impl, "_deploy", deploy)
+    monkeypatch.setattr(
+        upgrade_impl,
+        "_health_check_release",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            UpgradeError("forced manager health-check failure")
+        ),
+    )
+
+    with pytest.raises(UpgradeError, match="previous release was restored"):
+        upgrade_impl.upgrade_archive(
+            previous,
+            archive,
+            "v0.1.2",
+            "3" * 40,
+            release_root=tmp_path / "status" / "software-releases",
+        )
+
+    assert unit.read_bytes() == b"old unit"
+    assert helper_unit.read_bytes() == b"old helper --current-version v0.1.1"
+    assert timer_unit.read_bytes() == b"old timer"
+    assert restored_timer == [(True, True)]
+    assert deployments[-1] == previous
+    release_root = tmp_path / "status" / "software-releases"
+    destination = release_root / "releases" / ("3" * 40)
+    assert not destination.exists()
+    assert not (release_root / "current").exists()
+
+
+def test_archive_upgrade_is_idempotent_for_the_current_full_sha_slot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    commit = "4" * 40
+    release_root = tmp_path / "software"
+    slot = release_root / "releases" / commit
+    slot.mkdir(parents=True)
+    (release_root / "current").symlink_to(slot)
+    monkeypatch.setattr(upgrade_impl, "_upgrade_tools", lambda: ("docker", "uv", "systemctl"))
+    monkeypatch.setattr(
+        upgrade_impl,
+        "_deploy",
+        lambda *_args: pytest.fail("idempotent activation must not redeploy"),
+    )
+
+    result = upgrade_impl.upgrade_archive(
+        tmp_path / "unused", tmp_path / "unused.tar.gz", "v0.1.2", commit, release_root=release_root
+    )
+
+    assert result == slot
+
+
+def test_interrupted_archive_transaction_recovers_prior_pointer_and_unit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    release_root = tmp_path / "software"
+    old_slot = release_root / "releases" / ("1" * 40)
+    bad_slot = release_root / "releases" / ("2" * 40)
+    old_slot.mkdir(parents=True)
+    bad_slot.mkdir()
+    current = release_root / "current"
+    current.symlink_to(bad_slot)
+    journal = release_root / "transaction.json"
+    journal.write_text(
+        json.dumps(
+            {
+                "schema": 1,
+                "phase": "switched",
+                "previous_root": str(old_slot),
+                "previous_current": str(old_slot),
+                "target": str(bad_slot),
+                "unit_presence": {
+                    "tangleark-manager.service": True,
+                    "tangleark-software-update.service": True,
+                    "tangleark-software-update.timer": True,
+                },
+                "timer_enabled": True,
+                "timer_active": False,
+                "previous_version": "v0.1.1",
+            }
+        ),
+        encoding="utf-8",
+    )
+    backup = release_root / "unit-backup"
+    backup.mkdir()
+    unit = tmp_path / "tangleark-manager.service"
+    unit.write_bytes(b"new unit")
+    for name, content in (
+        ("tangleark-manager.service", b"old unit"),
+        ("tangleark-software-update.service", b"old helper --current-version v0.1.1"),
+        ("tangleark-software-update.timer", b"old timer"),
+    ):
+        (backup / name).write_bytes(content)
+        if name != "tangleark-manager.service":
+            unit.with_name(name).write_bytes(b"new " + name.encode())
+    monkeypatch.setattr(upgrade_impl, "user_systemd_unit", lambda: unit)
+    (release_root / "rollback-root.json").write_text(
+        json.dumps({"previous_root": str(old_slot)}), encoding="utf-8"
+    )
+    deployments: list[Path] = []
+    monkeypatch.setattr(
+        upgrade_impl,
+        "_deploy",
+        lambda root, _docker, _uv, _systemctl, **_kwargs: deployments.append(root),
+    )
+    restored_timer: list[tuple[bool, bool]] = []
+    monkeypatch.setattr(
+        upgrade_impl,
+        "_restore_timer_state",
+        lambda _systemctl, *, enabled, active, unit_present, cwd: restored_timer.append(
+            (enabled, active)
+        ),
+    )
+
+    monkeypatch.setattr(upgrade_impl, "_upgrade_tools", lambda: ("docker", "uv", "systemctl"))
+    recovered = upgrade_impl.recover_archive_upgrade(release_root)
+
+    assert current.resolve() == old_slot
+    assert unit.read_bytes() == b"old unit"
+    assert (
+        unit.with_name("tangleark-software-update.service").read_bytes()
+        == b"old helper --current-version v0.1.1"
+    )
+    assert unit.with_name("tangleark-software-update.timer").read_bytes() == b"old timer"
+    assert restored_timer == [(True, False)]
+    assert deployments == [old_slot]
+    assert recovered == "v0.1.1"
+    assert not journal.exists()
+    assert not bad_slot.exists()
+
+
+def test_corrupt_recovery_journal_cannot_delete_outside_release_slots(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    release_root = tmp_path / "software"
+    (release_root / "releases").mkdir(parents=True)
+    outside = tmp_path / "must-survive"
+    outside.mkdir()
+    journal = release_root / "transaction.json"
+    journal.write_text(
+        json.dumps(
+            {
+                "schema": 1,
+                "phase": "switched",
+                "previous_root": str(tmp_path / "previous"),
+                "previous_current": None,
+                "target": str(outside),
+                "unit_presence": {
+                    "tangleark-manager.service": False,
+                    "tangleark-software-update.service": False,
+                    "tangleark-software-update.timer": False,
+                },
+                "timer_enabled": False,
+                "timer_active": False,
+                "previous_version": "v0.1.1",
+            }
+        ),
+        encoding="utf-8",
+    )
+    (release_root / "rollback-root.json").write_text(
+        json.dumps({"previous_root": str(tmp_path / "previous")}), encoding="utf-8"
+    )
+    monkeypatch.setattr(upgrade_impl, "_upgrade_tools", lambda: ("docker", "uv", "systemctl"))
+    monkeypatch.setattr(
+        upgrade_impl, "_deploy", lambda *_args, **_kwargs: pytest.fail("must fail before deploy")
+    )
+
+    with pytest.raises(UpgradeError, match="journal is invalid"):
+        upgrade_impl.recover_archive_upgrade(release_root)
+
+    assert outside.is_dir()
+    assert journal.exists()
+
+
+def test_first_migration_recovery_rejects_anchor_backed_arbitrary_previous_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    release_root = tmp_path / "software"
+    slots = release_root / "releases"
+    slots.mkdir(parents=True)
+    target = slots / ("2" * 40)
+    target.mkdir()
+    legitimate = tmp_path / "installed"
+    legitimate.mkdir()
+    attacker = tmp_path / "attacker-controlled"
+    attacker.mkdir()
+    record = {
+        "schema": 1,
+        "phase": "switched",
+        "previous_root": str(attacker),
+        "previous_current": None,
+        "target": str(target),
+        "unit_presence": {
+            "tangleark-manager.service": False,
+            "tangleark-software-update.service": False,
+            "tangleark-software-update.timer": False,
+        },
+        "timer_enabled": False,
+        "timer_active": False,
+        "previous_version": "v0.1.1",
+    }
+    (release_root / "transaction.json").write_text(json.dumps(record), encoding="utf-8")
+    (release_root / "rollback-root.json").write_text(
+        json.dumps({"previous_root": str(attacker)}), encoding="utf-8"
+    )
+    monkeypatch.setattr(upgrade_impl, "_upgrade_tools", lambda: ("docker", "uv", "systemctl"))
+    monkeypatch.setattr(
+        upgrade_impl, "_deploy", lambda *_args, **_kwargs: pytest.fail("must fail before deploy")
+    )
+
+    with pytest.raises(UpgradeError, match="journal is invalid"):
+        upgrade_impl.recover_archive_upgrade(release_root, legitimate)
+
+    assert attacker.is_dir()
+    assert target.is_dir()
+
+
+def test_explicit_rollback_reauthenticates_lkg_and_swaps_durable_selection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "software"
+    current_commit, previous_commit = "4" * 40, "3" * 40
+    current_slot = root / "releases" / current_commit
+    previous_slot = root / "releases" / previous_commit
+    current_slot.mkdir(parents=True)
+    previous_slot.mkdir()
+    (root / "current").symlink_to(current_slot)
+    for commit, tag in ((current_commit, "v0.2.0"), (previous_commit, "v0.1.2")):
+        artifact = root / "artifacts" / commit
+        artifact.mkdir(parents=True)
+        archive = artifact / "release.tar.gz"
+        archive.write_bytes(commit.encode())
+        (artifact / "signed-tag.bundle").write_bytes(b"signed tag")
+        (artifact / "release.json").write_text(
+            json.dumps(
+                {
+                    "tag": tag,
+                    "commit": commit,
+                    "archive_sha256": hashlib.sha256(archive.read_bytes()).hexdigest(),
+                }
+            ),
+            encoding="utf-8",
+        )
+    (root / "last-known-good.json").write_bytes(
+        (root / "artifacts" / previous_commit / "release.json").read_bytes()
+    )
+    (root / "config").mkdir()
+    (root / "config/deploy.env").write_text("TANGLEARK_PORT=8080\n", encoding="utf-8")
+    unit = tmp_path / "units/tangleark-manager.service"
+    unit.parent.mkdir()
+    monkeypatch.setattr(upgrade_impl, "user_systemd_unit", lambda: unit)
+    monkeypatch.setattr(upgrade_impl, "_upgrade_tools", lambda: ("docker", "uv", "systemctl"))
+    authenticated: list[str] = []
+
+    def authenticate(tag, archive, key, trusted, **kwargs):
+        del archive, key, trusted, kwargs
+        authenticated.append(tag)
+        return previous_commit, "A1B2C3"
+
+    monkeypatch.setattr(upgrade_impl, "authenticate_release_archive", authenticate)
+    monkeypatch.setattr(upgrade_impl, "_install_archive_unit", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(upgrade_impl, "_deploy", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(upgrade_impl, "_health_check_release", lambda *_args, **_kwargs: None)
+
+    tag, commit = upgrade_impl.rollback_archive_release(
+        root, tmp_path / "trust.asc", {"A1B2C3"}
+    )
+
+    assert (tag, commit) == ("v0.1.2", previous_commit)
+    assert authenticated == ["v0.1.2"]
+    assert (root / "current").resolve() == previous_slot
+    next_lkg = json.loads((root / "last-known-good.json").read_text(encoding="utf-8"))
+    assert next_lkg["commit"] == current_commit
+
+
+def test_offline_deploy_uses_only_bundle_wheelhouse_and_forbids_pull(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "release"
+    deploy = root / "deploy"
+    deploy.mkdir(parents=True)
+    (deploy / "compose.yaml").write_bytes(
+        (Path(__file__).parents[1] / "deploy/compose.yaml").read_bytes()
+    )
+    env = tmp_path / "deploy.env"
+    env.write_text("TANGLEARK_PORT=8080\n", encoding="utf-8")
+    wheelhouse = tmp_path / "bundle/wheels"
+    wheelhouse.mkdir(parents=True)
+    (wheelhouse / "locked.whl").write_bytes(b"locked wheel")
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    log = tmp_path / "commands.log"
+    for name in ("docker", "uv", "systemctl"):
+        tool = tools / name
+        tool.write_text(
+            "#!/bin/sh\nprintf '%s\\n' \"$(basename \"$0\") $*\" "
+            '>> "$TANGLEARK_TEST_COMMAND_LOG"\n',
+            encoding="utf-8",
+        )
+        tool.chmod(0o755)
+    monkeypatch.setenv("TANGLEARK_TEST_COMMAND_LOG", str(log))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "empty-config"))
+
+    upgrade_impl._deploy(
+        root,
+        str(tools / "docker"),
+        str(tools / "uv"),
+        str(tools / "systemctl"),
+        env_path=env,
+        allow_pull=False,
+        install_offline=True,
+        offline_wheelhouse=wheelhouse,
+    )
+
+    commands = log.read_text(encoding="utf-8")
+    assert (
+        f"uv sync --locked --offline --no-index --find-links {wheelhouse.resolve()}" in commands
+    )
+    assert "docker compose" in commands
+    assert " pull" not in commands
+    assert "up -d --wait --pull never" in commands
+
+
+@pytest.mark.parametrize("failed_verb", ["disable", "stop"])
+def test_timer_rollback_fails_closed_when_disable_or_stop_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failed_verb: str
+) -> None:
+    def run(arguments: list[str], *, cwd: Path) -> None:
+        if failed_verb in arguments:
+            raise UpgradeError(f"forced {failed_verb} failure")
+
+    monkeypatch.setattr(upgrade_impl, "_run", run)
+
+    with pytest.raises(UpgradeError, match=f"forced {failed_verb} failure"):
+        upgrade_impl._restore_timer_state(
+            "systemctl",
+            enabled=False,
+            active=False,
+            unit_present=True,
+            cwd=tmp_path,
+        )
+
+
+def test_timer_query_dbus_failure_aborts_before_journal_or_switch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    previous = tmp_path / "previous"
+    (previous / "deploy").mkdir(parents=True)
+    (previous / "deploy" / ".env").write_text("TANGLEARK_PORT=8080\n", encoding="utf-8")
+    release_root = tmp_path / "software"
+    unit = tmp_path / "tangleark-manager.service"
+    unit.write_bytes(b"old manager")
+    monkeypatch.setattr(upgrade_impl, "user_systemd_unit", lambda: unit)
+    monkeypatch.setattr(upgrade_impl, "_upgrade_tools", lambda: ("docker", "uv", "systemctl"))
+    monkeypatch.setattr(
+        upgrade_impl.subprocess,
+        "run",
+        lambda *_args, **_kwargs: subprocess.CompletedProcess(
+            args=[], returncode=1, stdout="", stderr="Failed to connect to bus"
+        ),
+    )
+
+    with pytest.raises(UpgradeError, match="Failed to connect to bus"):
+        upgrade_impl.upgrade_archive(
+            previous,
+            tmp_path / "unused.tar.gz",
+            "v0.1.2",
+            "6" * 40,
+            release_root=release_root,
+        )
+
+    assert not (release_root / "transaction.json").exists()
+    assert not (release_root / "current").exists()
+    assert not (release_root / "releases" / ("6" * 40)).exists()
+    assert not (release_root / "unit-backup").exists()
+    assert not (release_root / "rollback-root.json").exists()
+    assert not list((release_root / "releases").glob(".staged-*"))
+
+
+def test_offline_recovery_deploy_never_syncs_or_pulls(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    deploy = tmp_path / "deploy"
+    deploy.mkdir()
+    env = deploy / ".env"
+    env.write_text("TANGLEARK_PORT=8080\n", encoding="utf-8")
+    observed: list[list[str]] = []
+    monkeypatch.setattr(upgrade_impl, "compose_invocation", lambda _root, prefix: prefix)
+    monkeypatch.setattr(upgrade_impl, "_manager_unit_installed", lambda: False)
+    monkeypatch.setattr(upgrade_impl, "_run", lambda arguments, *, cwd: observed.append(arguments))
+
+    upgrade_impl._deploy(tmp_path, "docker", "uv", "systemctl", env_path=None, allow_pull=False)
+
+    assert not any(Path(command[0]).name == "uv" for command in observed)
+    assert not any("pull" in command and "--pull" not in command for command in observed)
+    assert any("--pull" in command and "never" in command for command in observed)
 
 
 def _upgrade(root: Path, *, execute: bool = False, backup_root: Path | None = None):
@@ -384,7 +872,10 @@ def test_clean_host_upgrade_executes_exact_origin_tag_and_systemd(
     assert "systemctl --user daemon-reload" in commands
     assert "systemctl --user restart tangleark-manager.service" in commands
     assert "systemctl --user is-active --quiet tangleark-manager.service" in commands
-    assert f"Environment=TANGLEARK_RELEASE_COMMIT={target}" in unit.read_text(encoding="utf-8")
+    managed_unit = unit.parent / "tangleark-managed" / unit.name
+    assert f"Environment=TANGLEARK_RELEASE_COMMIT={target}" in managed_unit.read_text(
+        encoding="utf-8"
+    )
 
 
 def test_clean_host_failed_target_automatically_restores_previous_commit(

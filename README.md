@@ -88,6 +88,24 @@ switches back to the prior exact commit, restores the configuration backup, and 
 release. The checkout must have no modified tracked files; archives and generated runtime state
 remain outside the checkout and are not replaced by a software upgrade.
 
+The operator-owned `TANGLEARK_RUNTIME_MODE` in `deploy/.env` is the durable authority for software
+update networking. `online` permits the separate updater helper to use its narrow GitHub transport;
+`offline` (ARK mode) permits only authenticated local import and rollback. A missing, unreadable, or
+invalid value fails closed as Offline in the helper even when the manager has never started. Set the
+value through deployment configuration and reinstall/restart the units; the manager does not cache
+or override it. The automatic-update preference is **On** when its preference record is missing,
+both on fresh installs and after migration; choosing Off writes an explicit durable record.
+
+Offline import requires one self-contained directory: the exact release archive and checksum,
+provenance, `signed-tag.bundle`, a complete `wheels/` wheelhouse for the locked environment, and
+`images/*.tar` containing every digest-pinned OCI image named by the signed Compose file. The import
+authenticates the signed tag and exact archive, lets `uv` verify all locked wheel hashes with
+`--offline --no-index`, loads the OCI archives, and verifies every signed image digest before
+activation. It never pulls or uses a package cache. Ordinary import rejects replay, downgrade, and
+prerelease tags. A prior authenticated release is restored separately with
+`software-update-rollback`; the manager Settings page exposes the same explicit action when a
+durable last-known-good selection exists.
+
 Release bundles are generated only from a tag that resolves to the current exact commit. The
 candidate flag is reserved for CI's pre-tag extracted-source smoke test and must not be used for a
 published release. The attached bundle is a reproducible source snapshot; in-place upgrades use

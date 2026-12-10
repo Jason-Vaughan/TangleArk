@@ -47,6 +47,21 @@ def _manager_config(tmp_path: Path, **overrides) -> ManagerConfig:
     return ManagerConfig(**values)
 
 
+def test_settings_explains_complete_software_update_and_rollback_status() -> None:
+    assert "Restore authenticated previous release" in manager_module._MANAGER_HTML
+    for phrase in (
+        "State:",
+        "Current installed release:",
+        "Installed release date:",
+        "Available version:",
+        "Last checked:",
+        "Last result:",
+        "Rollback outcome:",
+    ):
+        assert phrase in manager_module._MANAGER_JS
+    assert "/api/software-updates/rollback" in manager_module._MANAGER_JS
+
+
 def test_browser_manager_config_requires_an_explicit_matching_secure_origin(tmp_path: Path) -> None:
     config = _manager_config(
         tmp_path,

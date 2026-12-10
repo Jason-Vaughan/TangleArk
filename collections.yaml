@@ -1,0 +1,24 @@
+schema_version: 1
+collections:
+  - id: wikipedia_en_all_maxi
+    name: English Wikipedia (maxi)
+    description: Complete English Wikipedia with images for offline browsing and full-text search.
+    language: en
+    version: "2026-08"
+    source:
+      url_pattern: https://download.kiwix.org/zim/wikipedia/wikipedia_en_all_maxi_{version}.zim
+      checksum_url_pattern: https://download.kiwix.org/zim/wikipedia/wikipedia_en_all_maxi_{version}.zim.sha256
+      discovery:
+        type: kiwix_opds
+        endpoint: https://opds.library.kiwix.org/catalog/v2/entries
+        name: wikipedia_en_all
+        flavour: maxi
+    license:
+      name: Creative Commons Attribution-ShareAlike 4.0 International
+      spdx: CC-BY-SA-4.0
+      url: https://creativecommons.org/licenses/by-sa/4.0/
+    size_bytes: 127418087648
+    update_frequency: monthly
+    emergency_usefulness: high
+    priority: 1
+    enabled: true

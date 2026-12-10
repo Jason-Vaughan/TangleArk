@@ -1,0 +1,60 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "tangleark"
+version = "0.1.0"
+description = "Local-first tools for preserving and serving offline knowledge archives"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+authors = [{ name = "Jason Vaughan" }]
+dependencies = [
+  "jsonschema>=4.23,<5",
+  "PyYAML>=6.0.2,<7",
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=8.3,<10",
+  "pytest-cov>=6,<8",
+  "ruff>=0.9,<1",
+]
+
+[project.scripts]
+tangleark = "tangleark.__main__:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/tangleark"]
+
+[tool.hatch.build.targets.sdist]
+include = [
+  "/src",
+  "/tests",
+  "/docs",
+  "/deploy",
+  "/scripts",
+  "/collections.yaml",
+  "/README.md",
+  "/CHANGELOG.md",
+  "/SECURITY.md",
+  "/CONTRIBUTING.md",
+  "/CODE_OF_CONDUCT.md",
+  "/THIRD_PARTY_NOTICES.md",
+  "/LICENSE",
+]
+
+[tool.hatch.build.targets.sdist.force-include]
+"tests/fixtures/tangleark_fixture.zim" = "tests/fixtures/tangleark_fixture.zim"
+
+[tool.pytest.ini_options]
+addopts = "-ra --strict-config --strict-markers"
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]

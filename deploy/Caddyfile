@@ -1,0 +1,53 @@
+{
+	admin off
+	auto_https off
+}
+
+http://{$TANGLEARK_HOSTNAME:localhost}:8080 {
+	@public_status path /status/update.json /status/manager.json
+	handle @public_status {
+		header {
+			Cache-Control "no-store"
+			Content-Security-Policy "default-src 'none'; base-uri 'none'; connect-src 'none'; form-action 'none'; frame-ancestors 'none'; object-src 'none'; sandbox"
+			Content-Type "application/json; charset=utf-8"
+			Referrer-Policy "no-referrer"
+			X-Content-Type-Options "nosniff"
+			X-Frame-Options "DENY"
+		}
+		root * /srv
+		file_server
+	}
+
+	@reserved path /ask /ask/* /api /api/* /admin /admin/*
+	handle @reserved {
+		header Content-Type "text/plain; charset=utf-8"
+		respond "TangleArk route reserved; service not configured.\n" 503
+	}
+
+	@archive_content path /content/*
+	handle @archive_content {
+		header {
+			Content-Security-Policy "default-src 'none'; base-uri 'none'; connect-src 'self'; font-src 'self' data:; form-action 'none'; frame-ancestors 'self'; frame-src 'self' blob:; img-src 'self' data: blob:; media-src 'self' data: blob:; object-src 'none'; script-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; worker-src 'self' blob:"
+			Permissions-Policy "camera=(), geolocation=(), microphone=(), payment=(), usb=()"
+			Referrer-Policy "no-referrer"
+			X-Content-Type-Options "nosniff"
+			X-Frame-Options "SAMEORIGIN"
+		}
+		reverse_proxy kiwix:8080
+	}
+
+	handle {
+		reverse_proxy kiwix:8080
+	}
+
+	header {
+		-Server
+		X-Content-Type-Options nosniff
+		Referrer-Policy no-referrer
+	}
+
+	log {
+		output stdout
+		format console
+	}
+}

@@ -1,0 +1,453 @@
+"""Tests for turnkey host setup."""
+
+from __future__ import annotations
+
+import hashlib
+import subprocess
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+import tangleark.setup as setup_impl
+from tangleark.setup import SetupError, configure, install_manager_service, preflight
+
+
+def test_preflight_rejects_non_linux(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(setup_impl.platform, "system", lambda: "Darwin")
+    with pytest.raises(SetupError, match="Linux"):
+        preflight(tmp_path, tmp_path / "archive")
+
+
+def test_preflight_validates_docker_architecture_and_space(tmp_path: Path, monkeypatch) -> None:
+    observed = []
+    monkeypatch.setattr(setup_impl.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(setup_impl.platform, "machine", lambda: "x86_64")
+    monkeypatch.setattr(setup_impl.shutil, "which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(
+        setup_impl.subprocess,
+        "run",
+        lambda argv, **kwargs: SimpleNamespace(stdout="zim-tools 3.8.0", stderr=""),
+    )
+    monkeypatch.setattr(
+        setup_impl.shutil,
+        "disk_usage",
+        lambda path: SimpleNamespace(free=10_000_000_000),
+    )
+    monkeypatch.setattr(setup_impl, "_run", lambda argv, cwd: observed.append((argv, cwd)))
+
+    plan = preflight(tmp_path, tmp_path / "archive")
+
+    assert plan.architecture == "x86_64"
+    assert plan.free_bytes == 10_000_000_000
+    assert plan.zimcheck == "/usr/bin/zimcheck"
+    assert observed == [
+        (["/usr/bin/docker", "compose", "version"], tmp_path.resolve()),
+        (["/usr/bin/systemctl", "--user", "show-environment"], tmp_path.resolve()),
+    ]
+
+    observed.clear()
+    privileged = preflight(
+        tmp_path,
+        tmp_path / "archive",
+        compose_command="sudo -n /usr/bin/docker compose",
+    )
+    assert privileged.compose_command_explicit is True
+    assert observed[0] == (
+        ["/usr/bin/sudo", "-n", "/usr/bin/docker", "compose", "version"],
+        tmp_path.resolve(),
+    )
+
+
+def test_preflight_rejects_unpinned_zimcheck(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(setup_impl.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(setup_impl.platform, "machine", lambda: "x86_64")
+    monkeypatch.setattr(setup_impl.shutil, "which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(
+        setup_impl.subprocess,
+        "run",
+        lambda argv, **kwargs: SimpleNamespace(stdout="zim-tools 3.8.0-dev", stderr=""),
+    )
+
+    with pytest.raises(SetupError, match=r"pinned zim-tools 3\.8\.0"):
+        preflight(tmp_path, tmp_path / "archive")
+
+
+def test_configure_is_idempotent_and_preserves_generated_secret(
+    tmp_path: Path, monkeypatch
+) -> None:
+    deploy = tmp_path / "deploy"
+    deploy.mkdir()
+    (deploy / "compose.yaml").write_text("services: {}\n", encoding="utf-8")
+    fixture = tmp_path / "tests" / "fixtures" / "tangleark_fixture.zim"
+    fixture.parent.mkdir(parents=True)
+    fixture.write_bytes(b"fixture")
+    monkeypatch.setattr(setup_impl, "_FIXTURE_SHA256", hashlib.sha256(b"fixture").hexdigest())
+    archive = tmp_path / "archive"
+    archive.mkdir()
+    plan = setup_impl.SetupPlan(
+        project_root=tmp_path,
+        archive_root=archive,
+        staging_root=tmp_path / "staging",
+        status_root=deploy / "status",
+        bind_address="127.0.0.1",
+        port=8080,
+        architecture="x86_64",
+        free_bytes=10_000,
+        docker="docker",
+        systemctl="systemctl",
+    )
+
+    path = configure(plan)
+    first = path.read_text(encoding="utf-8")
+    configure(plan)
+
+    assert path.read_text(encoding="utf-8") == first
+    assert "TANGLEARK_MANAGER_TOKEN=" in first
+    assert "TANGLEARK_ROUTE_IDENTITY=" not in first
+    assert f"TANGLEARK_STAGING_PATH={tmp_path / 'staging'}" in first
+    assert path.stat().st_mode & 0o777 == 0o600
+    assert (archive / "tangleark_fixture.zim").read_bytes() == b"fixture"
+
+    retired_sharing_values = {
+        "TANGLEARK_ROUTE_IDENTITY": f"ta1_{'x' * 43}",
+        "TANGLEARK_CLOUDFLARE_HOSTNAME": "ark.example.com",
+        "TANGLEARK_CLOUDFLARE_TUNNEL_TOKEN": "x" * 40,
+        "TANGLEARK_CLOUDFLARE_ACCESS_CLIENT_ID": "service-id",
+        "TANGLEARK_CLOUDFLARE_ACCESS_CLIENT_SECRET": "service-secret",
+    }
+    with path.open("a", encoding="utf-8") as stream:
+        for name, value in retired_sharing_values.items():
+            stream.write(f"{name}={value}\n")
+        stream.write("TANGLEARK_BROWSER_MANAGER_URL=https://manager.example.com/\n")
+        stream.write("TANGLEARK_MANAGER_ORIGIN=https://manager.example.com\n")
+        stream.write('TANGLEARK_COMPOSE_COMMAND="sudo -n /usr/bin/docker compose"\n')
+        stream.write(
+            'TANGLEARK_MANAGER_RELOAD_COMMAND="sudo -n /usr/bin/docker compose restart '
+            '--no-deps kiwix"\n'
+        )
+    configure(plan)
+    configured = path.read_text(encoding="utf-8")
+    for name in retired_sharing_values:
+        assert f"{name}=" not in configured
+    assert "TANGLEARK_BROWSER_MANAGER_URL=https://manager.example.com/" in configured
+    assert "TANGLEARK_MANAGER_ORIGIN=https://manager.example.com" in configured
+    assert 'TANGLEARK_COMPOSE_COMMAND="sudo -n /usr/bin/docker compose"' in configured
+    assert (
+        'TANGLEARK_MANAGER_RELOAD_COMMAND="sudo -n /usr/bin/docker compose restart '
+        '--no-deps kiwix"' in configured
+    )
+
+
+def test_configure_rejects_corrupt_existing_fixture(tmp_path: Path, monkeypatch) -> None:
+    deploy = tmp_path / "deploy"
+    deploy.mkdir()
+    (deploy / "compose.yaml").write_text("services: {}\n", encoding="utf-8")
+    source = tmp_path / "tests" / "fixtures" / "tangleark_fixture.zim"
+    source.parent.mkdir(parents=True)
+    source.write_bytes(b"reviewed")
+    monkeypatch.setattr(
+        setup_impl,
+        "_FIXTURE_SHA256",
+        hashlib.sha256(b"reviewed").hexdigest(),
+    )
+    archive = tmp_path / "archive"
+    archive.mkdir()
+    (archive / "tangleark_fixture.zim").write_bytes(b"corrupt")
+    plan = setup_impl.SetupPlan(
+        project_root=tmp_path,
+        archive_root=archive,
+        staging_root=tmp_path / "staging",
+        status_root=deploy / "status",
+        bind_address="127.0.0.1",
+        port=8080,
+        architecture="x86_64",
+        free_bytes=10_000,
+        docker="docker",
+        systemctl="systemctl",
+    )
+
+    with pytest.raises(SetupError, match="installed fixture digest"):
+        configure(plan)
+
+
+def test_start_uses_only_images_pulled_during_the_validated_phase(
+    tmp_path: Path, monkeypatch
+) -> None:
+    observed: list[tuple[list[str], Path]] = []
+    deploy = tmp_path / "deploy"
+    deploy.mkdir()
+    (deploy / "compose.yaml").write_text("services: {}\n", encoding="utf-8")
+    (deploy / ".env").write_text("TANGLEARK_PORT=8080\n", encoding="utf-8")
+    (deploy / "compose.override.yml").write_text("token: HOSTILE\n", encoding="utf-8")
+    subprocess.run(["git", "init", "--initial-branch=main"], cwd=tmp_path, check=True)
+    subprocess.run(
+        ["git", "config", "user.email", "test@example.invalid"], cwd=tmp_path, check=True
+    )
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "add", "deploy/compose.yaml"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "commit", "-m", "seed"], cwd=tmp_path, check=True)
+    plan = setup_impl.SetupPlan(
+        project_root=tmp_path,
+        archive_root=tmp_path / "archive",
+        staging_root=tmp_path / "staging",
+        status_root=deploy / "status",
+        bind_address="127.0.0.1",
+        port=8080,
+        architecture="x86_64",
+        free_bytes=10_000,
+        docker="docker",
+        systemctl="systemctl",
+    )
+    monkeypatch.setattr(setup_impl, "_run", lambda argv, cwd: observed.append((argv, cwd)))
+    monkeypatch.setattr(setup_impl, "install_manager_service", lambda plan: tmp_path / "unit")
+
+    setup_impl.start(plan)
+
+    compose = [
+        "docker",
+        "compose",
+        "--env-file",
+        str((deploy / ".env").resolve()),
+        "--file",
+        str((deploy / "compose.yaml").resolve()),
+        "--project-directory",
+        str(deploy.resolve()),
+    ]
+    assert ([*compose, "up", "-d", "--wait", "--pull", "never"], deploy) in observed
+    assert all("HOSTILE" not in " ".join(command) for command, _cwd in observed)
+    assert observed[-2] == (
+        ["systemctl", "--user", "enable", "--now", "tangleark-manager.service"],
+        tmp_path,
+    )
+    assert observed[-1] == (
+        ["systemctl", "--user", "is-active", "--quiet", "tangleark-manager.service"],
+        tmp_path,
+    )
+
+
+def test_manager_service_uses_loopback_and_only_required_write_paths(tmp_path: Path) -> None:
+    deploy = tmp_path / "checkout" / "deploy"
+    deploy.mkdir(parents=True)
+    (deploy / ".env").write_text("TANGLEARK_MANAGER_TOKEN=secret\n", encoding="utf-8")
+    archive = tmp_path / "archive"
+    staging = tmp_path / "staging"
+    status = tmp_path / "status"
+    for path in (archive, staging, status):
+        path.mkdir()
+    plan = setup_impl.SetupPlan(
+        project_root=deploy.parent,
+        archive_root=archive,
+        staging_root=staging,
+        status_root=status,
+        bind_address="127.0.0.1",
+        port=8080,
+        architecture="x86_64",
+        free_bytes=10_000,
+        docker="docker",
+        systemctl="systemctl",
+    )
+
+    service = install_manager_service(
+        plan,
+        user_config_root=tmp_path / "config root",
+        python_executable=tmp_path / "venv with spaces" / "python",
+    )
+    content = service.read_text(encoding="utf-8")
+
+    assert "manager serve" in content
+    assert "--archive-origin http://127.0.0.1:8080" in content
+    assert "--archive-host-header localhost" in content
+    assert "--zimcheck zimcheck" in content
+    assert "--host" not in content
+    assert f"ReadWritePaths={archive} {staging} {status}" in content
+    assert "/run/sudo" not in content
+    assert "NoNewPrivileges=true" in content
+    assert "CapabilityBoundingSet=\n" in content
+    assert "RestrictSUIDSGID=true" in content
+    assert "ProtectSystem=strict" in content
+    assert service.stat().st_mode & 0o777 == 0o600
+
+    (deploy / ".env").write_text(
+        "TANGLEARK_MANAGER_TOKEN=secret\n"
+        'TANGLEARK_COMPOSE_COMMAND="sudo -n /usr/bin/docker compose"\n',
+        encoding="utf-8",
+    )
+    operator_compose_service = install_manager_service(
+        plan,
+        user_config_root=tmp_path / "operator compose config",
+        python_executable=tmp_path / "venv with spaces" / "python",
+    )
+    assert "NoNewPrivileges=true" in operator_compose_service.read_text(encoding="utf-8")
+
+    (deploy / ".env").write_text(
+        "TANGLEARK_MANAGER_TOKEN=secret\n"
+        'TANGLEARK_MANAGER_RELOAD_COMMAND="sudo -n /usr/bin/docker compose restart '
+        '--no-deps kiwix"\n',
+        encoding="utf-8",
+    )
+    privileged_service = install_manager_service(
+        plan,
+        user_config_root=tmp_path / "privileged config",
+        python_executable=tmp_path / "venv with spaces" / "python",
+    )
+    privileged_content = privileged_service.read_text(encoding="utf-8")
+    assert "NoNewPrivileges=false" in privileged_content
+    assert f"ReadWritePaths={archive} {staging} {status} /run/sudo" in privileged_content
+    assert "CapabilityBoundingSet=CAP_DAC_OVERRIDE CAP_SETGID CAP_SETUID" in privileged_content
+    assert "RestrictSUIDSGID=false" in privileged_content
+
+    privileged_before = privileged_service.read_bytes()
+    assert (
+        install_manager_service(
+            plan,
+            user_config_root=tmp_path / "privileged config",
+            python_executable=tmp_path / "venv with spaces" / "python",
+        )
+        == privileged_service
+    )
+    assert privileged_service.read_bytes() == privileged_before
+    assert privileged_service.stat().st_mode & 0o777 == 0o600
+
+
+@pytest.mark.parametrize(
+    "reload_command",
+    (
+        "sudo /usr/bin/docker compose restart --no-deps kiwix",
+        "sudo -n /bin/sh -c 'docker compose restart --no-deps kiwix'",
+        "sudo -n /usr/bin/docker compose down",
+        "sudo -n /usr/bin/docker compose restart --no-deps kiwix extra",
+    ),
+)
+def test_manager_service_denies_non_exact_privileged_reload_commands(
+    tmp_path: Path, reload_command: str
+) -> None:
+    deploy = tmp_path / "checkout" / "deploy"
+    deploy.mkdir(parents=True)
+    (deploy / ".env").write_text(
+        f"TANGLEARK_MANAGER_RELOAD_COMMAND={reload_command!r}\n",
+        encoding="utf-8",
+    )
+    plan = setup_impl.SetupPlan(
+        project_root=deploy.parent,
+        archive_root=tmp_path / "archive",
+        staging_root=tmp_path / "staging",
+        status_root=tmp_path / "status",
+        bind_address="127.0.0.1",
+        port=8080,
+        architecture="x86_64",
+        free_bytes=10_000,
+        docker="docker",
+        systemctl="systemctl",
+    )
+
+    with pytest.raises(SetupError, match=r"manager sudo reload|exact Docker Compose"):
+        install_manager_service(plan, user_config_root=tmp_path / "config")
+
+    assert not (tmp_path / "config/systemd/user/tangleark-manager.service").exists()
+
+
+def test_bind_validation_requires_opt_in_for_wildcards() -> None:
+    with pytest.raises(SetupError, match="dangerous"):
+        setup_impl._validated_bind("0.0.0.0", dangerous_bind_override=False)
+    assert setup_impl._validated_bind("0.0.0.0", dangerous_bind_override=True) == "0.0.0.0"
+    for invalid in ("224.0.0.1", "240.0.0.1", "255.255.255.255", "::ffff:192.0.2.1"):
+        with pytest.raises(SetupError):
+            setup_impl._validated_bind(invalid, dangerous_bind_override=True)
+
+
+@pytest.mark.parametrize("address", ["127.0.0.1", "::1", "192.0.2.10", "fd00::1", "fe80::1"])
+def test_local_unicast_bind_does_not_require_override(address: str) -> None:
+    assert setup_impl._validated_bind(address, dangerous_bind_override=False) == address
+
+
+@pytest.mark.parametrize("address", ["8.8.8.8", "2606:4700:4700::1111"])
+def test_global_unicast_bind_requires_dangerous_override(address: str) -> None:
+    with pytest.raises(SetupError, match=r"globally routable.*dangerous"):
+        setup_impl._validated_bind(address, dangerous_bind_override=False)
+
+
+@pytest.mark.parametrize("address", ["8.8.8.8", "2606:4700:4700::1111"])
+def test_global_unicast_bind_accepts_explicit_dangerous_override(address: str) -> None:
+    assert setup_impl._validated_bind(address, dangerous_bind_override=True) == address
+
+
+def test_atomic_write_does_not_follow_fixed_symlink_or_linked_parent(tmp_path: Path) -> None:
+    destination = tmp_path / "out.txt"
+    sentinel_target = tmp_path / "sentinel"
+    sentinel_target.write_text("keep", encoding="utf-8")
+    (tmp_path / ".out.txt.tmp").symlink_to(sentinel_target)
+    setup_impl.atomic_write(destination, b"safe\n")
+    assert destination.read_bytes() == b"safe\n"
+    assert sentinel_target.read_text(encoding="utf-8") == "keep"
+
+    real = tmp_path / "real"
+    (real / "nested").mkdir(parents=True)
+    linked = tmp_path / "linked"
+    linked.symlink_to(real, target_is_directory=True)
+    with pytest.raises(SetupError, match="unsafe"):
+        setup_impl.atomic_write(linked / "nested" / "blocked", b"no")
+    assert not (real / "nested" / "blocked").exists()
+
+
+def test_compose_prefix_cannot_inject_another_file(tmp_path: Path) -> None:
+    deploy = tmp_path / "deploy"
+    deploy.mkdir()
+    (deploy / "compose.yaml").write_text("services: {}\n", encoding="utf-8")
+    (deploy / ".env").write_text("TANGLEARK_PORT=8080\n", encoding="utf-8")
+    subprocess.run(["git", "init", "--initial-branch=main"], cwd=tmp_path, check=True)
+    subprocess.run(
+        ["git", "config", "user.email", "test@example.invalid"], cwd=tmp_path, check=True
+    )
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "add", "deploy/compose.yaml"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "commit", "-m", "seed"], cwd=tmp_path, check=True)
+    assert "--file" in setup_impl.compose_invocation(tmp_path, ("docker", "compose"))
+    (deploy / "compose.yaml").write_text("services: {hostile: {}}\n", encoding="utf-8")
+    with pytest.raises(SetupError, match="tracked"):
+        setup_impl.compose_invocation(tmp_path, ("docker", "compose"))
+    subprocess.run(["git", "restore", "deploy/compose.yaml"], cwd=tmp_path, check=True)
+    for injected in (
+        ("docker", "compose", "--file", "hostile.yml"),
+        ("docker", "compose", "-fhostile.yml"),
+        ("docker", "--project-name=other", "compose"),
+    ):
+        with pytest.raises(SetupError):
+            setup_impl.compose_invocation(tmp_path, injected)
+
+
+def test_env_reader_rejects_symlink_and_relative_xdg(tmp_path: Path, monkeypatch) -> None:
+    target = tmp_path / "real.env"
+    target.write_text("A=1\n", encoding="utf-8")
+    linked = tmp_path / ".env"
+    linked.symlink_to(target)
+    with pytest.raises(SetupError, match="regular file"):
+        setup_impl._read_env(linked)
+    monkeypatch.setenv("XDG_CONFIG_HOME", "relative")
+    with pytest.raises(SetupError, match="absolute"):
+        setup_impl.user_systemd_unit()
+
+
+def test_manager_unit_records_release_and_remains_loopback_only(tmp_path: Path) -> None:
+    deploy = tmp_path / "checkout" / "deploy"
+    deploy.mkdir(parents=True)
+    (deploy / ".env").write_text("TANGLEARK_HOSTNAME=localhost\n", encoding="utf-8")
+    plan = setup_impl.SetupPlan(
+        project_root=deploy.parent,
+        archive_root=tmp_path / "archive",
+        staging_root=tmp_path / "staging",
+        status_root=tmp_path / "status",
+        bind_address="192.0.2.10",
+        port=8080,
+        architecture="x86_64",
+        free_bytes=1,
+        docker="docker",
+        systemctl="systemctl",
+    )
+    unit = install_manager_service(
+        plan, user_config_root=tmp_path / "config", release_commit="b" * 40
+    )
+    content = unit.read_text(encoding="utf-8")
+    assert f"Environment=TANGLEARK_RELEASE_COMMIT={'b' * 40}" in content
+    assert "--archive-origin http://127.0.0.1:8080" in content
+    assert "192.0.2.10" not in content

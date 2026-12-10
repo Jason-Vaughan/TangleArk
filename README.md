@@ -1,0 +1,292 @@
+# TangleArk
+
+*Preserving human knowledge. Independent of the internet.*
+
+TangleArk is an open-source, local-first platform for keeping humanity's reference knowledge —
+Wikipedia, medical and emergency references, technical documentation, maps — readable,
+searchable and AI-queryable on your own hardware, with no internet connection.
+
+- **Archive first.** Original ZIM archives (via [Kiwix](https://kiwix.org)) are the
+  authoritative store. Browsing and full-text search need no AI and keep working if every AI
+  component is down.
+- **Retrieval before vectorization.** AI answers come from native full-text search, on-demand
+  section retrieval and local reranking, with citations to locally hosted articles.
+  Full-corpus embedding is optional and off by default.
+- **Hardware-agnostic.** Talks to any OpenAI-compatible endpoint (Ollama, LiteLLM, llama.cpp).
+  No particular inference host, accelerator, storage layout or private network is required.
+
+## Status
+
+**v0.1.0 — Wave 1 Archive MVP.** The collection registry, safe archive acquisition,
+hardened Kiwix/Caddy serving stack, persistent multi-library browser, backup tooling, local operator
+manager, and transactional upgrades are implemented. V1 is local/LAN-only and includes no built-in
+public tunnel; optional future remote sharing remains outside the v1 core in the
+[six-wave roadmap](docs/roadmap.md#6-roadmap). The stable release is validated by
+exact-head CI, independent review, extracted-package hygiene checks, a real `zim-tools` integration,
+and clean-host offline browse/search acceptance. See [`docs/roadmap.md`](docs/roadmap.md) for the
+portable architecture, capacity model, technology choices and six-wave roadmap.
+
+### Capability and support matrix
+
+| Tier | Current capability | Support boundary |
+|---|---|---|
+| **Implemented and tested** | English Wikipedia registry validation; resumable acquisition; SHA-256 and pinned `zimcheck` gates; atomic promotion/adoption; Kiwix/Caddy browsing and search; the local manager; backup verification; tagged upgrades | Covered by the repository test suite. The current registry and schema support English (`en`) only. |
+| **Optional external prerequisites** | Turnkey service installation, container serving, real ZIM validation, backup execution and fixture regeneration | Require the documented host tools: Linux/systemd for turnkey setup, Docker Compose, `zim-tools` 3.8.0, rsync/restic, or `zimwriterfs` 3.8.0 as applicable. These tools are not vendored. |
+| **Release validated** | The v0.1.0 source package, clean-host setup path and offline browse/search stack | Exact-head CI, independent review, extracted-package hygiene, real `zim-tools` validation and clean-host offline proof are required release gates. |
+| **Planned/configurable** | Spanish and additional collections; retrieval/MCP; grounded AI research UI; broader update and operations automation | Spanish is not offered by the current registry or schema. Future collection languages and all AI/RAG features require explicit registry/schema work, tests and security review. |
+
+## Development setup
+
+TangleArk requires Python 3.11 or newer. With
+[`uv`](https://docs.astral.sh/uv/getting-started/installation/) installed:
+
+```bash
+uv sync --extra dev
+uv run tangleark registry validate collections.yaml
+uv run pytest
+uv run ruff check .
+```
+
+### Turnkey Linux setup
+
+On a clean systemd-based Linux host with Docker Engine, its Compose plugin, Python 3.11+, `uv`,
+a working user service manager, and `zimcheck` from pinned `zim-tools` 3.8.0, install from an exact
+tagged Git checkout and run:
+
+```bash
+git clone --branch <release-tag> https://github.com/Jason-Vaughan/TangleArk.git
+cd TangleArk
+uv sync --locked
+uv run tangleark setup --archive-root "$HOME/.local/share/tangleark/archive" --execute
+```
+
+The command checks Linux architecture, Docker Compose, systemd, the listener, available storage,
+and the exact `zim-tools 3.8.0` validator; generates a mode-0600 `deploy/.env`; installs the tiny
+offline fixture on an empty host; pulls the digest-pinned images; waits for the stack to become
+healthy; and installs and health checks a hardened `tangleark-manager.service` user unit. It is
+idempotent and preserves the generated manager token. The browser is then at
+`http://localhost:8080/` and the authenticated manager is available only on
+`http://127.0.0.1:8081/`. If `zimcheck` is outside `PATH`, pass its absolute path with
+`--zimcheck`.
+
+To install a full library, use the manager described below or the archive command. Full English
+Wikipedia requires roughly 128 GB for the final snapshot plus safe staging headroom.
+
+Release upgrades resolve the exact commit behind an immutable version tag, back up the mode-0600
+deployment environment outside the checkout, pull the new digest-pinned images, and deploy with
+Compose forbidden from pulling anything else during startup. First validate the target and inspect
+the reported backup path, then execute it:
+
+```bash
+uv run tangleark upgrade <release-tag>
+uv run tangleark upgrade <release-tag> --execute
+```
+
+If configuration validation, image pull, container startup, or health checks fail, the command
+switches back to the prior exact commit, restores the configuration backup, and redeploys the prior
+release. The checkout must have no modified tracked files; archives and generated runtime state
+remain outside the checkout and are not replaced by a software upgrade.
+
+Release bundles are generated only from a tag that resolves to the current exact commit. The
+candidate flag is reserved for CI's pre-tag extracted-source smoke test and must not be used for a
+published release. The attached bundle is a reproducible source snapshot; in-place upgrades use
+the tagged Git checkout described above so they retain the release history and remote:
+
+```bash
+./scripts/build-release-bundle.sh v0.1.0
+```
+
+The supported release artifact is this Git archive bundle, not a Python sdist or PyPI package. A
+push of the exact annotated, signed `v0.1.0` tag builds the same bundle, verifies authenticated
+provenance, and records GitHub artifact attestation for it; verify the downloaded bundle with
+`gh attestation verify tangleark-v0.1.0.tar.gz -R Jason-Vaughan/TangleArk`. The reviewed release
+public key has fingerprint `27BFDC73359D2D1BEB13AA074AF51AD48F6128A1` and is stored at
+`.github/release-signing-key.asc`. The checksum remains an integrity check and is not a substitute
+for that authenticated provenance.
+
+`collections.yaml` is the product registry. Its bundled JSON Schema and semantic validator
+reject unknown fields, duplicate IDs, unsupported languages, unsafe source URL templates,
+invalid sizes or priorities, and missing source or licensing metadata. The current entry describes
+the measured English Wikipedia maxi archive; validation does not download it. Spanish remains a
+planned, configurable collection and is not accepted by the current schema.
+
+### Archive acquisition
+
+The fetch command streams to a resumable `.part` file, verifies the official sibling SHA-256,
+runs every `zimcheck` 3.8.0 check, and atomically exposes the archive only after the validation
+policy passes:
+
+```bash
+uv run tangleark archive fetch wikipedia_en_all_maxi \
+  --archive-root /path/on/archive-filesystem/archive \
+  --staging-root /path/on/archive-filesystem/staging \
+  --budget-bytes 900000000000 \
+  --zimcheck /path/to/zimcheck \
+  --zimcheck-timeout 86400 \
+  --status-json /srv/tangleark/status/update.json
+```
+
+Staging and archive roots must be on the same filesystem so promotion is atomic. Budget
+accounting includes existing promoted archives, all staged files and the remaining incoming
+bytes, plus a small bounded transfer-metadata reserve; it runs before transfer and immediately
+before promotion. Archive and staging roots must not overlap. An archive-wide process lock
+prevents concurrent fetches from racing the budget, checksum or promotion gates.
+
+A partial transfer resumes against the recorded mirror (falling back to the registry URL) only
+when the server honors the exact byte range and supplies a matching strong ETag or Last-Modified
+validator. Otherwise it restarts from byte zero rather than appending. If a process exits during
+promotion, the next run restores the hidden promotion file to staging and passes it through the
+checksum and `zimcheck` gates again instead of redownloading or exposing it.
+
+The checksum protects integrity in transit and at rest, but it is published beside the archive
+and is not a cryptographic signature proving publisher authenticity. `zimcheck` independently
+validates ZIM structure before promotion. Structural, metadata, empty-content, redirect, checksum,
+and unexpected validation findings are hard failures. Official archives may contain bounded
+dangling internal links or redundant items; the policy records those known content-quality
+findings without treating them as structural corruption, but rejects them if they exceed the
+policy bounds: 10,000 reported links, 5,000 affected articles, or 10,000 redundant entries. The
+resulting `manifest.json` records the policy, counts, checks, and
+report digest, while the normalized full evidence is retained as `zimcheck-report.json` beside
+the promoted archive.
+
+An existing snapshot already produced by this verified acquisition path can be adopted into the
+served archive tree without re-downloading it. The command streams one local copy while calculating
+SHA-256 to bind the new inode to its manifest, validates the bounded digest-bound zimcheck report,
+requires enough free space for the full ZIM, and publishes the new read-only inode atomically.
+The old source and legacy served names are retained for explicit operator cleanup, so an already-open
+writer or path swap cannot mutate the installed snapshot or trick adoption into deleting another
+file. To validate a legacy root-level served link while activating the new snapshot:
+
+```bash
+uv run tangleark archive adopt wikipedia_en_all_maxi 2026-08 \
+  --source-directory /srv/tangleark/acquired/wikipedia_en_all_maxi/2026-08 \
+  --archive-root /srv/tangleark/archive \
+  --activate \
+  --replace-active-path /srv/tangleark/archive/wikipedia_en_all_maxi_2026-08.zim
+```
+
+Adoption does not re-run `zimcheck` or use the network, but the local copy needs additional capacity
+equal to the ZIM and can take time. The legacy and source paths remain until the operator performs
+the ordered cleanup below. The resulting stable Kiwix book path uses `active-<collection-id>`.
+
+When the retained legacy name is itself inside Kiwix's served root, remove that served name **after
+adoption succeeds but before restarting Kiwix**; otherwise Kiwix may see the old and new names for
+the same book. Retain the source-directory ZIM through browser proofs and the chosen soak period so
+rollback can restore the old served name without a download. Remove that source copy only after the
+operator accepts the new snapshot and rollback posture.
+
+Wave 1 development must not download a large archive without fresh explicit operator approval.
+The default registry points at roughly 164 GB of content. Default tests use a synthetic local
+payload and fake HTTP server. An opt-in integration test generates its own tiny ZIM and runs the
+official tools when `TANGLEARK_ZIMCHECK` and `TANGLEARK_ZIMWRITERFS` are set. No AI service is
+part of the archive path.
+
+### Offline serving
+
+The Compose stack pins Kiwix 3.8.2 and Caddy 2.11.9 by immutable multi-platform image digest.
+Kiwix has no published host port or outbound route and shares an internal archive network with Caddy.
+Caddy alone also joins a non-masqueraded edge bridge that supports its one published listener while
+denying outbound internet traffic; `/ask`, `/api`, and `/admin` return an explicit `503` until later
+waves provide those services.
+
+```bash
+cp deploy/.env.example deploy/.env
+# Edit the archive path, listener and hostname in deploy/.env.
+docker compose --env-file deploy/.env -f deploy/compose.yaml pull
+docker compose --env-file deploy/.env -f deploy/compose.yaml up -d --wait --pull never
+```
+
+The default listener is `127.0.0.1:8080`. Promoted archives are mounted read-only, both
+containers use read-only root filesystems with all capabilities dropped, and archive serving makes
+no external request. Container probes and deployment network policy cover distinct layers. See
+[`docs/deploy/serve.md`](docs/deploy/serve.md) for configuration, validation, LAN binding, health
+checks, and the generated-fixture smoke test.
+
+When `--status-json` points into `TANGLEARK_STATUS_PATH`, the home page polls that local file and
+shows download percentage and final verification state. The status route is served by the local
+deployment and does not contact Wikipedia or any other internet service from the browser.
+
+### Library manager and v1 network boundary
+
+Management runs as a durable user service on a separate loopback origin because archive HTML is
+untrusted. Turnkey setup enables it automatically. Inspect or restart it with:
+
+```bash
+systemctl --user status tangleark-manager.service
+systemctl --user restart tangleark-manager.service
+```
+
+Open `http://127.0.0.1:8081/` and enter the generated manager token. The manager lists offered and
+installed snapshots, invokes the existing verified acquisition path, can take a snapshot offline,
+roll back to an older installed snapshot, and moves removals to recoverable local trash. Mutations
+require both bearer authentication and a matching manager origin/CSRF header; the manager refuses
+non-loopback binding. The default unit grants writes only to the configured archive, staging, and
+status directories, has an empty capability bounding set, forbids set-ID transitions, and restarts
+after recoverable failures.
+
+If the manager service account cannot access Docker directly, set the exact no-shell command
+`TANGLEARK_MANAGER_RELOAD_COMMAND="sudo -n /usr/bin/docker compose restart --no-deps kiwix"`.
+For only that exact form, the generated unit adds `/run/sudo` to its writable paths, bounds
+capabilities to `CAP_DAC_OVERRIDE`, `CAP_SETGID`, and `CAP_SETUID`, permits the set-ID transition,
+and disables systemd's `NoNewPrivileges` so `sudo -n` can operate and Docker Compose can read a
+mode-0600 operator-owned `deploy/.env`. The operator must pair it with a non-interactive sudoers
+rule limited to that exact command; other reload shapes are rejected. Do not grant general Docker
+or sudo access merely for convenience. Operator-run setup and tagged upgrades have a separate
+`TANGLEARK_COMPOSE_COMMAND`/`--compose-command` prefix when a host requires it; those broader
+deployment commands require their own explicit privilege policy.
+
+The archive browser does not guess a manager address. Its update links stay disabled unless
+`TANGLEARK_BROWSER_MANAGER_URL` names a validated credential-free HTTPS origin (or a local loopback
+HTTP origin) and `TANGLEARK_MANAGER_ORIGIN` names that same exact origin for Origin/CSRF checks.
+Publishing the URL does not expose the bearer token and does not create an ingress route; any
+retained proxy remains a separately approved deployment concern.
+
+The current product registry offers the English Wikipedia pack only. **Check for updates** makes a
+bounded server-side request to Kiwix's public OPDS catalog, matches the exact reviewed archive
+family and flavour, and reports a newer version and byte size when one exists. The browser remains
+fully offline and never contacts Kiwix. Installing an update still downloads a complete immutable
+ZIM because Kiwix does not publish incremental patches for this pack; resumable transfer avoids
+restarting an interrupted download, while checksum, pinned `zimcheck`, staging, atomic promotion,
+and rollback gates remain unchanged.
+
+V1 does not start, configure, or expose a public tunnel. Archive serving remains loopback by default;
+setup accepts an explicit concrete LAN bind through its bind validation, while wildcard binds also
+require the dangerous override. The authenticated manager remains on its separate loopback listener
+in either case. Optional remote sharing outside the v1 core is deferred to
+the [post-v1 roadmap](docs/roadmap.md#6-roadmap).
+
+### Backup and resilience
+
+TangleArk defines non-destructive rsync backup of immutable archives and restic snapshots of
+configuration, manifests, and future cache/state. Examples default to dry run, contain no
+credentials or fixed deployment paths, and reject missing, unmounted, overlapping, or
+same-filesystem targets. Operator-verified physical-device identifiers are required for the
+archive, target, and every restic source; partitions on the same disk do not qualify. Until an
+independent target and a successful two-stage backup are both
+verified, status is explicitly `single_copy` and not resilient to source-disk failure.
+Status performs full archive SHA-256 and restic data-integrity checks, so it can take substantial
+time on a large deployment.
+Executed backups also perform an immediate verified temporary restore of the new snapshot and
+require its content, object types, portable POSIX metadata, and hardlink topology to match before
+recording success. Active restic exclusion patterns fail before either backup stage runs in this
+release.
+
+```bash
+cp deploy/backup/backup.example.toml deploy/backup/backup.toml
+# Configure paths and RESTIC_PASSWORD_FILE. Initialize a new restic repository once.
+uv run tangleark backup init --config deploy/backup/backup.toml
+uv run tangleark backup init --config deploy/backup/backup.toml --execute
+# Then inspect the dry run and status.
+uv run tangleark backup run --config deploy/backup/backup.toml
+uv run tangleark backup status --config deploy/backup/backup.toml --json
+```
+
+See [`docs/deploy/backup.md`](docs/deploy/backup.md) for target safety checks, execution, and
+the intentionally deferred external-SSD restore exercise.
+
+## Licence
+
+Original TangleArk code and documentation: [MIT](LICENSE). Third-party components and every
+knowledge collection keep their own licences; the collection registry records each collection.
+See [third-party notices](THIRD_PARTY_NOTICES.md), the [security policy](SECURITY.md), the
+[contribution guide](CONTRIBUTING.md), and the [code of conduct](CODE_OF_CONDUCT.md).

@@ -1,0 +1,286 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Python ${{ matrix.python-version }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13", "3.14"]
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+          version: "0.7.3"
+
+      - name: Install Python
+        run: uv python install "${{ matrix.python-version }}"
+
+      - name: Install locked dependencies
+        run: uv sync --locked --extra dev --python "${{ matrix.python-version }}"
+
+      - name: Check formatting
+        if: matrix.python-version == '3.12'
+        run: uv run --python "${{ matrix.python-version }}" ruff format --check .
+
+      - name: Lint
+        if: matrix.python-version == '3.12'
+        run: uv run --python "${{ matrix.python-version }}" ruff check .
+
+      - name: Test
+        run: uv run --python "${{ matrix.python-version }}" pytest
+
+      - name: Validate checked-in registry
+        run: >-
+          uv run --python "${{ matrix.python-version }}"
+          tangleark registry validate collections.yaml
+
+  real-zim-tools:
+    name: Real zim-tools 3.8.0 integration
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      TANGLEARK_ZIM_TOOLS_IMAGE: >-
+        ghcr.io/openzim/zim-tools@sha256:0d14065583cf92694b06f54a2447d59b6a363365ad54135c5633a4db76b2b3c5
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+          version: "0.7.3"
+
+      - name: Install locked dependencies
+        run: uv sync --locked --extra dev --python 3.12
+
+      - name: Pull immutable official tool image
+        run: docker pull "$TANGLEARK_ZIM_TOOLS_IMAGE"
+
+      - name: Generate and validate a real ZIM
+        run: uv run --python 3.12 pytest -q tests/test_zimcheck_integration.py
+
+  serve-smoke:
+    name: Offline serving smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Validate Compose configuration
+        run: docker compose --file deploy/compose.yaml --env-file deploy/.env.example config --quiet
+
+      - name: Prefetch pinned runtime images
+        run: docker compose --file deploy/compose.yaml pull
+
+      - name: Browse, search, and verify runtime egress denial
+        run: ./scripts/smoke-serve.sh
+
+  tagged-source-smoke:
+    name: Tagged-source clean-host smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+          version: "0.7.3"
+
+      - name: Build source-release-shaped archive
+        run: |
+          chmod +x scripts/build-release-bundle.sh
+          ./scripts/build-release-bundle.sh v0.1.0 --candidate
+          mkdir "$RUNNER_TEMP/release"
+          tar -xzf dist/tangleark-v0.1.0.tar.gz -C "$RUNNER_TEMP/release"
+          test ! -e "$RUNNER_TEMP/release/tangleark-v0.1.0/.git"
+          if git -C "$RUNNER_TEMP/release/tangleark-v0.1.0" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+            echo "extracted candidate leaked a git checkout" >&2
+            exit 1
+          fi
+
+      - name: Install only from extracted release contents
+        working-directory: ${{ runner.temp }}/release/tangleark-v0.1.0
+        run: |
+          uv sync --locked --extra dev --python 3.12
+          uv run --python 3.12 tangleark registry validate collections.yaml
+          uv run --python 3.12 pytest tests/test_setup.py tests/test_upgrade.py tests/test_manager.py
+
+      - name: Validate and smoke the extracted deployment
+        working-directory: ${{ runner.temp }}/release/tangleark-v0.1.0
+        run: |
+          docker compose --file deploy/compose.yaml --env-file deploy/.env.example config --quiet
+          docker compose --file deploy/compose.yaml pull
+          ./scripts/smoke-serve.sh
+
+  clean-host-prerequisites:
+    name: Clean-host release prerequisites
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # scan-changed compares the PR base, which a depth-1 checkout does not contain.
+          fetch-depth: 0
+
+      - name: Prove a release-named branch cannot satisfy the tag
+        run: |
+          set -eu
+          bundle="$PWD/scripts/build-release-bundle.sh"
+          chmod +x "$bundle"
+          work=$(mktemp -d)
+          repo="$work/repo"
+          mkdir -p "$repo"
+          git -C "$repo" init -b main
+          git -C "$repo" config user.email release-harness@example.com
+          git -C "$repo" config user.name "Release Harness"
+          printf '%s\n' exact-head >"$repo/README"
+          git -C "$repo" add README
+          git -C "$repo" -c commit.gpgsign=false commit -m initial
+          base=$(git -C "$repo" rev-parse HEAD)
+          git -C "$repo" branch v0.1.0 "$base"
+          if ( cd "$repo" && "$bundle" v0.1.0 ); then
+            echo "branch v0.1.0 was accepted as a release tag" >&2
+            exit 1
+          fi
+          printf '%s\n' decoy-branch >"$repo/README"
+          git -C "$repo" add README
+          git -C "$repo" -c commit.gpgsign=false commit -m decoy
+          decoy=$(git -C "$repo" rev-parse HEAD)
+          git -C "$repo" branch -f v0.1.0 "$decoy"
+          git -C "$repo" switch --detach "$base"
+          git -C "$repo" -c user.email=release-harness@example.com -c user.name="Release Harness" tag -a v0.1.0 -m release "$base"
+          ( cd "$repo" && "$bundle" v0.1.0 )
+          tar -xzf "$repo/dist/tangleark-v0.1.0.tar.gz" -C "$work"
+          grep -F exact-head "$work/tangleark-v0.1.0/README"
+          if grep -F decoy-branch "$work/tangleark-v0.1.0/README"; then
+            echo "archive followed branch v0.1.0 instead of refs/tags/v0.1.0" >&2
+            exit 1
+          fi
+          test ! -e "$work/tangleark-v0.1.0/.git"
+          rm -rf "$work"
+
+      - name: Extract the candidate outside the checkout
+        run: |
+          set -eu
+          chmod +x scripts/build-release-bundle.sh
+          ./scripts/build-release-bundle.sh v0.1.0 --candidate
+          root="$RUNNER_TEMP/candidate/tangleark-v0.1.0"
+          mkdir -p "$RUNNER_TEMP/candidate"
+          tar -xzf dist/tangleark-v0.1.0.tar.gz -C "$RUNNER_TEMP/candidate"
+          test ! -e "$root/.git"
+          test ! -e "$root/.tangleclaw"
+          if git -C "$root" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+            echo "extracted candidate leaked a git checkout" >&2
+            exit 1
+          fi
+          test -f "$root/pyproject.toml"
+          test -f "$root/uv.lock"
+          grep -F "Docker with the Compose plugin is required" "$root/src/tangleark/setup.py"
+          grep -F "systemd with systemctl is required for the durable manager service" "$root/src/tangleark/setup.py"
+          grep -F "pinned zimcheck 3.8.0 is required for verified library installs" "$root/src/tangleark/setup.py"
+          grep -F "turnkey setup currently supports Linux hosts only" "$root/src/tangleark/setup.py"
+          grep -E '@sha256:[0-9a-f]{64}' "$root/deploy/compose.yaml"
+          find "$root" -name '*.zim' -size +1048576c -print >"$RUNNER_TEMP/large-zims.txt"
+          test ! -s "$RUNNER_TEMP/large-zims.txt"
+          python3 -m py_compile "$root/src/tangleark/setup.py" "$root/src/tangleark/upgrade.py"
+          sh -n "$root/scripts/build-release-bundle.sh"
+          sh -n "$root/scripts/smoke-serve.sh"
+          ( cd dist && sha256sum -c tangleark-v0.1.0.tar.gz.sha256 )
+
+      - name: Check canonical origin
+        run: python3 scripts/release_hygiene.py origin-check --repo .
+
+      - name: Audit locked dependencies
+        run: python3 scripts/release_hygiene.py audit-lock --lock uv.lock
+
+      - name: Record candidate provenance without authentication
+        run: |
+          set -eu
+          python3 scripts/release_hygiene.py provenance-emit \
+            --repo . \
+            --bundle dist/tangleark-v0.1.0.tar.gz \
+            --output dist/tangleark-v0.1.0.provenance.json
+          python3 scripts/release_hygiene.py provenance-verify \
+            --bundle dist/tangleark-v0.1.0.tar.gz \
+            --metadata dist/tangleark-v0.1.0.provenance.json
+          if python3 scripts/release_hygiene.py provenance-verify \
+            --bundle dist/tangleark-v0.1.0.tar.gz \
+            --metadata dist/tangleark-v0.1.0.provenance.json \
+            --require-authentication; then
+            echo "checksum was accepted as publisher authentication" >&2
+            exit 1
+          fi
+
+      - name: Scan changed tracked files for new leaks
+        run: |
+          set -eu
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            base="${{ github.event.pull_request.base.sha }}"
+          else
+            base="${{ github.event.before }}"
+          fi
+          python3 scripts/release_hygiene.py scan-changed --repo . --base "$base"
+
+  macos-backup-safety:
+    name: macOS backup safety
+    # Named image, not macos-latest: the hosted runner image is itself an
+    # unauthenticated residual trust boundary (#49) and should not float.
+    runs-on: macos-15
+    timeout-minutes: 10
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+          version: "0.7.3"
+
+      - name: Install locked dependencies
+        run: uv sync --locked --extra dev --python 3.12
+
+      - name: Install authenticated backup tool
+        run: |
+          unset RESTIC_AUTH_ALLOW_TEST_OVERRIDES RESTIC_AUTH_VERSION \
+            RESTIC_AUTH_PINNED_FINGERPRINT RESTIC_AUTH_KEY_FILE RESTIC_AUTH_BASE_URL \
+            RESTIC_AUTH_TEST_SYNC_HOOK
+          out_dir=$(scripts/install-restic-authenticated.sh)
+          echo "$out_dir" >> "$GITHUB_PATH"
+
+      - name: Test descriptor-anchored backup paths
+        run: uv run --python 3.12 pytest tests/test_backup.py

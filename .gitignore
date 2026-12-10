@@ -1,0 +1,36 @@
+# Archives and runtime data never live in git
+*.zim
+*.zim.part
+*.pmtiles
+*.osm.pbf
+data/
+staging/
+cache/
+*.sqlite
+*.sqlite-*
+
+# Secrets and local overrides
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+*.p12
+*.pfx
+credentials*.json
+
+# Local agent and project-lifecycle state is never public release content
+.codex.yaml
+CLAUDE.md
+.tangleclaw/**
+.tangleclaw/project.json
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+dist/
+
+# OS
+.DS_Store

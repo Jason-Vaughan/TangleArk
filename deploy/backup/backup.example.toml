@@ -1,0 +1,29 @@
+# Copy to backup.toml and replace every /path/to placeholder for the deployment.
+# Credentials are deliberately absent. RESTIC_PASSWORD_FILE must be a regular file
+# owned by the current user, not a symlink, and inaccessible to group and others.
+# Only restic receives it through an inherited descriptor and a private temporary cache path;
+# other tools get no environment.
+# Tool links are accepted only when they resolve inside a versioned Homebrew Cellar root.
+
+[backup]
+archive_source = "/path/to/tangleark/archive"
+target_mount = "/path/to/mounted/external-backup"
+restic_repository = "/path/to/mounted/external-backup/restic"
+restic_sources = [
+  "/path/to/tangleark/config",
+  "/path/to/tangleark/manifests",
+  "/path/to/tangleark/cache",
+  "/path/to/tangleark/state",
+]
+restic_excludes = "restic-excludes.txt"
+# Record stable whole-device identifiers verified by the operating system (for example,
+# disk0 versus disk4 on macOS, or /dev/nvme0n1 versus /dev/sda on Linux). TangleArk resolves
+# each path with diskutil or findmnt/lsblk and fails closed unless these values match.
+source_physical_device = "replace-with-source-device-id"
+target_physical_device = "replace-with-target-device-id"
+restic_source_physical_devices = [
+  "replace-with-config-source-device-id",
+  "replace-with-manifests-source-device-id",
+  "replace-with-cache-source-device-id",
+  "replace-with-state-source-device-id",
+]

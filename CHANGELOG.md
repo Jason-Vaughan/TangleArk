@@ -1,0 +1,92 @@
+# Changelog
+
+All notable changes to this project are documented here. Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
+
+## [Unreleased]
+
+## [0.1.0] - 2026-12-10
+
+### Internal
+- Add the public security, contribution, conduct, third-party notice, fixture-provenance and
+  capability-support documentation required for a public release; exclude local lifecycle state
+  from version control and source packages.
+
+### Fixed
+- Generate a least-privilege manager unit that can execute the documented exact non-interactive
+  sudo reload, including reading the operator-owned mode-0600 Compose environment, while denying
+  broader reload commands.
+- Authenticate the stable release tag against the reviewed release public key, bind it to the exact
+  checked-out commit, verify authenticated bundle provenance, and retain the bundle, checksum and
+  provenance as a short-lived Actions artifact before attestation.
+- Use one archive-wide mutation lease for acquisition and lifecycle actions, display the manager's
+  real transfer-progress fields, and always settle unexpected background acquisition failures.
+- Resolve release bundles only through the Git tag namespace so a same-named branch cannot
+  masquerade as a release tag; document the Git-based installation required for in-place upgrade.
+- Require pinned `zim-tools` 3.8.0 during clean-host setup and pass its resolved `zimcheck` path to
+  the durable manager service.
+- Distinguish bounded content-quality findings in official ZIM archives from structural failures:
+  all eleven pinned `zimcheck` checks still run, every non-allowlisted finding remains fatal, and
+  promotion now retains a digest-bound full JSON validation report.
+- Treat update-status publishing as best-effort telemetry so a permission or filesystem error in
+  the web UI status path can never abort an archive transfer or its integrity gates.
+- Preserve every byte received under a validator-matched partial response across transient
+  timeouts and mirror fallback, and retry archive acquisition with bounded exponential backoff.
+
+### Added
+- Generate GitHub artifact attestation for the final Git archive bundle when the exact `v0.1.0`
+  tag is pushed, using least-privilege OIDC and attestation permissions.
+- Run the real ZIM generation and validation integration against the official `zim-tools` 3.8.0
+  container image pinned by immutable digest.
+- Same-filesystem adoption of previously verified archive snapshots without downloading ZIM bytes,
+  including a digest-bound copy into a new read-only inode and race-safe activation that cannot
+  publish or automatically delete a swapped or pre-open mutable source.
+- Separate no-shell commands for operator-run Compose deployment and the manager's exact Kiwix
+  reload, supporting an operator-approved narrow non-interactive sudoers policy on restricted hosts.
+- Bounded official-Kiwix OPDS discovery for the English Wikipedia pack, with exact archive-family
+  and flavour matching and safe handoff of newer version/size metadata to the existing verified
+  acquisition path.
+- Persistent product-level browser chrome with installed-library selection, library-scoped search,
+  framed article navigation, browser history, and compact snapshot readiness in the header.
+- A loopback-only authenticated library manager with catalog, verified install/update, activation,
+  rollback, offline controls, recoverable removal, capacity and transfer-time disclosure, durable
+  operation state, and fail-closed audit records.
+- Transactional tagged-release upgrades with configuration backup, exact-tag checkout, locked
+  dependency installation, pinned-image deployment, health checks, and automatic rollback.
+- Local archive-update progress snapshots and a home-page panel that polls the deployment for
+  download, verification, validation, promotion, failure, and ready state without external browser
+  requests.
+- Reusable TangleArk product/library wordmark treatment and accessible green interface tokens for
+  links, actions, progress, focus, and future non-Wikipedia collections.
+- Credential-free rsync/restic backup definitions with default dry-run behavior, independent
+  target preflight, non-destructive command construction, success receipts, and honest
+  machine/human-readable single-copy resilience reporting.
+- Digest-pinned Kiwix/Caddy Compose stack with egress-blocked runtime networks, read-only archive
+  mount, hardened containers, reserved future-service routes, health checks, configurable listener
+  settings, and a generated-fixture browse/search and runtime-egress smoke test.
+- Budget-enforced, mirror-aware resumable archive acquisition with official SHA-256 filename
+  binding, pinned and timeout-bounded `zimcheck` validation, an archive-wide run lock, recovery
+  from interrupted promotion, refusal of disabled collections, atomic promotion and acquisition
+  manifests.
+- Wave 1 collection registry for the English Wikipedia maxi archive, with a bundled JSON Schema,
+  Python validation CLI, tests, CI and documented development setup. Spanish remains planned and
+  requires a reviewed registry and schema change before it is supported.
+- Wave 0 planning: portable architecture, configurable storage and capacity model, technology
+  selection, collection licensing notes and six-wave roadmap (`docs/roadmap.md`).
+- Source survey of Kiwix/ZIM releases, sizes, licences and retrieval tooling as of 2026-11-24
+  (`docs/research/2026-11-24-kiwix-zim-rag-survey.md`).
+
+### Security
+- Disable guessed browser-to-manager links unless deployment publishes a validated manager origin.
+- Keep remote update discovery pinned to the official OPDS endpoint while deriving archive and
+  checksum URLs exclusively from the reviewed local registry templates.
+- Keep manager audit logs mode 0600 and launch configured reload commands with a minimal
+  environment that cannot inherit unrelated credentials.
+- Separate the read-only archive origin from the authenticated manager origin; require bearer
+  authentication plus exact-origin CSRF checks for every manager mutation.
+- Keep archive serving egress-blocked, manager binding loopback-only, and generated secrets mode
+  0600.
+
+### Removed
+- Built-in Cloudflare/public-tunnel runtime, manager controls, CLI/deploy activation, and dedicated
+  tests. V1 remains local/LAN-only; optional future remote sharing is deferred to the post-v1
+  roadmap.

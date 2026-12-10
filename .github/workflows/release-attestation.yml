@@ -1,0 +1,95 @@
+name: Release bundle attestation
+
+on:
+  push:
+    tags: [v0.1.0]
+
+permissions:
+  contents: read
+
+jobs:
+  attest-release-bundle:
+    name: Attest final Git archive bundle
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      TRUSTED_RELEASE_FINGERPRINT: 27BFDC73359D2D1BEB13AA074AF51AD48F6128A1
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+      artifact-metadata: write
+
+    steps:
+      - name: Check out exact annotated tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Authenticate exact signed release tag
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = "refs/tags/v0.1.0"
+          export GNUPGHOME="$RUNNER_TEMP/tangleark-release-gnupg"
+          mkdir -m 700 "$GNUPGHOME"
+          gpg --batch --import .github/release-signing-key.asc
+          imported_key_count=$(gpg --batch --with-colons --list-keys | awk -F: '$1 == "pub" { count++ } END { print count + 0 }')
+          imported_fingerprint=$(gpg --batch --with-colons --fingerprint | awk -F: '$1 == "pub" { primary = 1; next } primary && $1 == "fpr" { print $10; exit }')
+          test "$imported_key_count" = 1
+          test "$imported_fingerprint" = "$TRUSTED_RELEASE_FINGERPRINT"
+          git rev-parse --verify "refs/tags/$GITHUB_REF_NAME^{tag}" >/dev/null
+          RELEASE_COMMIT=$(git rev-parse --verify "refs/tags/$GITHUB_REF_NAME^{commit}")
+          test "$RELEASE_COMMIT" = "$(git rev-parse --verify HEAD)"
+          python3 scripts/release_hygiene.py authenticate \
+            --repo . \
+            --tag "$GITHUB_REF_NAME" \
+            --expected-commit "$RELEASE_COMMIT" \
+            --trust "$TRUSTED_RELEASE_FINGERPRINT"
+          echo "GNUPGHOME=$GNUPGHOME" >> "$GITHUB_ENV"
+          echo "RELEASE_COMMIT=$RELEASE_COMMIT" >> "$GITHUB_ENV"
+
+      - name: Build final release bundle from the tag
+        run: |
+          set -euo pipefail
+          chmod +x scripts/build-release-bundle.sh
+          ./scripts/build-release-bundle.sh "$GITHUB_REF_NAME"
+          ( cd dist && sha256sum -c "tangleark-$GITHUB_REF_NAME.tar.gz.sha256" )
+
+      - name: Emit and verify authenticated provenance
+        run: |
+          set -euo pipefail
+          bundle="dist/tangleark-$GITHUB_REF_NAME.tar.gz"
+          provenance="dist/tangleark-$GITHUB_REF_NAME.provenance.json"
+          python3 scripts/release_hygiene.py provenance-emit \
+            --repo . \
+            --bundle "$bundle" \
+            --output "$provenance" \
+            --tag "$GITHUB_REF_NAME" \
+            --expected-commit "$RELEASE_COMMIT" \
+            --trust "$TRUSTED_RELEASE_FINGERPRINT" \
+            --require-authentication
+          python3 scripts/release_hygiene.py provenance-verify \
+            --repo . \
+            --bundle "$bundle" \
+            --metadata "$provenance" \
+            --tag "$GITHUB_REF_NAME" \
+            --expected-commit "$RELEASE_COMMIT" \
+            --trust "$TRUSTED_RELEASE_FINGERPRINT" \
+            --require-authentication
+
+      - name: Attest final release bundle
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: ${{ github.workspace }}/dist/tangleark-${{ github.ref_name }}.tar.gz
+
+      - name: Upload authenticated release candidate
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: authenticated-tangleark-${{ github.ref_name }}
+          path: |
+            dist/tangleark-${{ github.ref_name }}.tar.gz
+            dist/tangleark-${{ github.ref_name }}.tar.gz.sha256
+            dist/tangleark-${{ github.ref_name }}.provenance.json
+          if-no-files-found: error
+          retention-days: 7

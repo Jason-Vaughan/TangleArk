@@ -1,0 +1,585 @@
+"""Host preflight and idempotent deployment configuration."""
+
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import ipaddress
+import os
+import platform
+import re
+import secrets
+import shlex
+import shutil
+import stat
+import subprocess
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+
+from tangleark.manager import ManagerError, parse_reload_command
+
+
+class SetupError(RuntimeError):
+    """Raised when a host cannot safely run TangleArk."""
+
+
+_HOSTNAME = re.compile(r"^(?:localhost|[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?)$")
+_ZIMCHECK_VERSION = re.compile(r"(?<!\S)zim-tools\s+3\.8\.0(?=\s|$)")
+_FIXTURE_SHA256 = "a36bd6cbca9227b8f2428aa542b0c3f5e5c919d797d0bdcd346287a4bbe70b4c"
+
+
+@dataclass(frozen=True)
+class SetupPlan:
+    """Resolved paths and host capabilities for a deployment."""
+
+    project_root: Path
+    archive_root: Path
+    staging_root: Path
+    status_root: Path
+    bind_address: str
+    port: int
+    architecture: str
+    free_bytes: int
+    docker: str
+    systemctl: str
+    zimcheck: str = "zimcheck"
+    compose_command: tuple[str, ...] = ()
+    compose_command_explicit: bool = False
+
+
+def preflight(
+    project_root: Path,
+    archive_root: Path,
+    *,
+    bind_address: str = "127.0.0.1",
+    port: int = 8080,
+    minimum_free_bytes: int = 2_000_000_000,
+    zimcheck_executable: str = "zimcheck",
+    compose_command: str | None = None,
+    dangerous_bind_override: bool = False,
+) -> SetupPlan:
+    """Validate a Linux host and return an immutable setup plan."""
+    root = project_root.resolve()
+    archive = archive_root.resolve()
+    if platform.system() != "Linux":
+        raise SetupError("turnkey setup currently supports Linux hosts only")
+    architecture = platform.machine().lower()
+    if architecture not in {"x86_64", "amd64", "aarch64", "arm64"}:
+        raise SetupError(f"unsupported host architecture: {architecture}")
+    docker = shutil.which("docker")
+    if not docker:
+        raise SetupError("Docker with the Compose plugin is required")
+    compose = _parse_compose_command(compose_command) if compose_command else (docker, "compose")
+    executable = compose[0] if Path(compose[0]).is_absolute() else shutil.which(compose[0])
+    if not executable:
+        raise SetupError(f"Compose command executable is unavailable: {compose[0]}")
+    compose = (executable, *compose[1:])
+    systemctl = shutil.which("systemctl")
+    if not systemctl:
+        raise SetupError("systemd with systemctl is required for the durable manager service")
+    zimcheck = shutil.which(zimcheck_executable)
+    if not zimcheck:
+        raise SetupError("pinned zimcheck 3.8.0 is required for verified library installs")
+    try:
+        version = subprocess.run(
+            [zimcheck, "--version"],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+    except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
+        raise SetupError(f"cannot inspect zimcheck: {error}") from error
+    if not _ZIMCHECK_VERSION.search(version.stdout + "\n" + version.stderr):
+        raise SetupError("zimcheck must report pinned zim-tools 3.8.0")
+    if not 1 <= port <= 65535:
+        raise SetupError("port must be between 1 and 65535")
+    validated_bind = _validated_bind(bind_address, dangerous_bind_override=dangerous_bind_override)
+
+    archive.mkdir(parents=True, exist_ok=True)
+    free_bytes = shutil.disk_usage(archive).free
+    if free_bytes < minimum_free_bytes:
+        raise SetupError(
+            f"insufficient free space: {free_bytes} bytes available, {minimum_free_bytes} required"
+        )
+    _run([*compose, "version"], cwd=root)
+    _run([systemctl, "--user", "show-environment"], cwd=root)
+    return SetupPlan(
+        project_root=root,
+        archive_root=archive,
+        staging_root=archive.parent / "staging",
+        status_root=root / "deploy" / "status",
+        bind_address=validated_bind,
+        port=port,
+        architecture=architecture,
+        free_bytes=free_bytes,
+        docker=docker,
+        systemctl=systemctl,
+        zimcheck=zimcheck,
+        compose_command=compose,
+        compose_command_explicit=compose_command is not None,
+    )
+
+
+def configure(plan: SetupPlan, *, hostname: str = "localhost") -> Path:
+    """Write a host-specific environment file without overwriting its manager secret."""
+    if not _HOSTNAME.fullmatch(hostname):
+        raise SetupError("hostname must be localhost or a valid DNS host name")
+    deploy_root = plan.project_root / "deploy"
+    if not (deploy_root / "compose.yaml").is_file():
+        raise SetupError(f"missing deployment definition: {deploy_root / 'compose.yaml'}")
+    plan.staging_root.mkdir(parents=True, exist_ok=True)
+    plan.status_root.mkdir(parents=True, exist_ok=True)
+    env_path = deploy_root / ".env"
+    previous = _read_env(env_path)
+    manager_token = previous.get("TANGLEARK_MANAGER_TOKEN") or secrets.token_urlsafe(32)
+    resolved_compose = shlex.join(plan.compose_command or (plan.docker, "compose"))
+    configured_compose = (
+        resolved_compose
+        if plan.compose_command_explicit
+        else previous.get("TANGLEARK_COMPOSE_COMMAND", resolved_compose)
+    )
+    values = {
+        "TANGLEARK_ARCHIVE_PATH": str(plan.archive_root),
+        "TANGLEARK_DANGEROUS_BIND_ADDRESS_OVERRIDE": plan.bind_address,
+        "TANGLEARK_HOSTNAME": hostname,
+        "TANGLEARK_MANAGER_TOKEN": manager_token,
+        "TANGLEARK_PORT": str(plan.port),
+        "TANGLEARK_STAGING_PATH": str(plan.staging_root),
+        "TANGLEARK_STATUS_PATH": str(plan.status_root),
+        "TANGLEARK_COMPOSE_COMMAND": configured_compose,
+    }
+    for optional in (
+        "TANGLEARK_BROWSER_MANAGER_URL",
+        "TANGLEARK_MANAGER_ORIGIN",
+        "TANGLEARK_MANAGER_RELOAD_COMMAND",
+    ):
+        if previous.get(optional):
+            values[optional] = previous[optional]
+    atomic_write(
+        env_path,
+        "".join(f"{key}={_env_value(value)}\n" for key, value in sorted(values.items())).encode(),
+        mode=0o600,
+    )
+    install_fixture(plan)
+    return env_path
+
+
+def install_fixture(plan: SetupPlan) -> Path:
+    """Install the tiny redistributable browser fixture when no archive exists yet."""
+    destination = plan.archive_root / "tangleark_fixture.zim"
+    existing = _read_regular_optional(destination)
+    if existing is not None:
+        if hashlib.sha256(existing).hexdigest() != _FIXTURE_SHA256:
+            raise SetupError("installed fixture digest does not match this release")
+        return destination
+    source = plan.project_root / "tests" / "fixtures" / "tangleark_fixture.zim"
+    try:
+        fixture = _read_regular_bytes(source)
+    except SetupError as error:
+        raise SetupError(f"release is missing the serving fixture: {source}") from error
+    if hashlib.sha256(fixture).hexdigest() != _FIXTURE_SHA256:
+        raise SetupError("release fixture digest does not match the reviewed artifact")
+    if any(plan.archive_root.rglob("*.zim")):
+        return destination
+    atomic_write(destination, fixture, mode=0o644)
+    return destination
+
+
+def start(plan: SetupPlan) -> None:
+    """Validate, pull pinned images, and start the browser and durable manager."""
+    deploy = plan.project_root / "deploy"
+    compose = compose_invocation(
+        plan.project_root, plan.compose_command or (plan.docker, "compose")
+    )
+    _run([*compose, "config", "--quiet"], cwd=deploy)
+    _run([*compose, "pull"], cwd=deploy)
+    _run([*compose, "up", "-d", "--wait", "--pull", "never"], cwd=deploy)
+    install_manager_service(plan)
+    _run([plan.systemctl, "--user", "daemon-reload"], cwd=plan.project_root)
+    _run(
+        [plan.systemctl, "--user", "enable", "--now", "tangleark-manager.service"],
+        cwd=plan.project_root,
+    )
+    _run(
+        [plan.systemctl, "--user", "is-active", "--quiet", "tangleark-manager.service"],
+        cwd=plan.project_root,
+    )
+
+
+def install_manager_service(
+    plan: SetupPlan,
+    *,
+    user_config_root: Path | None = None,
+    python_executable: Path | None = None,
+    release_commit: str | None = None,
+) -> Path:
+    """Atomically install a hardened user service for the loopback-only manager."""
+    if release_commit is not None and not re.fullmatch(r"[0-9a-f]{40}", release_commit):
+        raise SetupError("manager unit release commit must be a full SHA")
+    service_path = user_systemd_unit(user_config_root)
+    python = (python_executable or Path(sys.executable)).resolve()
+    root = plan.project_root
+    env_path = root / "deploy" / ".env"
+    if _read_regular_optional(env_path) is None:
+        raise SetupError("deploy/.env is missing; configure the deployment first")
+    environment = _read_env(env_path)
+    hostname = environment.get("TANGLEARK_HOSTNAME", "localhost")
+    if not _HOSTNAME.fullmatch(hostname):
+        raise SetupError("deploy/.env contains an invalid TANGLEARK_HOSTNAME")
+    reload_command = environment.get("TANGLEARK_MANAGER_RELOAD_COMMAND")
+    if reload_command:
+        try:
+            manager_command = parse_reload_command(reload_command)
+        except ManagerError as error:
+            raise SetupError(str(error)) from error
+    else:
+        manager_command = ("docker", "compose", "restart", "--no-deps", "kiwix")
+    uses_sudo = Path(manager_command[0]).name == "sudo"
+    no_new_privileges = "false" if uses_sudo else "true"
+    restrict_suid_sgid = "false" if uses_sudo else "true"
+    capability_bounding_set = "CAP_DAC_OVERRIDE CAP_SETGID CAP_SETUID" if uses_sudo else ""
+    arguments = [
+        str(python),
+        "-m",
+        "tangleark",
+        "manager",
+        "serve",
+        "--registry",
+        str(root / "collections.yaml"),
+        "--archive-root",
+        str(plan.archive_root),
+        "--staging-root",
+        str(plan.staging_root),
+        "--status-json",
+        str(plan.status_root / "update.json"),
+        "--audit-log",
+        str(plan.status_root / "audit.jsonl"),
+        "--archive-origin",
+        f"http://127.0.0.1:{plan.port}",
+        "--archive-host-header",
+        hostname,
+        "--deploy-root",
+        str(root / "deploy"),
+        "--zimcheck",
+        plan.zimcheck,
+    ]
+    writable_paths = [plan.archive_root, plan.staging_root, plan.status_root]
+    if uses_sudo:
+        writable_paths.append(Path("/run/sudo"))
+    writable = " ".join(_systemd_quote(str(path)) for path in writable_paths)
+    release_line = (
+        f"Environment=TANGLEARK_RELEASE_COMMIT={release_commit}\n" if release_commit else ""
+    )
+    content = f"""[Unit]
+Description=TangleArk authenticated library manager
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory={_systemd_quote(str(root))}
+EnvironmentFile={_systemd_quote(str(env_path))}
+{release_line}ExecStart={" ".join(_systemd_quote(argument) for argument in arguments)}
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges={no_new_privileges}
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths={writable}
+CapabilityBoundingSet={capability_bounding_set}
+RestrictSUIDSGID={restrict_suid_sgid}
+LockPersonality=true
+
+[Install]
+WantedBy=default.target
+"""
+    atomic_write(service_path, content.encode(), mode=0o600)
+    return service_path
+
+
+def user_systemd_unit(user_config_root: Path | None = None) -> Path:
+    """Return the user-manager unit path without accepting a relative config root."""
+    if user_config_root is not None:
+        root = user_config_root
+    else:
+        configured = os.environ.get("XDG_CONFIG_HOME")
+        root = Path(configured) if configured else Path.home() / ".config"
+    if not root.is_absolute():
+        raise SetupError("XDG_CONFIG_HOME must be absolute")
+    if root.is_symlink():
+        raise SetupError("XDG_CONFIG_HOME must not be a symlink")
+    return root / "systemd" / "user" / "tangleark-manager.service"
+
+
+def atomic_write(destination: Path, data: bytes, *, mode: int = 0o600) -> None:
+    """Atomically publish bytes beside a destination without following symlinks."""
+    target = destination if destination.is_absolute() else Path(os.path.abspath(destination))
+    directory = _open_nofollow_directory(target.parent, create=True)
+    temporary = f".{target.name}.{secrets.token_hex(16)}.tmp"
+    descriptor: int | None = None
+    try:
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        descriptor = os.open(temporary, flags, mode, dir_fd=directory)
+        os.fchmod(descriptor, mode)
+        view = memoryview(data)
+        offset = 0
+        while offset < len(view):
+            written = os.write(descriptor, view[offset:])
+            if written <= 0:
+                raise SetupError(f"atomic write did not complete for {target.name}")
+            offset += written
+        os.fsync(descriptor)
+        os.close(descriptor)
+        descriptor = None
+        os.replace(temporary, target.name, src_dir_fd=directory, dst_dir_fd=directory)
+        os.fsync(directory)
+    except OSError as error:
+        raise SetupError(f"atomic write failed for {target.name}: {error}") from error
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(temporary, dir_fd=directory)
+        os.close(directory)
+
+
+def compose_invocation(project_root: Path, prefix: tuple[str, ...]) -> tuple[str, ...]:
+    """Return a Compose prefix bound to the tracked file and explicit environment."""
+    root = project_root.resolve()
+    deploy = root / "deploy"
+    env_file = deploy / ".env"
+    compose_file = deploy / "compose.yaml"
+    _require_regular_file(env_file, "deploy/.env")
+    _require_regular_file(compose_file, "deploy/compose.yaml")
+    if deploy.is_symlink():
+        raise SetupError("deploy directory must not be a symlink")
+    _require_tracked_compose(root)
+    _reject_compose_injection(prefix)
+    return (
+        *prefix,
+        "--env-file",
+        str(env_file.resolve()),
+        "--file",
+        str(compose_file.resolve()),
+        "--project-directory",
+        str(deploy.resolve()),
+    )
+
+
+def _validated_bind(address: str, *, dangerous_bind_override: bool) -> str:
+    """Accept local unicast; wildcards and global addresses require explicit opt-in."""
+    try:
+        parsed = ipaddress.ip_address(address)
+    except ValueError as error:
+        raise SetupError("bind address must be a concrete IP address") from error
+    if getattr(parsed, "ipv4_mapped", None) is not None:
+        raise SetupError("bind address must be loopback or a concrete unicast address")
+    if parsed.is_loopback:
+        return str(parsed)
+    if parsed.is_unspecified:
+        if dangerous_bind_override:
+            return str(parsed)
+        raise SetupError("wildcard bind requires the dangerous bind override")
+    if parsed.is_multicast or parsed.is_reserved:
+        raise SetupError("bind address must be loopback or a concrete unicast address")
+    if parsed.is_global:
+        if dangerous_bind_override:
+            return str(parsed)
+        raise SetupError("globally routable bind requires the dangerous bind override")
+    if parsed.is_private or parsed.is_link_local:
+        return str(parsed)
+    raise SetupError("bind address must be loopback or a concrete unicast address")
+
+
+def _require_regular_file(path: Path, description: str) -> None:
+    try:
+        info = path.lstat()
+    except OSError as error:
+        raise SetupError(f"{description} must be a regular file") from error
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+        raise SetupError(f"{description} must be a regular file")
+
+
+def _require_tracked_compose(root: Path) -> None:
+    git = shutil.which("git")
+    if not git:
+        raise SetupError("git is required to verify the tracked Compose file")
+    try:
+        top = subprocess.run(
+            [git, "rev-parse", "--show-toplevel"],
+            cwd=root,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+        tracked = subprocess.run(
+            [git, "ls-files", "--error-unmatch", "--full-name", "--", "deploy/compose.yaml"],
+            cwd=root,
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        unchanged = subprocess.run(
+            [
+                git,
+                "-c",
+                "core.fsmonitor=",
+                "-c",
+                "diff.external=",
+                "diff",
+                "--quiet",
+                "--no-ext-diff",
+                "HEAD",
+                "--",
+                "deploy/compose.yaml",
+            ],
+            cwd=root,
+            check=False,
+            capture_output=True,
+        )
+    except OSError as error:
+        raise SetupError("deploy/compose.yaml must be the tracked Compose file") from error
+    if (
+        Path(top).resolve() != root
+        or tracked.returncode != 0
+        or tracked.stdout.strip() != "deploy/compose.yaml"
+        or unchanged.returncode != 0
+    ):
+        raise SetupError("deploy/compose.yaml must be the tracked Compose file")
+
+
+def _reject_compose_injection(prefix: tuple[str, ...]) -> None:
+    if not prefix or prefix.count("compose") != 1:
+        raise SetupError("Compose command must include exactly one compose marker")
+    marker = prefix.index("compose")
+    if prefix[marker + 1 :]:
+        raise SetupError("Compose command must not include tokens after compose")
+    for token in prefix:
+        if _compose_token_injects(token):
+            raise SetupError("Compose command must not set a file, env file, or project")
+
+
+def _compose_token_injects(token: str) -> bool:
+    long_names = ("file", "env-file", "project-directory", "project-name")
+    if token in {"-f", "--file", "--env-file", "--project-directory", "--project-name"}:
+        return True
+    if token.startswith("-f") and token != "-f":
+        return True
+    return any(token.startswith(f"--{name}=") for name in long_names)
+
+
+def _read_env(path: Path) -> dict[str, str]:
+    try:
+        text = _read_regular_bytes(path).decode("utf-8")
+    except SetupError as error:
+        if isinstance(error.__cause__, FileNotFoundError):
+            return {}
+        raise
+    values: dict[str, str] = {}
+    for line in text.splitlines():
+        if line and not line.startswith("#") and "=" in line:
+            key, value = line.split("=", 1)
+            raw = value.strip()
+            if raw.startswith('"') and raw.endswith('"'):
+                try:
+                    parsed = shlex.split(raw)
+                except ValueError:
+                    parsed = []
+                values[key] = parsed[0] if len(parsed) == 1 else raw.strip('"')
+            else:
+                values[key] = raw
+    return values
+
+
+def _read_regular_optional(path: Path) -> bytes | None:
+    try:
+        return _read_regular_bytes(path)
+    except SetupError as error:
+        if isinstance(error.__cause__, FileNotFoundError):
+            return None
+        raise
+
+
+def _read_regular_bytes(path: Path) -> bytes:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        descriptor = os.open(path, flags)
+    except OSError as error:
+        raise SetupError(f"{path.name} must be a regular file") from error
+    try:
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode):
+            raise SetupError(f"{path.name} must be a regular file")
+        chunks: list[bytes] = []
+        while chunk := os.read(descriptor, 1024 * 1024):
+            chunks.append(chunk)
+        return b"".join(chunks)
+    finally:
+        os.close(descriptor)
+
+
+def _open_nofollow_directory(path: Path, *, create: bool) -> int:
+    """Open each directory component by descriptor, refusing every symlink."""
+    if not path.is_absolute():
+        raise SetupError("atomic write directory must be absolute")
+    normalized = Path(os.path.abspath(path))
+    directory = os.open(normalized.anchor, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
+        for component in normalized.parts[1:]:
+            try:
+                opened = os.open(component, flags, dir_fd=directory)
+            except FileNotFoundError:
+                if not create:
+                    raise
+                os.mkdir(component, mode=0o700, dir_fd=directory)
+                opened = os.open(component, flags, dir_fd=directory)
+            os.close(directory)
+            directory = opened
+        return directory
+    except (OSError, SetupError) as error:
+        os.close(directory)
+        if isinstance(error, SetupError):
+            raise
+        raise SetupError(f"atomic write directory is unsafe: {path.name}") from error
+
+
+def _parse_compose_command(value: str) -> tuple[str, ...]:
+    """Parse a Compose prefix without invoking a shell."""
+    try:
+        command = tuple(shlex.split(value))
+    except ValueError as error:
+        raise SetupError(f"invalid Compose command: {error}") from error
+    if not command or command[0].startswith("-") or any(not item for item in command):
+        raise SetupError("Compose command must name an executable command")
+    return command
+
+
+def _env_value(value: str) -> str:
+    if any(character in value for character in " \t\n\r#\"'"):
+        escaped = value.replace("\\", "\\\\").replace('"', '\\"')
+        return f'"{escaped}"'
+    return value
+
+
+def _systemd_quote(value: str) -> str:
+    if not value or any(character.isspace() or character in '\\"' for character in value):
+        return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
+    return value
+
+
+def _sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _run(argv: list[str], *, cwd: Path) -> None:
+    try:
+        subprocess.run(argv, cwd=cwd, check=True)
+    except (OSError, subprocess.CalledProcessError) as error:
+        raise SetupError(f"command failed: {' '.join(argv)}: {error}") from error

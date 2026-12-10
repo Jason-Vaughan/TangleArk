@@ -1,0 +1,374 @@
+"""Tests for installed library inventory and recoverable lifecycle actions."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from pathlib import Path
+
+import pytest
+
+import tangleark.fetch as fetch_module
+import tangleark.library as library_module
+from tangleark.library import (
+    LibraryError,
+    activate_snapshot,
+    active_version,
+    adopt_snapshot,
+    deactivate_snapshot,
+    inventory,
+    move_to_trash,
+    mutation_lease,
+)
+
+
+def _snapshot(root: Path) -> Path:
+    directory = root / "fixture" / "2026-01"
+    directory.mkdir(parents=True)
+    archive = directory / "fixture_2026-01.zim"
+    archive.write_bytes(b"zim")
+    report = b'{"status":"verified"}\n'
+    (directory / "zimcheck-report.json").write_bytes(report)
+    (directory / "manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "collection_id": "fixture",
+                "version": "2026-01",
+                "filename": archive.name,
+                "size_bytes": archive.stat().st_size,
+                "sha256": hashlib.sha256(archive.read_bytes()).hexdigest(),
+                "zimcheck_version": "3.8.0",
+                "zimcheck": {
+                    "policy": "tangleark-official-zim-v1",
+                    "hard_gate_passed": True,
+                    "report_filename": "zimcheck-report.json",
+                    "report_sha256": hashlib.sha256(report).hexdigest(),
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    archive.chmod(0o444)
+    return archive
+
+
+def _adoption_source(root: Path) -> tuple[Path, Path, bytes]:
+    source = root / "acquired" / "fixture" / "2026-01"
+    source.mkdir(parents=True)
+    zim = source / "fixture_2026-01.zim"
+    zim.write_bytes(b"already verified zim")
+    report = b'{"status":"verified"}\n'
+    (source / "zimcheck-report.json").write_bytes(report)
+    (source / "manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "collection_id": "fixture",
+                "version": "2026-01",
+                "filename": zim.name,
+                "size_bytes": zim.stat().st_size,
+                "sha256": hashlib.sha256(zim.read_bytes()).hexdigest(),
+                "zimcheck_version": "3.8.0",
+                "zimcheck": {
+                    "policy": "tangleark-official-zim-v1",
+                    "hard_gate_passed": True,
+                    "report_filename": "zimcheck-report.json",
+                    "report_sha256": hashlib.sha256(report).hexdigest(),
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    return source, zim, report
+
+
+def test_inventory_and_atomic_active_snapshot_toggle(tmp_path: Path) -> None:
+    archive = _snapshot(tmp_path)
+    assert inventory(tmp_path)[0].active is False
+
+    assert activate_snapshot(tmp_path, "fixture", "2026-01") is None
+    active = tmp_path / "active-fixture.zim"
+    assert active_version(tmp_path, "fixture") == "2026-01"
+    assert os.path.samefile(archive, active)
+    assert inventory(tmp_path)[0].active is True
+
+    deactivate_snapshot(tmp_path, "fixture", "2026-01")
+    assert not active.exists()
+    assert archive.exists()
+
+
+def test_remove_moves_snapshot_to_recoverable_trash(tmp_path: Path) -> None:
+    archive = _snapshot(tmp_path)
+    destination = move_to_trash(tmp_path, "fixture", "2026-01")
+
+    assert not archive.exists()
+    assert (destination / "fixture_2026-01.zim").read_bytes() == b"zim"
+    assert inventory(tmp_path) == []
+
+
+def test_remove_refuses_active_snapshot(tmp_path: Path) -> None:
+    _snapshot(tmp_path)
+    activate_snapshot(tmp_path, "fixture", "2026-01")
+
+    with pytest.raises(LibraryError, match="active snapshot"):
+        move_to_trash(tmp_path, "fixture", "2026-01")
+
+
+def test_inventory_rejects_symlinked_snapshot_ancestor(tmp_path: Path) -> None:
+    outside = tmp_path.parent / f"{tmp_path.name}-outside"
+    outside.mkdir()
+    _snapshot(outside)
+    (tmp_path / "fixture").symlink_to(outside / "fixture", target_is_directory=True)
+
+    assert inventory(tmp_path) == []
+
+
+def test_lifecycle_and_acquisition_share_one_exclusive_lease(tmp_path: Path) -> None:
+    tmp_path.mkdir(exist_ok=True)
+
+    with (
+        fetch_module._acquisition_lock(tmp_path),
+        pytest.raises(LibraryError, match="another archive mutation"),
+        mutation_lease(tmp_path),
+    ):
+        pytest.fail("lifecycle mutation acquired the active acquisition lease")
+
+    with (
+        mutation_lease(tmp_path),
+        pytest.raises(fetch_module.AcquisitionError, match="another archive acquisition"),
+        fetch_module._acquisition_lock(tmp_path),
+    ):
+        pytest.fail("acquisition acquired the active lifecycle lease")
+
+
+def test_adopt_verified_snapshot_replaces_legacy_active_link_with_isolated_inode(
+    tmp_path: Path,
+) -> None:
+    archive_root = tmp_path / "archive"
+    archive_root.mkdir()
+    source, zim, report = _adoption_source(tmp_path)
+    legacy = archive_root / "fixture_2026-01.zim"
+    os.link(zim, legacy)
+
+    with pytest.raises(LibraryError, match="requires --activate"):
+        adopt_snapshot(
+            archive_root,
+            source,
+            "fixture",
+            "2026-01",
+            replace_active_path=legacy,
+        )
+    assert not (archive_root / "fixture" / "2026-01").exists()
+
+    old_descriptor = os.open(zim, os.O_WRONLY)
+    old_inode = os.fstat(old_descriptor).st_ino
+    try:
+        adopted = adopt_snapshot(
+            archive_root,
+            source,
+            "fixture",
+            "2026-01",
+            activate=True,
+            replace_active_path=legacy,
+        )
+        os.lseek(old_descriptor, 0, os.SEEK_SET)
+        os.write(old_descriptor, b"changed through old descriptor")
+    finally:
+        os.close(old_descriptor)
+
+    assert adopted.active is True
+    assert legacy.exists()
+    assert zim.exists()
+    assert adopted.path.stat().st_ino != old_inode
+    assert adopted.path.read_bytes() == b"already verified zim"
+    assert os.path.samefile(adopted.path, archive_root / "active-fixture.zim")
+    assert (adopted.path.parent / "zimcheck-report.json").read_bytes() == report
+    assert adopted.path.stat().st_mode & 0o222 == 0
+    assert zim.read_bytes().startswith(b"changed through old descriptor")
+    assert os.path.samefile(zim, legacy)
+    assert adopted.path.read_bytes() == b"already verified zim"
+
+
+def test_adopt_rejects_tampered_validation_report(tmp_path: Path) -> None:
+    archive_root = tmp_path / "archive"
+    archive_root.mkdir()
+    source = tmp_path / "source"
+    source.mkdir()
+    zim = source / "fixture.zim"
+    zim.write_bytes(b"zim")
+    (source / "zimcheck-report.json").write_bytes(b"tampered")
+    (source / "manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "collection_id": "fixture",
+                "version": "2026-01",
+                "filename": zim.name,
+                "size_bytes": 3,
+                "sha256": "a" * 64,
+                "zimcheck_version": "3.8.0",
+                "zimcheck": {
+                    "policy": "tangleark-official-zim-v1",
+                    "hard_gate_passed": True,
+                    "report_filename": "zimcheck-report.json",
+                    "report_sha256": "b" * 64,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(LibraryError, match="complete verified snapshot evidence"):
+        adopt_snapshot(archive_root, source, "fixture", "2026-01")
+
+
+def test_adopt_rejects_zim_digest_mismatch_before_changing_mode(tmp_path: Path) -> None:
+    archive_root = tmp_path / "archive"
+    archive_root.mkdir()
+    source, zim, _ = _adoption_source(tmp_path)
+    manifest_path = source / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["sha256"] = "0" * 64
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    original_mode = zim.stat().st_mode & 0o777
+
+    with pytest.raises(LibraryError, match="SHA-256"):
+        adopt_snapshot(archive_root, source, "fixture", "2026-01")
+
+    assert zim.stat().st_mode & 0o777 == original_mode
+    assert not (archive_root / "fixture" / "2026-01").exists()
+
+
+def test_adopt_requires_temporary_capacity_before_copy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    archive_root = tmp_path / "archive"
+    archive_root.mkdir()
+    source, zim, _ = _adoption_source(tmp_path)
+    monkeypatch.setattr(
+        library_module.shutil,
+        "disk_usage",
+        lambda path: type("Usage", (), {"free": 0})(),
+    )
+
+    with pytest.raises(LibraryError, match="insufficient free space"):
+        adopt_snapshot(archive_root, source, "fixture", "2026-01")
+
+    assert zim.read_bytes() == b"already verified zim"
+    assert not (archive_root / "fixture" / "2026-01").exists()
+
+
+def test_legacy_path_swap_is_retained_and_cannot_publish_unverified_active_bytes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    archive_root = tmp_path / "archive"
+    archive_root.mkdir()
+    source, zim, _ = _adoption_source(tmp_path)
+    legacy = archive_root / "fixture_2026-01.zim"
+    os.link(zim, legacy)
+    evil = tmp_path / "evil.zim"
+    evil.write_bytes(b"unverified replacement")
+    original_replace = library_module.os.replace
+
+    def swap_before_active_publish(source_path, destination_path) -> None:
+        destination = Path(destination_path)
+        if destination.name == "active-fixture.zim":
+            legacy.unlink()
+            os.link(evil, legacy)
+        original_replace(source_path, destination_path)
+
+    monkeypatch.setattr(library_module.os, "replace", swap_before_active_publish)
+
+    adopted = adopt_snapshot(
+        archive_root,
+        source,
+        "fixture",
+        "2026-01",
+        activate=True,
+        replace_active_path=legacy,
+    )
+
+    active = archive_root / "active-fixture.zim"
+    assert adopted.active is True
+    assert active.read_bytes() == b"already verified zim"
+    assert os.path.samefile(active, archive_root / "fixture" / "2026-01" / zim.name)
+    assert legacy.read_bytes() == b"unverified replacement"
+
+
+@pytest.mark.parametrize("tamper", ["archive", "manifest", "report", "mode"])
+def test_activation_revalidates_all_snapshot_evidence(tamper: str, tmp_path: Path) -> None:
+    """Every stored integrity input is rechecked before an active inode is published."""
+    archive = _snapshot(tmp_path)
+    if tamper == "archive":
+        archive.chmod(0o644)
+        archive.write_bytes(b"bad")
+        archive.chmod(0o444)
+    elif tamper == "manifest":
+        manifest = json.loads((archive.parent / "manifest.json").read_text())
+        manifest["sha256"] = "0" * 64
+        (archive.parent / "manifest.json").write_text(json.dumps(manifest))
+    elif tamper == "report":
+        (archive.parent / "zimcheck-report.json").write_text("tampered")
+    else:
+        archive.chmod(0o644)
+
+    with pytest.raises(LibraryError):
+        activate_snapshot(tmp_path, "fixture", "2026-01")
+
+    assert not (tmp_path / "active-fixture.zim").exists()
+
+
+def test_activation_rejects_path_swap_between_validation_and_link(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The active hard link must name the exact descriptor that passed validation."""
+    archive = _snapshot(tmp_path)
+    hostile = tmp_path / "hostile.zim"
+    hostile.write_bytes(b"bad")
+    hostile.chmod(0o444)
+    real_link = library_module.os.link
+
+    def swap_then_link(source, destination, **kwargs):
+        archive.unlink()
+        hostile.replace(archive)
+        return real_link(source, destination, **kwargs)
+
+    monkeypatch.setattr(library_module.os, "link", swap_then_link)
+    with pytest.raises(LibraryError, match="identity changed"):
+        activate_snapshot(tmp_path, "fixture", "2026-01")
+
+    assert not (tmp_path / "active-fixture.zim").exists()
+
+
+def test_activation_rejects_whole_snapshot_directory_swap_after_validation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The published inode must belong to the complete evidence set held open."""
+    archive = _snapshot(tmp_path)
+    directory = archive.parent
+    replacement = tmp_path / "replacement"
+    replacement.mkdir()
+    hostile_archive = replacement / archive.name
+    hostile_archive.write_bytes(b"different but internally consistent zim")
+    hostile_archive.chmod(0o444)
+    report = (directory / "zimcheck-report.json").read_bytes()
+    (replacement / "zimcheck-report.json").write_bytes(report)
+    manifest = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
+    manifest["size_bytes"] = hostile_archive.stat().st_size
+    manifest["sha256"] = hashlib.sha256(hostile_archive.read_bytes()).hexdigest()
+    (replacement / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    displaced = tmp_path / "validated-original"
+    real_link = library_module.os.link
+
+    def swap_directory_then_link(source, destination, **kwargs):
+        directory.rename(displaced)
+        replacement.rename(directory)
+        return real_link(source, destination, **kwargs)
+
+    monkeypatch.setattr(library_module.os, "link", swap_directory_then_link)
+    with pytest.raises(LibraryError, match="identity changed"):
+        activate_snapshot(tmp_path, "fixture", "2026-01")
+
+    assert not (tmp_path / "active-fixture.zim").exists()

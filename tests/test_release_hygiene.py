@@ -1,0 +1,984 @@
+"""Release authentication, provenance, and public-content hygiene."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import secrets
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPT = ROOT / "scripts" / "release_hygiene.py"
+BUNDLE = ROOT / "scripts" / "build-release-bundle.sh"
+CI = ROOT / ".github" / "workflows" / "ci.yml"
+RELEASE_ATTESTATION = ROOT / ".github" / "workflows" / "release-attestation.yml"
+RELEASE_KEY = ROOT / ".github" / "release-signing-key.asc"
+RELEASE_FINGERPRINT = "27BFDC73359D2D1BEB13AA074AF51AD48F6128A1"
+_SPEC = importlib.util.spec_from_file_location("release_hygiene", SCRIPT)
+assert _SPEC is not None and _SPEC.loader is not None
+hygiene = importlib.util.module_from_spec(_SPEC)
+sys.modules["release_hygiene"] = hygiene
+_SPEC.loader.exec_module(hygiene)
+
+
+def _git(repo: Path, *args: str) -> str:
+    """Run git in a temporary repository and return stripped stdout."""
+    completed = subprocess.run(
+        ["git", *args],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return completed.stdout.strip()
+
+
+def _repo(tmp_path: Path) -> Path:
+    """Create a temporary repository with signing disabled."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True)
+    _git(repo, "config", "user.email", "release@example.com")
+    _git(repo, "config", "user.name", "Release Hygiene")
+    _git(repo, "config", "commit.gpgsign", "false")
+    (repo / "README").write_text("exact\n", encoding="utf-8")
+    _git(repo, "add", "README")
+    _git(repo, "commit", "-m", "initial")
+    return repo
+
+
+def _run(*args: str) -> subprocess.CompletedProcess[str]:
+    """Run the hygiene command and capture both streams."""
+    return subprocess.run(
+        [sys.executable, str(SCRIPT), *args],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def test_origin_accepts_only_the_canonical_repository_forms() -> None:
+    """Accept the three canonical origin spellings and fail closed otherwise."""
+    accepted = (
+        "https://github.com/Jason-Vaughan/TangleArk",
+        "https://github.com/Jason-Vaughan/TangleArk.git",
+        "https://github.com/Jason-Vaughan/TangleArk/",
+        "git@github.com:Jason-Vaughan/TangleArk",
+        "git@github.com:Jason-Vaughan/TangleArk.git",
+        "ssh://git@github.com/Jason-Vaughan/TangleArk",
+        "ssh://git@github.com/Jason-Vaughan/TangleArk.git",
+    )
+    rejected = (
+        "https://user:secret@github.com/Jason-Vaughan/TangleArk.git",
+        "https://github.com/Jason-Vaughan/TangleArk.evil",
+        "https://github.com/Jason-Vaughan/TangleArk.git.attacker",
+        "https://www.github.com/Jason-Vaughan/TangleArk",
+        "git://github.com/Jason-Vaughan/TangleArk.git",
+        "file:///tmp/TangleArk",
+        "ssh://git@github.com/Jason-Vaughan/TangleArk.git.attacker",
+        "https://example.com/Jason-Vaughan/TangleArk",
+        "HTTPS://github.com/Jason-Vaughan/TangleArk",
+    )
+    for url in accepted:
+        assert hygiene.canonical_origin(url) == "Jason-Vaughan/TangleArk"
+    for url in rejected:
+        assert hygiene.canonical_origin(url) is None
+
+
+def test_origin_check_accepts_the_repo_flag_after_the_subcommand() -> None:
+    """CI invokes origin-check with --repo following the subcommand."""
+    completed = _run("origin-check", "--repo", str(ROOT))
+    assert completed.returncode == 0, completed.stderr
+    assert completed.stdout.strip() == "Jason-Vaughan/TangleArk"
+
+
+def test_local_origin_matches_the_canonical_ssh_form() -> None:
+    """The fleet checkout's origin is one of the accepted forms."""
+    completed = subprocess.run(
+        ["git", "remote", "get-url", "origin"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert hygiene.canonical_origin(completed.stdout.strip()) == "Jason-Vaughan/TangleArk"
+
+
+def test_signature_checks_stay_on_the_pinned_tag_object() -> None:
+    """Type, peel, and verify keep using the resolved object after the ref moves."""
+    tag_object = "a" * 40
+    commit = "b" * 40
+    moved = "c" * 40
+    calls: list[tuple[str, ...]] = []
+    original = hygiene._git
+
+    def fake(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
+        del repo
+        calls.append(args)
+        if args == ("rev-parse", "--verify", "refs/tags/v0.1.0^{tag}"):
+            return subprocess.CompletedProcess(args, 0, tag_object + "\n", "")
+        if any("refs/tags/" in arg for arg in args):
+            return subprocess.CompletedProcess(args, 0, moved + "\n", "")
+        if args == ("cat-file", "-t", tag_object):
+            return subprocess.CompletedProcess(args, 0, "tag\n", "")
+        if args == ("rev-parse", "--verify", f"{tag_object}^{{commit}}"):
+            return subprocess.CompletedProcess(args, 0, commit + "\n", "")
+        if args == ("verify-tag", "--raw", tag_object):
+            return subprocess.CompletedProcess(args, 0, "[GNUPG:] VALIDSIG ABCDEF\n", "")
+        return subprocess.CompletedProcess(args, 1, "", "unexpected")
+
+    hygiene._git = fake
+    try:
+        status = hygiene.read_git_signature(Path("."), "v0.1.0")
+    finally:
+        hygiene._git = original
+
+    assert status.annotated is True
+    assert status.verified is True
+    assert status.fingerprint == "ABCDEF"
+    assert status.peeled_commit == commit
+    assert calls[0] == ("rev-parse", "--verify", "refs/tags/v0.1.0^{tag}")
+    assert all(all("refs/tags/" not in arg for arg in call) for call in calls[1:])
+    assert ("verify-tag", "--raw", tag_object) in calls
+
+
+def test_repo_identity_derives_the_tree_from_the_pinned_head(tmp_path: Path) -> None:
+    """A moved HEAD cannot supply the tree for the commit already resolved."""
+    commit = "a" * 40
+    tree = "b" * 40
+    moved = "c" * 40
+    calls: list[tuple[str, ...]] = []
+    original = hygiene._git
+
+    def fake(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
+        del repo
+        calls.append(args)
+        if args == ("rev-parse", "--verify", "HEAD"):
+            return subprocess.CompletedProcess(args, 0, commit + "\n", "")
+        if any("HEAD" in arg for arg in args):
+            return subprocess.CompletedProcess(args, 0, moved + "\n", "")
+        if args == ("rev-parse", f"{commit}^{{tree}}"):
+            return subprocess.CompletedProcess(args, 0, tree + "\n", "")
+        return subprocess.CompletedProcess(args, 1, "", "unexpected")
+
+    hygiene._git = fake
+    try:
+        got_commit, got_tree = hygiene._repo_identity(Path("."))
+    finally:
+        hygiene._git = original
+
+    assert (got_commit, got_tree) == (commit, tree)
+    assert calls[0] == ("rev-parse", "--verify", "HEAD")
+    assert all("HEAD" not in arg for call in calls[1:] for arg in call)
+    repo = _repo(tmp_path)
+    real_commit = _git(repo, "rev-parse", "HEAD")
+    real_tree = _git(repo, "rev-parse", "HEAD^{tree}")
+    assert hygiene._repo_identity(repo) == (real_commit, real_tree)
+
+
+def test_lightweight_and_unsigned_tags_are_rejected(tmp_path: Path) -> None:
+    """A publishable tag is annotated; an unsigned annotated tag still fails."""
+    repo = _repo(tmp_path)
+    commit = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "tag", "v0.1.0")
+    lightweight = hygiene.authenticate_release(repo, "v0.1.0", commit, {"ABC"})
+    assert lightweight.ok is False
+    assert "lightweight" in lightweight.reason
+
+    _git(repo, "tag", "-d", "v0.1.0")
+    _git(repo, "tag", "-a", "v0.1.0", "-m", "release")
+    unsigned = hygiene.authenticate_release(repo, "v0.1.0", commit, {"ABC"})
+    assert unsigned.ok is False
+    assert "did not verify" in unsigned.reason
+
+
+def test_tag_commit_mismatch_and_untrusted_signer_fail(tmp_path: Path) -> None:
+    """The peeled commit and the trusted fingerprint are both mandatory."""
+    repo = _repo(tmp_path)
+    commit = _git(repo, "rev-parse", "HEAD")
+    other = "a" * 40
+
+    def trusted(repo_path: Path, tag: str) -> hygiene.SignatureStatus:
+        assert repo_path == repo
+        assert tag == "v0.1.0"
+        return hygiene.SignatureStatus(True, True, "ABC", commit, "annotated")
+
+    mismatch = hygiene.authenticate_release(repo, "v0.1.0", other, {"ABC"}, reader=trusted)
+    assert mismatch.ok is False
+    assert "does not equal" in mismatch.reason
+
+    untrusted = hygiene.authenticate_release(repo, "v0.1.0", commit, set(), reader=trusted)
+    assert untrusted.ok is False
+    assert "not trusted" in untrusted.reason
+
+    accepted = hygiene.authenticate_release(repo, "v0.1.0", commit, {"ABC"}, reader=trusted)
+    assert accepted.ok is True
+    assert accepted.fingerprint == "ABC"
+
+    short = hygiene.authenticate_release(repo, "v0.1.0", "abc", {"ABC"}, reader=trusted)
+    assert short.ok is False
+    assert "full" in short.reason
+
+
+def test_checksum_equality_is_not_publisher_authentication(tmp_path: Path) -> None:
+    """A matching bundle digest stays integrity and fails closed when auth is required."""
+    bundle = tmp_path / "bundle.tar.gz"
+    bundle.write_bytes(b"archive-bytes")
+    digest = hygiene.sha256_file(bundle)
+    document = hygiene.build_provenance(
+        commit="b" * 40,
+        tree="c" * 40,
+        bundle_sha256=digest,
+        tag="v0.1.0-rc.1",
+        authentication=None,
+    )
+    assert document["excluded_from_bundle"] == [".tangleclaw"]
+    assert document["authentication"]["status"] == "absent"
+    assert "not publisher authentication" in document["authentication"]["reason"]
+
+    integrity, authenticated, reason = hygiene.verify_provenance(
+        document, bundle, require_authentication=False
+    )
+    assert integrity is True
+    assert authenticated is False
+    assert "authentication is absent" in reason
+
+    integrity, authenticated, reason = hygiene.verify_provenance(
+        document, bundle, require_authentication=True
+    )
+    assert integrity is True
+    assert authenticated is False
+    assert "not publisher authentication" in reason
+
+    document["bundle_sha256"] = "d" * 64
+    integrity, _authenticated, reason = hygiene.verify_provenance(
+        document, bundle, require_authentication=False
+    )
+    assert integrity is False
+    assert "does not match" in reason
+
+
+def test_hand_edited_provenance_cannot_authenticate(tmp_path: Path) -> None:
+    """Forged status and fingerprint fields do not authenticate a bundle."""
+    bundle = tmp_path / "bundle.tar.gz"
+    bundle.write_bytes(b"archive-bytes")
+    digest = hygiene.sha256_file(bundle)
+    commit = "b" * 40
+    tree = "c" * 40
+    tag = "v0.1.0-rc.1"
+    document = hygiene.build_provenance(
+        commit=commit,
+        tree=tree,
+        bundle_sha256=digest,
+        tag=tag,
+        authentication=None,
+    )
+    assert document["authentication"]["status"] == "absent"
+    document["authentication"] = {
+        "status": "verified",
+        "fingerprint": "FORGED",
+        "reason": "edited",
+    }
+    forged = hygiene.verify_provenance(document, bundle, require_authentication=True)
+    assert forged[0] is True
+    assert forged[1] is False
+    assert "not publisher authentication" in forged[2]
+    assert "FORGED" not in forged[2]
+
+    ignored = hygiene.verify_provenance(document, bundle, require_authentication=False)
+    assert ignored[1] is False
+    assert "authentication is absent" in ignored[2]
+
+    accepted = hygiene.verify_provenance(
+        document,
+        bundle,
+        require_authentication=True,
+        authentication=hygiene.AuthResult(True, "signed tag verified", "ABC"),
+        expected_commit=commit,
+        expected_tree=tree,
+        tag=tag,
+    )
+    assert accepted[1] is False
+    assert "could not be built" in accepted[2]
+
+    for field, value, needle in (
+        ("commit", "d" * 40, "commit"),
+        ("tree", "e" * 40, "tree"),
+        ("tag", "v9.9.9", "tag"),
+        ("repository", "other/repo", "repository"),
+    ):
+        edited = dict(document)
+        edited[field] = value
+        mismatch = hygiene.verify_provenance(
+            edited,
+            bundle,
+            require_authentication=True,
+            authentication=hygiene.AuthResult(True, "signed tag verified", "ABC"),
+            expected_commit=commit,
+            expected_tree=tree,
+            tag=tag,
+        )
+        assert mismatch[1] is False
+        assert needle in mismatch[2]
+
+    metadata_path = tmp_path / "provenance.json"
+    metadata_path.write_text(json.dumps(document), encoding="utf-8")
+    command = _run(
+        "provenance-verify",
+        "--bundle",
+        str(bundle),
+        "--metadata",
+        str(metadata_path),
+        "--require-authentication",
+    )
+    assert command.returncode == 1
+    assert "FORGED" not in command.stdout
+    assert "not publisher authentication" in command.stdout
+
+    repo = _repo(tmp_path)
+    head = _git(repo, "rev-parse", "HEAD")
+    real_tree = _git(repo, "rev-parse", "HEAD^{tree}")
+    _git(repo, "tag", "-a", "v0.1.0", "-m", "release")
+    bound = hygiene.build_provenance(
+        commit=head,
+        tree=real_tree,
+        bundle_sha256=digest,
+        tag="v0.1.0",
+        authentication=None,
+    )
+    bound["authentication"] = {
+        "status": "verified",
+        "fingerprint": "FORGED",
+        "reason": "edited",
+    }
+    bound_path = tmp_path / "bound.json"
+    bound_path.write_text(json.dumps(bound), encoding="utf-8")
+    rejected = _run_in(
+        repo,
+        "provenance-verify",
+        "--repo",
+        str(repo),
+        "--bundle",
+        str(bundle),
+        "--metadata",
+        str(bound_path),
+        "--tag",
+        "v0.1.0",
+        "--expected-commit",
+        head,
+        "--trust",
+        "FORGED",
+        "--require-authentication",
+    )
+    assert rejected.returncode == 1
+    assert "did not verify" in rejected.stdout
+    assert "FORGED" not in rejected.stdout
+
+
+def _verified_reader(commit: str):
+    """Return a signature reader that stands in for one trusted signed tag."""
+
+    def reader(repo: Path, tag: str) -> hygiene.SignatureStatus:
+        del repo, tag
+        return hygiene.SignatureStatus(True, True, "ABC", commit, "annotated")
+
+    return reader
+
+
+def test_signed_tag_does_not_authenticate_an_unrelated_bundle(tmp_path: Path) -> None:
+    """A valid tag cannot bless another bundle whose metadata digest was edited to match."""
+    repo = _repo(tmp_path)
+    private = repo / ".tangleclaw"
+    private.mkdir()
+    (private / "plan.md").write_text("internal\n", encoding="utf-8")
+    _git(repo, "add", ".tangleclaw")
+    _git(repo, "commit", "-m", "metadata")
+    _git(repo, "tag", "-a", "v0.1.0", "-m", "release")
+    commit = _git(repo, "rev-parse", "HEAD")
+    tree = _git(repo, "rev-parse", "HEAD^{tree}")
+    built = subprocess.run(
+        [str(BUNDLE), "v0.1.0"],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert built.returncode == 0, built.stderr
+    bundle = repo / "dist" / "tangleark-v0.1.0.tar.gz"
+    assert hygiene.release_archive_sha256(repo, "v0.1.0", commit) == hygiene.sha256_file(bundle)
+    listed = subprocess.run(
+        ["tar", "-tzf", str(bundle)],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert all(".tangleclaw" not in name for name in listed.stdout.splitlines())
+
+    alternate = tmp_path / "alternate.tar.gz"
+    alternate.write_bytes(bundle.read_bytes() + b"extra")
+    forged = hygiene.build_provenance(
+        commit=commit,
+        tree=tree,
+        bundle_sha256=hygiene.sha256_file(alternate),
+        tag="v0.1.0",
+        authentication=None,
+    )
+    forged["authentication"] = {"status": "verified", "fingerprint": "ABC", "reason": "edited"}
+    integrity, authenticated, reason = hygiene.assess_provenance(
+        repo,
+        alternate,
+        forged,
+        tag="v0.1.0",
+        expected_commit=commit,
+        trusted_fingerprints={"ABC"},
+        require_authentication=True,
+        reader=_verified_reader(commit),
+    )
+    assert integrity is True
+    assert authenticated is False
+    assert "not the release archive" in reason
+    assert "ABC" not in reason
+
+    honest = hygiene.build_provenance(
+        commit=commit,
+        tree=tree,
+        bundle_sha256=hygiene.sha256_file(bundle),
+        tag="v0.1.0",
+        authentication=None,
+    )
+    honest["authentication"] = forged["authentication"]
+    confirmed = hygiene.assess_provenance(
+        repo,
+        bundle,
+        honest,
+        tag="v0.1.0",
+        expected_commit=commit,
+        trusted_fingerprints={"ABC"},
+        require_authentication=True,
+        reader=_verified_reader(commit),
+    )
+    assert confirmed[0] is True
+    assert confirmed[1] is True
+    assert "release archive" in confirmed[2]
+
+
+def test_authenticated_emit_rejects_a_different_head(tmp_path: Path) -> None:
+    """A signed tag at commit A does not authenticate provenance emitted at HEAD B."""
+    repo = _repo(tmp_path)
+    _git(repo, "tag", "-a", "v0.1.0", "-m", "release")
+    commit_a = _git(repo, "rev-parse", "HEAD")
+    (repo / "README").write_text("later\n", encoding="utf-8")
+    _git(repo, "add", "README")
+    _git(repo, "commit", "-m", "later")
+    assert _git(repo, "rev-parse", "HEAD") != commit_a
+    decoy = tmp_path / "decoy.tar.gz"
+    decoy.write_bytes(b"not-the-archive")
+    document, error = hygiene.compose_provenance(
+        repo,
+        decoy,
+        tag="v0.1.0",
+        expected_commit=commit_a,
+        trusted_fingerprints={"ABC"},
+        require_authentication=True,
+        reader=_verified_reader(commit_a),
+    )
+    assert document is None
+    assert error is not None
+    assert "HEAD does not equal" in error
+
+    _git(repo, "switch", "--detach", commit_a)
+    document, error = hygiene.compose_provenance(
+        repo,
+        decoy,
+        tag="v0.1.0",
+        expected_commit=commit_a,
+        trusted_fingerprints={"ABC"},
+        require_authentication=True,
+        reader=_verified_reader(commit_a),
+    )
+    assert document is None
+    assert error is not None
+    assert "not the release archive" in error
+
+    built = subprocess.run(
+        [str(BUNDLE), "v0.1.0"],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert built.returncode == 0, built.stderr
+    bundle = repo / "dist" / "tangleark-v0.1.0.tar.gz"
+    document, error = hygiene.compose_provenance(
+        repo,
+        bundle,
+        tag="v0.1.0",
+        expected_commit=commit_a,
+        trusted_fingerprints={"ABC"},
+        require_authentication=True,
+        reader=_verified_reader(commit_a),
+    )
+    assert error is None
+    assert document is not None
+    assert document["commit"] == commit_a
+    assert document["authentication"]["status"] == "verified"
+
+
+def test_release_archive_follows_the_commit_after_the_tag_moves(tmp_path: Path) -> None:
+    """The rebuilt archive is the authenticated commit, not the current tag ref."""
+    repo = _repo(tmp_path)
+    _git(repo, "tag", "-a", "v0.1.0", "-m", "release")
+    commit_a = _git(repo, "rev-parse", "HEAD")
+    built = subprocess.run(
+        [str(BUNDLE), "v0.1.0"],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert built.returncode == 0, built.stderr
+    original = hygiene.sha256_file(repo / "dist" / "tangleark-v0.1.0.tar.gz")
+    assert hygiene.release_archive_sha256(repo, "v0.1.0", commit_a) == original
+    (repo / "README").write_text("later\n", encoding="utf-8")
+    _git(repo, "add", "README")
+    _git(repo, "commit", "-m", "later")
+    commit_b = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "tag", "-f", "-a", "v0.1.0", "-m", "moved")
+    assert _git(repo, "rev-parse", "refs/tags/v0.1.0^{commit}") == commit_b
+    assert hygiene.release_archive_sha256(repo, "v0.1.0", commit_a) == original
+    assert hygiene.release_archive_sha256(repo, "v0.1.0", commit_b) != original
+
+
+def test_bundle_script_archives_the_captured_commit_when_the_tag_moves(tmp_path: Path) -> None:
+    """The bundler archives the commit it validated, not the tag ref afterward."""
+    text = BUNDLE.read_text(encoding="utf-8")
+    assert "archive_ref=$tag_commit" in text
+    assert "archive_ref=$tag_ref" not in text
+
+    repo = _repo(tmp_path)
+    _git(repo, "tag", "-a", "v0.1.0", "-m", "release")
+    commit_a = _git(repo, "rev-parse", "HEAD")
+    (repo / "README").write_text("later\n", encoding="utf-8")
+    _git(repo, "add", "README")
+    _git(repo, "commit", "-m", "later")
+    commit_b = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "switch", "--detach", commit_a)
+    real_git = shutil.which("git")
+    assert real_git is not None
+    log = tmp_path / "archive-args"
+    wrapper_dir = tmp_path / "bin"
+    wrapper_dir.mkdir()
+    wrapper = wrapper_dir / "git"
+    wrapper.write_text(
+        "#!/bin/sh\n"
+        'if [ "$1" = archive ]; then\n'
+        f'  printf "%s\\n" "$@" > "{log}"\n'
+        f'  "{real_git}" tag -f -a v0.1.0 -m moved "{commit_b}"\n'
+        "fi\n"
+        f'exec "{real_git}" "$@"\n',
+        encoding="utf-8",
+    )
+    wrapper.chmod(0o755)
+    env = os.environ.copy()
+    env["PATH"] = str(wrapper_dir) + os.pathsep + env.get("PATH", "")
+    built = subprocess.run(
+        [str(BUNDLE), "v0.1.0"],
+        cwd=repo,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert built.returncode == 0, built.stderr
+    assert _git(repo, "rev-parse", "refs/tags/v0.1.0^{commit}") == commit_b
+    recorded = log.read_text(encoding="utf-8")
+    assert commit_a in recorded
+    assert "refs/tags/v0.1.0" not in recorded
+    bundle = repo / "dist" / "tangleark-v0.1.0.tar.gz"
+    assert hygiene.sha256_file(bundle) == hygiene.release_archive_sha256(repo, "v0.1.0", commit_a)
+    assert hygiene.sha256_file(bundle) != hygiene.release_archive_sha256(repo, "v0.1.0", commit_b)
+
+
+def test_authenticated_emit_keeps_the_pinned_commit_and_digest(tmp_path: Path) -> None:
+    """A moved HEAD or a replaced bundle cannot change an authenticated emit."""
+    repo = _repo(tmp_path)
+    _git(repo, "tag", "-a", "v0.1.0", "-m", "release")
+    commit = _git(repo, "rev-parse", "HEAD")
+    tree = _git(repo, "rev-parse", "HEAD^{tree}")
+    built = subprocess.run(
+        [str(BUNDLE), "v0.1.0"],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert built.returncode == 0, built.stderr
+    bundle = repo / "dist" / "tangleark-v0.1.0.tar.gz"
+    matched = hygiene.sha256_file(bundle)
+    calls = {"identity": 0, "bundle": 0}
+    original_identity = hygiene._repo_identity
+    original_sha = hygiene.sha256_file
+
+    def identity(path: Path) -> tuple[str, str]:
+        calls["identity"] += 1
+        if calls["identity"] == 1:
+            return commit, tree
+        return "d" * 40, "e" * 40
+
+    def hashing(path: Path) -> str:
+        value = original_sha(path)
+        if path == bundle:
+            calls["bundle"] += 1
+            if calls["bundle"] > 1:
+                return "ab" * 32
+        return value
+
+    hygiene._repo_identity = identity
+    hygiene.sha256_file = hashing
+    try:
+        document, error = hygiene.compose_provenance(
+            repo,
+            bundle,
+            tag="v0.1.0",
+            expected_commit=commit,
+            trusted_fingerprints={"ABC"},
+            require_authentication=True,
+            reader=_verified_reader(commit),
+        )
+    finally:
+        hygiene._repo_identity = original_identity
+        hygiene.sha256_file = original_sha
+
+    assert error is None
+    assert document is not None
+    assert calls == {"identity": 1, "bundle": 1}
+    assert document["commit"] == commit
+    assert document["tree"] == tree
+    assert document["bundle_sha256"] == matched
+    assert document["authentication"]["status"] == "verified"
+
+
+def test_authenticated_emit_requires_tag_commit_and_trust(tmp_path: Path) -> None:
+    """Requiring authentication with a missing input does not write provenance."""
+    repo = _repo(tmp_path)
+    bundle = tmp_path / "bundle.tar.gz"
+    bundle.write_bytes(b"bytes")
+    output = tmp_path / "out.json"
+    base = [
+        "provenance-emit",
+        "--repo",
+        str(repo),
+        "--bundle",
+        str(bundle),
+        "--output",
+        str(output),
+    ]
+    missing = (
+        [*base, "--require-authentication"],
+        [*base, "--tag", "v0.1.0", "--require-authentication"],
+        [*base, "--expected-commit", "a" * 40, "--require-authentication"],
+        [*base, "--tag", "v0.1.0", "--expected-commit", "a" * 40, "--require-authentication"],
+    )
+    for args in missing:
+        output.unlink(missing_ok=True)
+        completed = _run_in(repo, *args)
+        assert completed.returncode == 1
+        assert not output.exists()
+        assert "requires a tag" in completed.stdout
+    completed = _run_in(repo, *base)
+    assert completed.returncode == 0, completed.stderr
+    written = json.loads(output.read_text(encoding="utf-8"))
+    assert written["authentication"]["status"] == "absent"
+
+
+def test_rc_metadata_marked_stable_is_a_finding() -> None:
+    """An rc tag presented as a stable release is rejected, and a real prerelease is not."""
+    violation = hygiene.rc_prerelease_violation("v0.1.0-rc.4", False)
+    assert violation is not None
+    assert violation.format() == "rc-marked-stable v0.1.0-rc.4"
+    assert hygiene.rc_prerelease_violation("v0.1.0-rc.4", True) is None
+    assert hygiene.rc_prerelease_violation("v0.1.0", False) is None
+
+
+def test_high_entropy_env_values_are_secrets_and_placeholders_are_not() -> None:
+    """Generated values fail; long lowercase placeholders do not."""
+    placeholder = "archive-manager-token-" + ("a" * 24)
+    assert len(placeholder) >= 24
+    assert hygiene.high_entropy_secret(placeholder) is False
+    assert hygiene.high_entropy_secret(secrets.token_urlsafe(32)) is True
+    assert hygiene.high_entropy_secret("short") is False
+    example = ROOT / "deploy" / ".env.example"
+    findings = hygiene.scan_paths(ROOT, [example])
+    assert [item.rule for item in findings if item.rule == "high-entropy-env"] == []
+
+
+def test_scanner_rejects_markers_without_printing_them(tmp_path: Path) -> None:
+    """Fixture trees fail closed, and the command output contains no secret value."""
+    root = tmp_path / "tree"
+    private = root / ".tangleclaw"
+    private.mkdir(parents=True)
+    (private / "note.txt").write_text("session\n", encoding="utf-8")
+    marker = "tail" + "scale"
+    host = "archive." + "lan"
+    address = "192" + ".168.10.10"
+    token = "ghp_" + ("A" * 24)
+    key = "-----BEGIN " + "RSA PRIVATE KEY-----\nabc\n"
+    env = root / "deploy"
+    env.mkdir()
+    (env / ".env.example").write_text(
+        "SAFE=../archive\nTOKEN=" + secrets.token_urlsafe(32) + "\n",
+        encoding="utf-8",
+    )
+    (root / "notes.txt").write_text(
+        f"{marker}\n{host}\n{address}\n{token}\n{key}\n",
+        encoding="utf-8",
+    )
+    benign = root / "benign.txt"
+    benign.write_text(
+        "books.filter.lang\nurl_internal_entries\nmonadic parser\nlanguageName\n"
+        "http://127.0.0.1/status\nlocalhost\n10 widgets\n",
+        encoding="utf-8",
+    )
+
+    findings = hygiene.scan_tree(root)
+    rendered = "\n".join(item.format() for item in findings)
+    assert "tracked-tangleclaw .tangleclaw/note.txt" in rendered
+    assert f"{'tail' + 'scale'} notes.txt:" in rendered
+    assert "internal-host notes.txt:" in rendered
+    assert "lan-address notes.txt:" in rendered
+    assert "github-token notes.txt:" in rendered
+    assert "private-key notes.txt:" in rendered
+    assert "high-entropy-env deploy/.env.example:" in rendered
+    assert "benign.txt" not in rendered
+    assert host not in rendered
+    assert address not in rendered
+    assert token not in rendered
+    assert "PRIVATE KEY" not in rendered
+
+    completed = _run("scan-tree", "--root", str(root))
+    assert completed.returncode == 1
+    assert token not in completed.stdout
+    assert host not in completed.stdout
+    assert address not in completed.stdout
+
+
+def test_lock_fixture_fails_on_a_reported_vulnerability_and_skips_the_local_package(
+    tmp_path: Path,
+) -> None:
+    """The audit path is offline in tests and still fails when the fixture names a package."""
+    lock = tmp_path / "uv.lock"
+    lock.write_text(
+        "\n".join(
+            (
+                "version = 1",
+                "[[package]]",
+                'name = "attrs"',
+                'version = "26.1.0"',
+                "[[package]]",
+                'name = "tangleark"',
+                'version = "0.1.0"',
+                "",
+            )
+        ),
+        encoding="utf-8",
+    )
+    failing = tmp_path / "failing.json"
+    failing.write_text('{"attrs@26.1.0": ["PYSEC-TEST"]}\n', encoding="utf-8")
+    clean = tmp_path / "clean.json"
+    clean.write_text("{}\n", encoding="utf-8")
+
+    failed = _run("audit-lock", "--lock", str(lock), "--fixture", str(failing))
+    assert failed.returncode == 1
+    assert "dependency-vulnerability attrs@26.1.0 PYSEC-TEST" in failed.stdout
+    assert "tangleark" not in failed.stdout
+
+    passed = _run("audit-lock", "--lock", str(lock), "--fixture", str(clean))
+    assert passed.returncode == 0
+    assert passed.stdout == ""
+
+
+def test_release_archive_omits_tracked_tangleclaw_metadata(tmp_path: Path) -> None:
+    """The published archive drops .tangleclaw without deleting it from the commit."""
+    repo = _repo(tmp_path)
+    metadata = repo / ".tangleclaw"
+    metadata.mkdir()
+    (metadata / "plan.md").write_text("internal plan\n", encoding="utf-8")
+    _git(repo, "add", ".tangleclaw")
+    _git(repo, "commit", "-m", "plan")
+    completed = subprocess.run(
+        [str(BUNDLE), "v0.1.0", "--candidate"],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
+    archive = repo / "dist" / "tangleark-v0.1.0.tar.gz"
+    listed = subprocess.run(
+        ["tar", "-tzf", str(archive)],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    names = listed.stdout.splitlines()
+    assert any(name.endswith("README") for name in names)
+    assert all(".tangleclaw" not in name for name in names)
+    assert (metadata / "plan.md").is_file()
+
+
+def _run_in(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    """Run the hygiene command against an explicit repository."""
+    return subprocess.run(
+        [sys.executable, str(SCRIPT), *args],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def test_changed_file_scan_rejects_a_new_marker_and_ignores_the_base(tmp_path: Path) -> None:
+    """CI scans the merge-base diff, so an old marker outside the diff is not normalized."""
+    repo = _repo(tmp_path)
+    base = _git(repo, "rev-parse", "HEAD")
+    leaked = repo / "notes.txt"
+    leaked.write_text("archive." + "lan\n", encoding="utf-8")
+    _git(repo, "add", "notes.txt")
+    _git(repo, "commit", "-m", "add marker")
+    findings = hygiene.scan_paths(repo, hygiene.changed_files(repo, base))
+    rendered = "\n".join(item.format() for item in findings)
+    assert "internal-host notes.txt:" in rendered
+    assert "README" not in rendered
+
+    completed = _run_in(repo, "scan-changed", "--repo", str(repo), "--base", base)
+    assert completed.returncode == 1
+    assert "archive." + "lan" not in completed.stdout
+
+
+def test_missing_or_invalid_base_fails_clearly(tmp_path: Path) -> None:
+    """A scan whose base commit is absent names that failure and exits non-zero."""
+    repo = _repo(tmp_path)
+    missing = "a" * 40
+    try:
+        hygiene.changed_files(repo, missing)
+    except OSError as error:
+        assert "base is missing" in str(error)
+    else:
+        raise AssertionError("missing base was accepted")
+    for base in (missing, "0" * 40, "not-a-commit"):
+        completed = _run_in(repo, "scan-changed", "--repo", str(repo), "--base", base)
+        assert completed.returncode == 1
+        assert "base is missing" in completed.stdout
+    workflow = CI.read_text(encoding="utf-8")
+    prerequisites = workflow.split("clean-host-prerequisites:", 1)[1].split(
+        "macos-backup-safety:", 1
+    )[0]
+    assert "fetch-depth: 0" in prerequisites
+
+
+def test_strict_scan_has_no_baseline_and_is_the_later_gate() -> None:
+    """Full-tree mode stays available and is documented as expected to fail for now."""
+    assert not (ROOT / "scripts" / "release-baselines").exists()
+    assert "no baseline" in (hygiene.scan_tree.__doc__ or "")
+    assert "expected to fail" in (hygiene.__doc__ or "")
+    workflow = CI.read_text(encoding="utf-8")
+    assert "scan-changed" in workflow
+    assert "release-baselines" not in workflow
+    assert "--baseline" not in workflow
+
+
+def test_ci_pins_uv_and_keeps_authentication_distinct_from_integrity() -> None:
+    """CI pins tool inputs and refuses to treat a checksum as a signature."""
+    workflow = CI.read_text(encoding="utf-8")
+    bundle = BUNDLE.read_text(encoding="utf-8")
+    assert "latest-known" not in workflow
+    assert workflow.count('version: "0.7.3"') == 4
+    assert "Real zim-tools 3.8.0 integration" in workflow
+    assert (
+        "ghcr.io/openzim/zim-tools@"
+        "sha256:0d14065583cf92694b06f54a2447d59b6a363365ad54135c5633a4db76b2b3c5" in workflow
+    )
+    assert "pytest -q tests/test_zimcheck_integration.py" in workflow
+    assert "v0.1.0-rc.8" not in workflow
+    assert workflow.count("./scripts/build-release-bundle.sh v0.1.0 --candidate") == 2
+    assert "pull_request_target" not in workflow
+    assert "contents: read" in workflow
+    assert "audit-lock --lock uv.lock" in workflow
+    assert "scan-changed --repo . --base" in workflow
+    assert "--require-authentication" in workflow
+    assert "checksum was accepted as publisher authentication" in workflow
+    assert '":(exclude).tangleclaw"' in bundle
+    provenance = hygiene.build_provenance(
+        commit="e" * 40,
+        tree="f" * 40,
+        bundle_sha256="ab" * 32,
+        tag=None,
+        authentication=hygiene.AuthResult(True, "signed tag verified", "ABC"),
+    )
+    assert provenance["authentication"]["status"] == "verified"
+    assert provenance["integrity"]["verified"] is False
+    json.dumps(provenance)
+
+
+def test_stable_tag_build_authenticates_and_attests_the_final_git_archive() -> None:
+    """The stable bundle is authenticated before build, provenance, and attestation."""
+    workflow = RELEASE_ATTESTATION.read_text(encoding="utf-8")
+    assert "tags: [v0.1.0]" in workflow
+    assert "permissions:\n  contents: read" in workflow
+    for permission in (
+        "contents: read",
+        "id-token: write",
+        "attestations: write",
+        "artifact-metadata: write",
+    ):
+        assert permission in workflow
+    assert "persist-credentials: false" in workflow
+    assert "fetch-depth: 0" in workflow
+    assert f"TRUSTED_RELEASE_FINGERPRINT: {RELEASE_FINGERPRINT}" in workflow
+    assert "gpg --batch --import .github/release-signing-key.asc" in workflow
+    assert 'test "$imported_key_count" = 1' in workflow
+    assert 'test "$imported_fingerprint" = "$TRUSTED_RELEASE_FINGERPRINT"' in workflow
+    assert 'git rev-parse --verify "refs/tags/$GITHUB_REF_NAME^{tag}"' in workflow
+    assert (
+        'RELEASE_COMMIT=$(git rev-parse --verify "refs/tags/$GITHUB_REF_NAME^{commit}")' in workflow
+    )
+    assert 'test "$RELEASE_COMMIT" = "$(git rev-parse --verify HEAD)"' in workflow
+    assert "scripts/release_hygiene.py authenticate" in workflow
+    assert '--tag "$GITHUB_REF_NAME"' in workflow
+    assert '--expected-commit "$RELEASE_COMMIT"' in workflow
+    assert '--trust "$TRUSTED_RELEASE_FINGERPRINT"' in workflow
+    assert './scripts/build-release-bundle.sh "$GITHUB_REF_NAME"' in workflow
+    assert "scripts/release_hygiene.py provenance-emit" in workflow
+    assert "scripts/release_hygiene.py provenance-verify" in workflow
+    assert workflow.count("--require-authentication") == 2
+    assert "actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2" in workflow
+    assert (
+        "subject-path: ${{ github.workspace }}/dist/tangleark-${{ github.ref_name }}.tar.gz"
+        in workflow
+    )
+    assert "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2" in workflow
+    for artifact in (
+        "dist/tangleark-${{ github.ref_name }}.tar.gz",
+        "dist/tangleark-${{ github.ref_name }}.tar.gz.sha256",
+        "dist/tangleark-${{ github.ref_name }}.provenance.json",
+    ):
+        assert artifact in workflow
+    assert "retention-days: 7" in workflow
+    assert "gh release" not in workflow
+
+
+def test_release_public_key_and_fingerprint_are_reviewable() -> None:
+    """Only the armored public release identity is committed and documented."""
+    key = RELEASE_KEY.read_text(encoding="utf-8")
+    security = (ROOT / "SECURITY.md").read_text(encoding="utf-8")
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    assert key.count("-----BEGIN PGP PUBLIC KEY BLOCK-----") == 1
+    assert key.count("-----END PGP PUBLIC KEY BLOCK-----") == 1
+    assert "PRIVATE KEY" not in key
+    assert RELEASE_FINGERPRINT in security
+    assert RELEASE_FINGERPRINT in readme

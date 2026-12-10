@@ -1,0 +1,39 @@
+# ADR 0002: Isolate privileged services from archive content
+
+- Status: Accepted
+- Date: 2026-11-28
+- Roadmap: [W1 Archive MVP](../roadmap.md#6-roadmap)
+
+## Context
+
+ZIM archives can contain JavaScript and must be treated as untrusted content. Serving a future
+authenticated `/admin` or privileged `/api` on the archive's origin would let archive JavaScript
+make same-origin requests with the browser's credentials. The current Caddy routes are inert
+placeholders that return `503`, so they carry no credentials and expose no service today.
+
+## Options considered
+
+1. **Keep every service on path routes under one origin.** Operationally simple, but it gives
+   untrusted archive JavaScript same-origin access to future service endpoints.
+2. **Apply CSP or sandbox headers to archive responses.** A useful defense in depth, but liable to
+   break legitimate archive content and too fragile to be the primary trust boundary.
+3. **Use a separate origin and listener for privileged services.** Preserves archive compatibility
+   while giving browsers a clear origin boundary.
+
+## Decision
+
+Keep archive browsing on its own origin. Before `/api` or `/admin` becomes an active service, move
+it to a separate origin and listener. Do not attach authentication credentials or privileged
+handlers to the archive origin. The current reserved paths may remain explicit unavailable routes
+or redirect users to the separate origin, but they must not proxy privileged application traffic.
+
+Host firewall rules must expose only the listeners intended for the selected operating mode.
+Authentication, CSRF controls, and restrictive CORS remain required on the privileged origin; the
+origin split does not replace them.
+
+## Consequences
+
+- JavaScript delivered from a ZIM cannot use same-origin privileges against admin or API services.
+- Future deployment work must allocate and document distinct hostnames or ports.
+- The Caddy configuration and smoke tests must change before either reserved service is enabled.
+- CSP or sandbox headers can still be evaluated as defense in depth without being the sole boundary.

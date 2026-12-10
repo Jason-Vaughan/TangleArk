@@ -1,0 +1,701 @@
+"""Security-boundary tests for the separate operator listener."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import threading
+from dataclasses import replace
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
+
+import pytest
+
+import tangleark.manager as manager_module
+from tangleark.fetch import AcquisitionError, AcquisitionResult
+from tangleark.library import active_version
+from tangleark.manager import (
+    UNTRUSTED_CORPUS_BOUNDARY,
+    ManagerConfig,
+    ManagerError,
+    ManagerState,
+    _handler,
+    _normalize_host_header,
+    _publish_browser_manager_config,
+    _verify_catalog_snapshot,
+    parse_reload_command,
+    serve,
+)
+
+ROOT = Path(__file__).parents[1]
+TOKEN = "a" * 32
+
+
+def _manager_config(tmp_path: Path, **overrides) -> ManagerConfig:
+    values = {
+        "registry_path": ROOT / "collections.yaml",
+        "archive_root": tmp_path / "archive",
+        "staging_root": tmp_path / "staging",
+        "status_path": tmp_path / "status" / "update.json",
+        "audit_path": tmp_path / "status" / "audit.jsonl",
+        "token": TOKEN,
+    }
+    values.update(overrides)
+    return ManagerConfig(**values)
+
+
+def test_browser_manager_config_requires_an_explicit_matching_secure_origin(tmp_path: Path) -> None:
+    config = _manager_config(
+        tmp_path,
+        manager_origin="https://manager.example.com",
+        browser_manager_url="https://manager.example.com/",
+    )
+
+    _publish_browser_manager_config(config)
+
+    published = json.loads(config.status_path.with_name("manager.json").read_text(encoding="utf-8"))
+    assert published == {"schema": 1, "available": True}
+    assert "manager.example.com" not in config.status_path.with_name("manager.json").read_text()
+
+    with pytest.raises(ManagerError, match="credential-free HTTPS origin"):
+        _publish_browser_manager_config(
+            _manager_config(
+                tmp_path,
+                manager_origin="http://manager.example.com",
+                browser_manager_url="http://manager.example.com/",
+            )
+        )
+
+
+def test_public_manager_status_exposes_only_unavailable_boolean(tmp_path: Path) -> None:
+    config = _manager_config(tmp_path)
+
+    _publish_browser_manager_config(config)
+
+    assert json.loads(config.status_path.with_name("manager.json").read_text()) == {
+        "schema": 1,
+        "available": False,
+    }
+
+
+def _snapshot(root: Path, version: str) -> Path:
+    directory = root / "fixture" / version
+    directory.mkdir(parents=True, exist_ok=True)
+    archive = directory / f"fixture_{version}.zim"
+    archive.write_bytes(version.encode())
+    report = b'{"status":"verified"}\n'
+    (directory / "zimcheck-report.json").write_bytes(report)
+    (directory / "manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "collection_id": "fixture",
+                "version": version,
+                "filename": archive.name,
+                "size_bytes": archive.stat().st_size,
+                "sha256": hashlib.sha256(archive.read_bytes()).hexdigest(),
+                "zimcheck_version": "3.8.0",
+                "zimcheck": {
+                    "policy": "tangleark-official-zim-v1",
+                    "hard_gate_passed": True,
+                    "report_filename": "zimcheck-report.json",
+                    "report_sha256": hashlib.sha256(report).hexdigest(),
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    archive.chmod(0o444)
+    return archive
+
+
+def _state(tmp_path: Path, reload_callback) -> ManagerState:
+    archive = tmp_path / "archive"
+    archive.mkdir()
+    return ManagerState(
+        ManagerConfig(
+            registry_path=ROOT / "collections.yaml",
+            archive_root=archive,
+            staging_root=tmp_path / "staging",
+            status_path=tmp_path / "status.json",
+            audit_path=tmp_path / "audit.jsonl",
+            token=TOKEN,
+            reload_callback=reload_callback,
+        )
+    )
+
+
+def _kiwix_catalog(*book_ids: str) -> bytes:
+    entries = "".join(
+        f'<entry><title>{book_id}</title><link type="text/html" href="/content/{book_id}"/></entry>'
+        for book_id in book_ids
+    )
+    return f'<feed xmlns="http://www.w3.org/2005/Atom">{entries}</feed>'.encode()
+
+
+@pytest.fixture
+def manager_server(tmp_path: Path):
+    state = ManagerState(
+        ManagerConfig(
+            registry_path=ROOT / "collections.yaml",
+            archive_root=tmp_path / "archive",
+            staging_root=tmp_path / "staging",
+            status_path=tmp_path / "status.json",
+            audit_path=tmp_path / "audit.jsonl",
+            token=TOKEN,
+            manager_origin="http://127.0.0.1:8081",
+        )
+    )
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _handler(state))
+    state.config = replace(state.config, manager_origin=f"http://127.0.0.1:{server.server_port}")
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_port}"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
+def test_archive_content_cannot_read_manager_api_without_token(manager_server: str) -> None:
+    with pytest.raises(HTTPError) as error:
+        urlopen(f"{manager_server}/api/status")
+    assert error.value.code == 401
+
+
+def test_authenticated_catalog_is_readable(manager_server: str) -> None:
+    request = Request(
+        f"{manager_server}/api/libraries",
+        headers={"Authorization": f"Bearer {TOKEN}"},
+    )
+    with urlopen(request) as response:
+        payload = json.load(response)
+    assert payload["libraries"][0]["id"] == "wikipedia_en_all_maxi"
+
+
+def test_status_reports_local_capacity_without_sharing_controls(manager_server: str) -> None:
+    request = Request(
+        f"{manager_server}/api/status",
+        headers={"Authorization": f"Bearer {TOKEN}"},
+    )
+    with urlopen(request) as response:
+        raw = response.read().decode()
+        payload = json.loads(raw)
+
+    assert payload["capacity"]["free_bytes"] > 0
+    assert payload["capacity"]["configured_budget_bytes"] == 900_000_000_000
+    assert "share" not in payload
+    assert "/api/share" not in raw
+
+
+def test_retired_public_share_routes_are_not_available(manager_server: str) -> None:
+    request = Request(
+        f"{manager_server}/api/share/qr.svg",
+        headers={"Authorization": f"Bearer {TOKEN}"},
+    )
+    with pytest.raises(HTTPError) as error:
+        urlopen(request)
+    assert error.value.code == 404
+
+    for path in ("start", "stop"):
+        request = Request(
+            f"{manager_server}/api/share/{path}",
+            data=b"{}",
+            method="POST",
+            headers={
+                "Authorization": f"Bearer {TOKEN}",
+                "Content-Type": "application/json",
+                "Origin": manager_server,
+                "X-TangleArk-CSRF": TOKEN,
+            },
+        )
+        with pytest.raises(HTTPError) as error:
+            urlopen(request)
+        assert error.value.code == 404
+
+
+def test_mutation_rejects_wrong_origin_even_with_token(manager_server: str) -> None:
+    request = Request(
+        f"{manager_server}/api/libraries/remove",
+        data=b'{"collection_id":"fixture","version":"2026-01"}',
+        method="POST",
+        headers={
+            "Authorization": f"Bearer {TOKEN}",
+            "Content-Type": "application/json",
+            "Origin": "http://127.0.0.1:8080",
+            "X-TangleArk-CSRF": TOKEN,
+        },
+    )
+    with pytest.raises(HTTPError) as error:
+        urlopen(request)
+    assert error.value.code == 403
+
+
+def test_manager_refuses_archive_origin_on_its_own_listener(tmp_path: Path) -> None:
+    config = ManagerConfig(
+        registry_path=ROOT / "collections.yaml",
+        archive_root=tmp_path / "archive",
+        staging_root=tmp_path / "staging",
+        status_path=tmp_path / "status.json",
+        audit_path=tmp_path / "audit.jsonl",
+        token=TOKEN,
+        archive_origin="http://localhost:8081/",
+        manager_origin="http://127.0.0.1:8081",
+    )
+
+    with pytest.raises(ManagerError, match="must not target"):
+        serve(config)
+
+
+def test_manager_assets_use_strict_csp_and_no_html_injection_sink(manager_server: str) -> None:
+    with urlopen(manager_server) as response:
+        policy = response.headers["Content-Security-Policy"]
+        html = response.read().decode()
+    with urlopen(f"{manager_server}/manager.js") as response:
+        script = response.read().decode()
+
+    assert "'unsafe-inline'" not in policy
+    assert "script-src 'self'" in policy
+    assert "manager.js" in html
+    assert "Temporary sharing" not in html
+    assert 'id="check-updates"' in html
+    assert "innerHTML" not in script
+    assert "textContent" in script
+    assert "/api/share/" not in script
+    assert "transfer.progress_percent" in script
+    assert "transfer.downloaded_bytes" not in script
+    assert "transfer.expected_bytes" not in script
+
+
+def test_manager_rejects_dns_rebinding_host_before_bearer_use(manager_server: str) -> None:
+    """An attacker-controlled loopback-resolving hostname receives only a 421."""
+    request = Request(
+        f"{manager_server}/api/status",
+        headers={"Host": "attacker.example", "Authorization": f"Bearer {TOKEN}"},
+    )
+    with pytest.raises(HTTPError) as error:
+        urlopen(request)
+    assert error.value.code == 421
+    assert TOKEN not in error.value.read().decode()
+
+
+@pytest.mark.parametrize(
+    ("value", "origin", "expected"),
+    [
+        ("[::1]:8081", "http://[::1]:8081", ("::1", 8081)),
+        ("LOCALHOST.:443", "https://localhost", ("localhost", 443)),
+    ],
+)
+def test_manager_host_normalization_includes_ipv6_and_effective_port(
+    value: str, origin: str, expected: tuple[str, int]
+) -> None:
+    assert _normalize_host_header(value, origin) == expected
+
+
+@pytest.mark.parametrize("host", ["user@127.0.0.1:8081", "127.0.0.1:bad", "evil/path"])
+def test_manager_rejects_ambiguous_host_headers(manager_server: str, host: str) -> None:
+    request = Request(manager_server, headers={"Host": host})
+    with pytest.raises(HTTPError) as error:
+        urlopen(request)
+    assert error.value.code == 421
+
+
+def test_future_ai_rag_treats_corpus_as_untrusted_data() -> None:
+    """Corpus text has no authority channel into tools, secrets, URLs, or files."""
+    assert UNTRUSTED_CORPUS_BOUNDARY.may_authorize_tools is False
+    assert UNTRUSTED_CORPUS_BOUNDARY.may_access_secrets_or_bearers is False
+    assert UNTRUSTED_CORPUS_BOUNDARY.may_trigger_retrieval_urls_or_files is False
+
+
+def test_activation_and_rollback_reloads_the_browser(tmp_path: Path) -> None:
+    reloads = 0
+    catalogs = iter((_kiwix_catalog("fixture_2026-01"), _kiwix_catalog("fixture_2026-02")))
+
+    def reload_browser() -> bytes:
+        nonlocal reloads
+        reloads += 1
+        return next(catalogs)
+
+    state = _state(tmp_path, reload_browser)
+    first = _snapshot(state.config.archive_root, "2026-01")
+    second = _snapshot(state.config.archive_root, "2026-02")
+
+    state.set_active("fixture", "2026-01", active=True)
+    assert active_version(state.config.archive_root, "fixture") == "2026-01"
+    assert os.path.samefile(first, state.config.archive_root / "active-fixture.zim")
+
+    state.set_active("fixture", "2026-02", active=True)
+    assert active_version(state.config.archive_root, "fixture") == "2026-02"
+    assert os.path.samefile(second, state.config.archive_root / "active-fixture.zim")
+    assert reloads == 2
+
+
+def test_failed_browser_reload_restores_previous_active_snapshot(tmp_path: Path) -> None:
+    reloads = 0
+
+    def reload_browser() -> bytes:
+        nonlocal reloads
+        reloads += 1
+        if reloads == 2:
+            raise ManagerError("simulated Kiwix failure")
+        return _kiwix_catalog("fixture_2026-01")
+
+    state = _state(tmp_path, reload_browser)
+    first = _snapshot(state.config.archive_root, "2026-01")
+    _snapshot(state.config.archive_root, "2026-02")
+    state.set_active("fixture", "2026-01", active=True)
+
+    with pytest.raises(ManagerError, match="prior snapshot 2026-01 was restored"):
+        state.set_active("fixture", "2026-02", active=True)
+
+    assert active_version(state.config.archive_root, "fixture") == "2026-01"
+    assert os.path.samefile(first, state.config.archive_root / "active-fixture.zim")
+    assert reloads == 3
+
+
+def test_unrelated_healthy_catalog_is_rejected_and_prior_version_is_verified(
+    tmp_path: Path,
+) -> None:
+    catalogs = iter(
+        (
+            _kiwix_catalog("fixture_2026-01"),
+            _kiwix_catalog("unrelated_2026-02"),
+            _kiwix_catalog("fixture_2026-01"),
+        )
+    )
+    state = _state(tmp_path, lambda: next(catalogs))
+    first = _snapshot(state.config.archive_root, "2026-01")
+    _snapshot(state.config.archive_root, "2026-02")
+    state.set_active("fixture", "2026-01", active=True)
+
+    with pytest.raises(ManagerError, match="prior snapshot 2026-01 was restored"):
+        state.set_active("fixture", "2026-02", active=True)
+
+    assert active_version(state.config.archive_root, "fixture") == "2026-01"
+    assert os.path.samefile(first, state.config.archive_root / "active-fixture.zim")
+
+
+def test_activation_reports_when_restored_version_is_not_loaded_by_kiwix(tmp_path: Path) -> None:
+    catalogs = iter(
+        (
+            _kiwix_catalog("fixture_2026-01"),
+            _kiwix_catalog("unrelated_2026-02"),
+            _kiwix_catalog(),
+        )
+    )
+    state = _state(tmp_path, lambda: next(catalogs))
+    first = _snapshot(state.config.archive_root, "2026-01")
+    _snapshot(state.config.archive_root, "2026-02")
+    state.set_active("fixture", "2026-01", active=True)
+
+    with pytest.raises(ManagerError, match=r"prior snapshot was restored on disk.*recovery failed"):
+        state.set_active("fixture", "2026-02", active=True)
+
+    assert active_version(state.config.archive_root, "fixture") == "2026-01"
+    assert os.path.samefile(first, state.config.archive_root / "active-fixture.zim")
+
+
+def test_activation_catalog_parser_rejects_oversized_input() -> None:
+    with pytest.raises(ManagerError, match="1 MiB verification limit"):
+        _verify_catalog_snapshot(b"x" * 1_048_577, "fixture", "2026-01")
+
+
+def test_activation_catalog_rejects_dtd_and_entity_declarations() -> None:
+    body = b'<!DOCTYPE feed [<!ENTITY x "expanded">]><feed><entry>&x;</entry></feed>'
+    with pytest.raises(ManagerError, match="DTD or entity"):
+        _verify_catalog_snapshot(body, "fixture", "2026-01")
+
+
+@pytest.mark.parametrize("encoding", ["utf-16-le", "utf-16-be"])
+def test_activation_catalog_rejects_utf16_dtd_and_bounded_entity_amplification(
+    encoding: str,
+) -> None:
+    xml = """<!DOCTYPE feed [
+<!ENTITY a "0123456789"><!ENTITY b "&a;&a;&a;&a;&a;&a;&a;&a;&a;&a;">
+<!ENTITY c "&b;&b;&b;&b;&b;&b;&b;&b;&b;&b;">]><feed><entry>&c;</entry></feed>"""
+
+    with pytest.raises(ManagerError, match="DTD or entity"):
+        _verify_catalog_snapshot(xml.encode(encoding), "fixture", "2026-01")
+
+
+def test_activation_catalog_rejects_requested_snapshot_alongside_stale_version() -> None:
+    catalog = _kiwix_catalog("fixture_2026-02", "fixture_2026-01")
+
+    with pytest.raises(ManagerError, match=r"only fixture_2026-02.*2026-01, 2026-02"):
+        _verify_catalog_snapshot(catalog, "fixture", "2026-02")
+
+
+def test_reload_callback_cannot_bypass_catalog_proof_with_none(tmp_path: Path) -> None:
+    state = _state(tmp_path, lambda: None)  # type: ignore[arg-type,return-value]
+
+    with pytest.raises(ManagerError, match="must return Kiwix catalog bytes"):
+        state._reload_browser("fixture", "2026-01")
+
+
+def test_reload_browser_uses_configured_no_shell_compose_prefix(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    observed: list[list[str]] = []
+    child_environments: list[dict[str, str]] = []
+    monkeypatch.setenv("TANGLEARK_MANAGER_TOKEN", "do-not-forward")
+    monkeypatch.setenv("TANGLEARK_PRIVATE_TOKEN", "do-not-forward")
+    monkeypatch.setenv("UNRELATED_SERVICE_SECRET", "do-not-forward")
+
+    class Response:
+        status = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args) -> None:
+            return None
+
+        def read(self, limit: int) -> bytes:
+            return _kiwix_catalog("fixture_2026-01")
+
+    archive = tmp_path / "archive"
+    archive.mkdir()
+    state = ManagerState(
+        _manager_config(
+            tmp_path,
+            archive_root=archive,
+            reload_command=(
+                "sudo",
+                "-n",
+                "/usr/bin/docker",
+                "compose",
+                "restart",
+                "--no-deps",
+                "kiwix",
+            ),
+        )
+    )
+    monkeypatch.setattr(manager_module.shutil, "which", lambda name: "/usr/bin/sudo")
+    monkeypatch.setattr(
+        manager_module.subprocess,
+        "run",
+        lambda argv, **kwargs: (
+            observed.append(argv),
+            child_environments.append(kwargs["env"]),
+        ),
+    )
+    monkeypatch.setattr(manager_module, "urlopen", lambda request, timeout: Response())
+
+    state._reload_browser("fixture", "2026-01")
+
+    assert observed == [
+        ["/usr/bin/sudo", "-n", "/usr/bin/docker", "compose", "restart", "--no-deps", "kiwix"]
+    ]
+    assert "TANGLEARK_MANAGER_TOKEN" not in child_environments[0]
+    assert "TANGLEARK_PRIVATE_TOKEN" not in child_environments[0]
+    assert "UNRELATED_SERVICE_SECRET" not in child_environments[0]
+
+
+@pytest.mark.parametrize(
+    "command",
+    (
+        "sudo /usr/bin/docker compose restart --no-deps kiwix",
+        "sudo -n /bin/sh -c 'docker compose restart --no-deps kiwix'",
+        "sudo -n /usr/bin/docker compose restart kiwix",
+        "docker compose restart --no-deps kiwix extra",
+    ),
+)
+def test_reload_command_parser_denies_privilege_or_argument_expansion(command: str) -> None:
+    with pytest.raises(ManagerError):
+        parse_reload_command(command)
+
+
+def test_reload_command_parser_accepts_only_documented_direct_or_sudo_forms() -> None:
+    assert parse_reload_command("/usr/bin/docker compose restart --no-deps kiwix") == (
+        "/usr/bin/docker",
+        "compose",
+        "restart",
+        "--no-deps",
+        "kiwix",
+    )
+    assert parse_reload_command("sudo -n /usr/bin/docker compose restart --no-deps kiwix") == (
+        "sudo",
+        "-n",
+        "/usr/bin/docker",
+        "compose",
+        "restart",
+        "--no-deps",
+        "kiwix",
+    )
+
+
+def test_take_offline_failure_restores_and_verifies_active_snapshot(tmp_path: Path) -> None:
+    catalogs = iter(
+        (
+            _kiwix_catalog("fixture_2026-01"),
+            _kiwix_catalog("fixture_2026-01"),
+            _kiwix_catalog("fixture_2026-01"),
+        )
+    )
+    state = _state(tmp_path, lambda: next(catalogs))
+    first = _snapshot(state.config.archive_root, "2026-01")
+    state.set_active("fixture", "2026-01", active=True)
+
+    with pytest.raises(ManagerError, match=r"take-offline failed.*restored"):
+        state.set_active("fixture", "2026-01", active=False)
+
+    assert active_version(state.config.archive_root, "fixture") == "2026-01"
+    assert os.path.samefile(first, state.config.archive_root / "active-fixture.zim")
+
+
+def test_install_does_not_start_when_audit_intent_cannot_be_recorded(tmp_path: Path) -> None:
+    state = _state(tmp_path, lambda: b"")
+    blocked_parent = tmp_path / "blocked-audit-parent"
+    blocked_parent.write_text("not a directory", encoding="utf-8")
+    state.config = ManagerConfig(
+        registry_path=state.config.registry_path,
+        archive_root=state.config.archive_root,
+        staging_root=state.config.staging_root,
+        status_path=state.config.status_path,
+        audit_path=blocked_parent / "audit.jsonl",
+        token=TOKEN,
+        reload_callback=lambda: b"",
+    )
+
+    with pytest.raises(ManagerError, match="durably record manager audit"):
+        state.start_fetch("fixture")
+
+    assert state.operation.state == "idle"
+
+
+def test_unexpected_acquisition_failure_finishes_operation(tmp_path: Path, monkeypatch) -> None:
+    state = _state(tmp_path, lambda: b"")
+    state.operation.state = "running"
+    state.operation.action = "install"
+    state.operation.collection_id = "fixture"
+    monkeypatch.setattr(
+        manager_module,
+        "acquire_collection",
+        lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("surprise")),
+    )
+
+    state._fetch("fixture")
+
+    assert state.operation.state == "failed"
+    assert "unexpected acquisition failure" in (state.operation.detail or "")
+    assert state.config.audit_path.stat().st_mode & 0o777 == 0o600
+
+
+def test_manager_install_promotes_and_activates_verified_result(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state = _state(tmp_path, lambda: _kiwix_catalog("fixture_2026-03"))
+    archive = _snapshot(state.config.archive_root, "2026-03")
+    manifest = archive.parent / "manifest.json"
+    result = AcquisitionResult(
+        collection_id="fixture",
+        version="2026-03",
+        archive_path=archive,
+        manifest_path=manifest,
+        sha256="0" * 64,
+        size_bytes=archive.stat().st_size,
+    )
+    finished = threading.Event()
+
+    def acquire(*args, **kwargs):
+        return result
+
+    monkeypatch.setattr(manager_module, "acquire_collection", acquire)
+    original_finish = state._finish
+
+    def finish(operation_state: str, detail: str) -> None:
+        original_finish(operation_state, detail)
+        finished.set()
+
+    monkeypatch.setattr(state, "_finish", finish)
+
+    state.start_fetch("fixture")
+
+    assert finished.wait(timeout=3)
+    assert state.operation.state == "succeeded"
+    assert active_version(state.config.archive_root, "fixture") == "2026-03"
+    audit = state.config.audit_path.read_text(encoding="utf-8")
+    assert '"event": "library_install_requested"' in audit
+    assert '"event": "library_install_succeeded"' in audit
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        "SHA-256 mismatch",
+        "zimcheck validation failed",
+        "storage budget exceeded",
+        "download interrupted",
+    ],
+)
+def test_manager_install_failure_preserves_prior_active_snapshot(
+    failure: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state = _state(tmp_path, lambda: _kiwix_catalog("fixture_2026-01"))
+    prior = _snapshot(state.config.archive_root, "2026-01")
+    state.set_active("fixture", "2026-01", active=True)
+    finished = threading.Event()
+
+    def acquire(*args, **kwargs):
+        raise AcquisitionError(failure)
+
+    monkeypatch.setattr(manager_module, "acquire_collection", acquire)
+    original_finish = state._finish
+
+    def finish(operation_state: str, detail: str) -> None:
+        original_finish(operation_state, detail)
+        finished.set()
+
+    monkeypatch.setattr(state, "_finish", finish)
+
+    state.start_fetch("fixture")
+
+    assert finished.wait(timeout=3)
+    assert state.operation.state == "failed"
+    assert failure in (state.operation.detail or "")
+    assert active_version(state.config.archive_root, "fixture") == "2026-01"
+    assert os.path.samefile(prior, state.config.archive_root / "active-fixture.zim")
+
+
+def test_manager_restart_durably_records_interrupted_install(tmp_path: Path) -> None:
+    status_path = tmp_path / "status.json"
+    operation_path = tmp_path / "operation.json"
+    operation_path.write_text(
+        json.dumps(
+            {
+                "state": "running",
+                "action": "install",
+                "collection_id": "fixture",
+                "detail": None,
+                "started_at": "2026-11-30T20:00:00+00:00",
+                "finished_at": None,
+            }
+        ),
+        encoding="utf-8",
+    )
+    archive_root = tmp_path / "archive"
+    archive_root.mkdir()
+
+    state = ManagerState(
+        ManagerConfig(
+            registry_path=ROOT / "collections.yaml",
+            archive_root=archive_root,
+            staging_root=tmp_path / "staging",
+            status_path=status_path,
+            audit_path=tmp_path / "audit.jsonl",
+            token=TOKEN,
+            reload_callback=lambda: b"",
+        )
+    )
+
+    persisted = json.loads(operation_path.read_text(encoding="utf-8"))
+    assert state.operation.state == "interrupted"
+    assert persisted["state"] == "interrupted"
+    assert persisted["finished_at"]
+    assert '"event": "library_install_interrupted"' in state.config.audit_path.read_text(
+        encoding="utf-8"
+    )

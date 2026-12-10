@@ -1,0 +1,2 @@
+# Active exclusions are intentionally unsupported in this release because successful-backup
+# evidence must account for every configured source object. Keep this file comment-only.

@@ -1,0 +1,1211 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="color-scheme" content="light dark">
+    <meta name="theme-color" content="#f6f7fb">
+    <title>TangleArk Offline Wikipedia</title>
+    <style>
+      :root {
+        color-scheme: light;
+        --background: #f6f7fb;
+        --surface: #ffffff;
+        --surface-strong: #edf0f6;
+        --text: #172033;
+        --muted: #5c667b;
+        --border: #cfd5e1;
+        --brand: #176b47;
+        --brand-soft: rgba(23, 107, 71, 0.14);
+        --accent: #176b47;
+        --accent-hover: #0f5738;
+        --focus: #4aa779;
+        --shadow: 0 18px 55px rgba(34, 45, 75, 0.12);
+      }
+
+      @media (prefers-color-scheme: dark) {
+        :root:not([data-theme="light"]) {
+          color-scheme: dark;
+          --background: #0f131c;
+          --surface: #171d29;
+          --surface-strong: #202838;
+          --text: #f3f5fa;
+          --muted: #aeb8cb;
+          --border: #354057;
+          --brand: #67d39a;
+          --brand-soft: rgba(103, 211, 154, 0.17);
+          --accent: #67d39a;
+          --accent-hover: #8de3b3;
+          --focus: #9ce8be;
+          --shadow: 0 20px 60px rgba(0, 0, 0, 0.38);
+        }
+      }
+
+      :root[data-theme="dark"] {
+        color-scheme: dark;
+        --background: #0f131c;
+        --surface: #171d29;
+        --surface-strong: #202838;
+        --text: #f3f5fa;
+        --muted: #aeb8cb;
+        --border: #354057;
+        --brand: #67d39a;
+        --brand-soft: rgba(103, 211, 154, 0.17);
+        --accent: #67d39a;
+        --accent-hover: #8de3b3;
+        --focus: #9ce8be;
+        --shadow: 0 20px 60px rgba(0, 0, 0, 0.38);
+      }
+
+      :root[data-theme="light"] {
+        color-scheme: light;
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      body {
+        min-height: 100vh;
+        margin: 0;
+        background: var(--background);
+        color: var(--text);
+        font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+        line-height: 1.55;
+      }
+
+      button,
+      input {
+        font: inherit;
+      }
+
+      button,
+      a {
+        -webkit-tap-highlight-color: transparent;
+      }
+
+      :focus-visible {
+        outline: 3px solid var(--focus);
+        outline-offset: 3px;
+      }
+
+      .page {
+        width: min(960px, calc(100% - 32px));
+        margin: 0 auto;
+        padding: 0 0 64px;
+      }
+
+      .topbar {
+        position: sticky;
+        z-index: 20;
+        top: 0;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 20px;
+        margin-bottom: clamp(46px, 9vw, 92px);
+        padding: 18px 0;
+        background: color-mix(in srgb, var(--background) 92%, transparent);
+        backdrop-filter: blur(18px);
+      }
+
+      .brand {
+        display: inline-flex;
+        align-items: baseline;
+        gap: 7px;
+        color: var(--text);
+        text-decoration: none;
+      }
+
+      .brand-mark {
+        font-size: 1.08rem;
+        font-weight: 800;
+        letter-spacing: -0.035em;
+      }
+
+      .brand-library {
+        color: var(--brand);
+        font-family: "Linux Libertine", Georgia, "Times New Roman", serif;
+        font-size: 1.28rem;
+        font-variant-caps: small-caps;
+        letter-spacing: -0.025em;
+      }
+
+      .topbar-status {
+        display: flex;
+        align-items: center;
+        justify-content: flex-end;
+        gap: 12px;
+      }
+
+      .library-menu {
+        position: relative;
+      }
+
+      .library-menu summary {
+        min-height: 42px;
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+        border: 1px solid var(--border);
+        border-radius: 999px;
+        padding: 8px 13px;
+        background: var(--surface);
+        color: var(--text);
+        cursor: pointer;
+        font-weight: 650;
+        list-style: none;
+      }
+
+      .library-menu summary::-webkit-details-marker {
+        display: none;
+      }
+
+      .library-menu summary::after {
+        color: var(--muted);
+        content: "⌄";
+      }
+
+      .library-menu[open] summary,
+      .library-menu summary:hover {
+        background: var(--surface-strong);
+      }
+
+      .library-list {
+        position: absolute;
+        z-index: 30;
+        top: calc(100% + 8px);
+        right: 0;
+        width: min(330px, calc(100vw - 32px));
+        padding: 8px;
+        border: 1px solid var(--border);
+        border-radius: 15px;
+        background: var(--surface);
+        box-shadow: var(--shadow);
+      }
+
+      .library-list button,
+      .library-list p {
+        width: 100%;
+        margin: 0;
+        border: 0;
+        border-radius: 10px;
+        padding: 10px 12px;
+        background: transparent;
+        color: var(--text);
+        text-align: left;
+      }
+
+      .library-list button {
+        cursor: pointer;
+      }
+
+      .library-list button:hover,
+      .library-list button[aria-selected="true"] {
+        background: var(--brand-soft);
+      }
+
+      .library-list button[aria-selected="true"]::after {
+        float: right;
+        color: var(--brand);
+        content: "✓";
+      }
+
+      .archive-pill {
+        display: inline-flex;
+        min-height: 42px;
+        align-items: center;
+        gap: 8px;
+        margin: 0;
+        padding: 8px 13px;
+        border: 1px solid var(--border);
+        border-radius: 999px;
+        background: var(--surface);
+        color: var(--muted);
+        cursor: default;
+        font-size: 0.86rem;
+        font-weight: 650;
+        text-decoration: none;
+        white-space: nowrap;
+      }
+
+      .archive-pill:hover {
+        background: var(--surface-strong);
+        color: var(--text);
+      }
+
+      .archive-pill::before {
+        width: 8px;
+        height: 8px;
+        flex: 0 0 auto;
+        border-radius: 50%;
+        background: var(--brand);
+        content: "";
+        box-shadow: 0 0 0 3px var(--brand-soft);
+      }
+
+      .theme-toggle {
+        min-height: 42px;
+        padding: 8px 13px;
+        border: 1px solid var(--border);
+        border-radius: 999px;
+        background: var(--surface);
+        color: var(--text);
+        cursor: pointer;
+      }
+
+      .theme-toggle:hover {
+        background: var(--surface-strong);
+      }
+
+      .manager-link {
+        min-height: 42px;
+        display: inline-flex;
+        align-items: center;
+        padding: 8px 13px;
+        border: 1px solid var(--border);
+        border-radius: 999px;
+        background: var(--surface);
+        color: var(--text);
+        font-size: 0.86rem;
+        font-weight: 650;
+        text-decoration: none;
+      }
+
+      .manager-link:hover {
+        background: var(--surface-strong);
+      }
+
+      .hero {
+        text-align: center;
+      }
+
+      .eyebrow {
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+        margin: 0 0 16px;
+        color: var(--muted);
+        font-size: 0.86rem;
+        font-weight: 700;
+        letter-spacing: 0.08em;
+        text-transform: uppercase;
+      }
+
+      .eyebrow::before {
+        width: 9px;
+        height: 9px;
+        border-radius: 50%;
+        background: var(--brand);
+        content: "";
+        box-shadow: 0 0 0 4px var(--brand-soft);
+      }
+
+      h1 {
+        max-width: 760px;
+        margin: 0 auto 16px;
+        font-family: Georgia, "Times New Roman", serif;
+        font-size: clamp(2.5rem, 6vw, 4.4rem);
+        font-weight: 650;
+        letter-spacing: -0.045em;
+        line-height: 0.98;
+      }
+
+      .subtitle {
+        max-width: 620px;
+        margin: 0 auto 26px;
+        color: var(--muted);
+        font-size: clamp(1rem, 2vw, 1.18rem);
+      }
+
+      body[data-has-results="true"] .eyebrow,
+      body[data-has-results="true"] h1,
+      body[data-has-results="true"] .subtitle {
+        display: none;
+      }
+
+      body[data-has-results="true"] .topbar {
+        margin-bottom: 24px;
+      }
+
+      .update-panel {
+        max-width: 760px;
+        margin: 0 auto 22px;
+        padding: 16px 18px;
+        border: 1px solid var(--border);
+        border-radius: 15px;
+        background: var(--surface);
+        text-align: left;
+      }
+
+      .update-panel[hidden] {
+        display: none;
+      }
+
+      .update-heading {
+        display: flex;
+        align-items: baseline;
+        justify-content: space-between;
+        gap: 16px;
+        margin-bottom: 9px;
+      }
+
+      .update-heading strong {
+        font-size: 0.95rem;
+      }
+
+      .update-heading span,
+      .update-detail {
+        color: var(--muted);
+        font-size: 0.84rem;
+      }
+
+      .update-detail {
+        margin: 8px 0 0;
+      }
+
+      .update-progress {
+        display: block;
+        width: 100%;
+        height: 9px;
+        overflow: hidden;
+        border: 0;
+        border-radius: 999px;
+        background: var(--surface-strong);
+        accent-color: var(--accent);
+      }
+
+      .update-progress::-webkit-progress-bar {
+        border-radius: 999px;
+        background: var(--surface-strong);
+      }
+
+      .update-progress::-webkit-progress-value,
+      .update-progress::-moz-progress-bar {
+        border-radius: 999px;
+        background: var(--accent);
+      }
+
+      .update-panel[data-state="failed"] {
+        border-color: #c96a62;
+      }
+
+      .update-panel[data-state="ready"] {
+        border-color: var(--brand);
+      }
+
+      .search-form {
+        display: flex;
+        gap: 10px;
+        max-width: 760px;
+        margin: 0 auto;
+        padding: 10px;
+        border: 1px solid var(--border);
+        border-radius: 18px;
+        background: var(--surface);
+        box-shadow: var(--shadow);
+      }
+
+      .search-form input[type="search"] {
+        min-width: 0;
+        flex: 1;
+        border: 0;
+        background: transparent;
+        color: var(--text);
+        padding: 10px 12px;
+        outline: 0;
+      }
+
+      .search-form input::placeholder {
+        color: var(--muted);
+      }
+
+      .search-form button {
+        min-height: 46px;
+        border: 0;
+        border-radius: 12px;
+        padding: 10px 22px;
+        background: var(--accent);
+        color: #ffffff;
+        cursor: pointer;
+        font-weight: 750;
+      }
+
+      :root[data-theme="dark"] .search-form button {
+        color: #101521;
+      }
+
+      @media (prefers-color-scheme: dark) {
+        :root:not([data-theme="light"]) .search-form button {
+          color: #101521;
+        }
+      }
+
+      .search-form button:hover {
+        background: var(--accent-hover);
+      }
+
+      .status {
+        min-height: 26px;
+        margin: 28px 0 12px;
+        color: var(--muted);
+        text-align: left;
+      }
+
+      .results {
+        display: grid;
+        gap: 12px;
+        margin-top: 10px;
+        text-align: left;
+      }
+
+      .result {
+        display: block;
+        padding: 20px 22px;
+        border: 1px solid var(--border);
+        border-radius: 15px;
+        background: var(--surface);
+        color: var(--text);
+        text-decoration: none;
+      }
+
+      .result:hover {
+        border-color: var(--accent);
+        transform: translateY(-1px);
+      }
+
+      .result h2 {
+        margin: 0 0 5px;
+        color: var(--accent);
+        font-family: Georgia, "Times New Roman", serif;
+        font-size: 1.28rem;
+      }
+
+      .result p {
+        margin: 0;
+        color: var(--muted);
+      }
+
+      .privacy-note {
+        margin: 38px auto 0;
+        color: var(--muted);
+        font-size: 0.88rem;
+        text-align: center;
+      }
+
+      .reader[hidden],
+      .hero[hidden] {
+        display: none;
+      }
+
+      .reader {
+        min-height: calc(100vh - 82px);
+        overflow: hidden;
+        border: 1px solid var(--border);
+        border-radius: 18px;
+        background: var(--surface);
+        box-shadow: var(--shadow);
+      }
+
+      .reader-toolbar {
+        display: flex;
+        min-height: 54px;
+        align-items: center;
+        gap: 12px;
+        padding: 8px 12px;
+        border-bottom: 1px solid var(--border);
+        background: var(--surface);
+      }
+
+      .reader-toolbar button,
+      .reader-toolbar a {
+        min-height: 36px;
+        border: 1px solid var(--border);
+        border-radius: 999px;
+        padding: 7px 12px;
+        background: var(--surface-strong);
+        color: var(--text);
+        cursor: pointer;
+        font-weight: 650;
+        text-decoration: none;
+      }
+
+      .reader-title {
+        min-width: 0;
+        flex: 1;
+        overflow: hidden;
+        color: var(--muted);
+        font-size: 0.9rem;
+        font-weight: 650;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+
+      .reader-frame {
+        display: block;
+        width: 100%;
+        height: calc(100vh - 138px);
+        min-height: 560px;
+        border: 0;
+        background: #ffffff;
+      }
+
+      body[data-view="reader"] .topbar {
+        margin-bottom: 14px;
+      }
+
+      body[data-view="reader"] .privacy-note {
+        display: none;
+      }
+
+      @media (max-width: 620px) {
+        .page {
+          width: min(100% - 22px, 960px);
+        }
+
+        .topbar {
+          align-items: center;
+          flex-wrap: wrap;
+          margin-bottom: 48px;
+          padding: 12px 0;
+        }
+
+        .topbar-status {
+          width: 100%;
+          display: grid;
+          grid-template-columns: minmax(0, 1fr) auto;
+        }
+
+        .archive-pill {
+          grid-column: 1 / -1;
+          min-height: 36px;
+          max-width: 100%;
+          overflow: hidden;
+          padding: 6px 10px;
+          text-overflow: ellipsis;
+        }
+
+        .reader-toolbar {
+          flex-wrap: wrap;
+        }
+
+        .reader-title {
+          order: -1;
+          width: 100%;
+          flex-basis: 100%;
+        }
+
+        .search-form {
+          display: grid;
+        }
+
+        .search-form button {
+          width: 100%;
+        }
+      }
+
+      @media (prefers-reduced-motion: no-preference) {
+        .result,
+        .library-menu summary,
+        .library-list button,
+        .reader-toolbar a,
+        .reader-toolbar button,
+        .manager-link,
+        .theme-toggle,
+        .search-form button {
+          transition: background-color 150ms ease, border-color 150ms ease, color 150ms ease, transform 150ms ease;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <main class="page">
+      <nav class="topbar" aria-label="Primary navigation">
+        <a class="brand" href="/" aria-label="TangleArk home">
+          <span class="brand-mark">TangleArk</span>
+          <span class="brand-library" id="brand-library">Libraries</span>
+        </a>
+        <div class="topbar-status">
+          <details class="library-menu" id="library-menu">
+            <summary>Libraries</summary>
+            <div class="library-list" id="library-picker" role="listbox" aria-label="Installed libraries">
+              <p>Loading libraries…</p>
+            </div>
+          </details>
+          <span class="archive-pill" id="archive-status" aria-label="Reading the local archive catalog"
+                title="Reading the local archive catalog">
+            Checking archive…
+          </span>
+          <span class="manager-link" id="manager-link" hidden>Manager available locally</span>
+          <button class="theme-toggle" id="theme-toggle" type="button" aria-label="Change color theme">
+            Theme: System
+          </button>
+        </div>
+      </nav>
+
+      <section class="hero" id="hero" aria-labelledby="page-title">
+        <p class="eyebrow">Offline library</p>
+        <h1 id="page-title">Search Wikipedia.</h1>
+        <p class="subtitle" id="library-summary">Millions of articles, available offline.</p>
+
+        <section class="update-panel" id="update-panel" aria-live="polite" hidden>
+          <div class="update-heading">
+            <strong id="update-title">Checking update…</strong>
+            <span id="update-percent"></span>
+          </div>
+          <progress class="update-progress" id="update-progress" max="100" value="0"></progress>
+          <p class="update-detail" id="update-detail"></p>
+        </section>
+
+        <form class="search-form" id="search-form" action="/search" method="get" role="search">
+          <label for="search-input" id="search-label" hidden>Search offline Wikipedia</label>
+          <input id="search-input" name="pattern" type="search" placeholder="Search English Wikipedia" required autofocus>
+          <button type="submit">Search</button>
+        </form>
+
+        <p class="status" id="search-status" role="status" aria-live="polite"></p>
+        <div class="results" id="search-results"></div>
+      </section>
+
+      <section class="reader" id="reader" aria-label="Offline article reader" hidden>
+        <div class="reader-toolbar">
+          <button id="reader-back" type="button">← Results</button>
+          <span class="reader-title" id="reader-title">Offline article</span>
+          <button id="reader-search" type="button">Search library</button>
+        </div>
+        <iframe class="reader-frame" id="reader-frame" title="Offline article"
+                sandbox="allow-scripts" referrerpolicy="no-referrer"></iframe>
+      </section>
+
+      <p class="privacy-note">Local archive · Integrity checked, not publisher-authenticated · Sandboxed articles</p>
+    </main>
+
+    <script>
+      (() => {
+        "use strict";
+
+        const themeKey = "tangleark-theme";
+        const themeChoices = ["system", "dark", "light"];
+        const themeButton = document.querySelector("#theme-toggle");
+        const themeColor = document.querySelector('meta[name="theme-color"]');
+        const darkMedia = window.matchMedia("(prefers-color-scheme: dark)");
+
+        function storedTheme() {
+          try {
+            const value = localStorage.getItem(themeKey);
+            return themeChoices.includes(value) ? value : "system";
+          } catch (_error) {
+            return "system";
+          }
+        }
+
+        function applyTheme(choice) {
+          if (choice === "system") {
+            document.documentElement.removeAttribute("data-theme");
+          } else {
+            document.documentElement.dataset.theme = choice;
+          }
+          const resolvedDark = choice === "dark" || (choice === "system" && darkMedia.matches);
+          themeColor.content = resolvedDark ? "#0f131c" : "#f6f7fb";
+          themeButton.textContent = `Theme: ${choice[0].toUpperCase()}${choice.slice(1)}`;
+          themeButton.dataset.theme = choice;
+        }
+
+        applyTheme(storedTheme());
+        themeButton.addEventListener("click", () => {
+          const current = themeButton.dataset.theme || "system";
+          const next = themeChoices[(themeChoices.indexOf(current) + 1) % themeChoices.length];
+          try {
+            localStorage.setItem(themeKey, next);
+          } catch (_error) {
+            // Theme selection still applies for this page when storage is unavailable.
+          }
+          applyTheme(next);
+        });
+        darkMedia.addEventListener("change", () => {
+          if ((themeButton.dataset.theme || "system") === "system") applyTheme("system");
+        });
+
+        const form = document.querySelector("#search-form");
+        const input = document.querySelector("#search-input");
+        const searchLabel = document.querySelector("#search-label");
+        const status = document.querySelector("#search-status");
+        const results = document.querySelector("#search-results");
+        const hero = document.querySelector("#hero");
+        const pageTitle = document.querySelector("#page-title");
+        const librarySummary = document.querySelector("#library-summary");
+        const brandLibrary = document.querySelector("#brand-library");
+        const libraryMenu = document.querySelector("#library-menu");
+        const libraryPicker = document.querySelector("#library-picker");
+        const archiveStatus = document.querySelector("#archive-status");
+        const managerLink = document.querySelector("#manager-link");
+        const updatePanel = document.querySelector("#update-panel");
+        const updateTitle = document.querySelector("#update-title");
+        const updatePercent = document.querySelector("#update-percent");
+        const updateProgress = document.querySelector("#update-progress");
+        const updateDetail = document.querySelector("#update-detail");
+        const reader = document.querySelector("#reader");
+        const readerBack = document.querySelector("#reader-back");
+        const readerSearch = document.querySelector("#reader-search");
+        const readerTitle = document.querySelector("#reader-title");
+        const readerFrame = document.querySelector("#reader-frame");
+        const libraryKey = "tangleark-library";
+        const maxCatalogBytes = 2 * 1024 * 1024;
+        const maxCatalogEntries = 1000;
+        const maxSearchBytes = 1024 * 1024;
+        const maxSearchEntries = 100;
+        let libraries = [];
+        let selectedLibrary = null;
+        let managerAvailable = false;
+
+        function canonicalContentURL(candidate) {
+          if (typeof candidate !== "string" || !candidate || candidate !== candidate.trim()) return null;
+          if (/[\\\u0000-\u001f\u007f]/.test(candidate)) return null;
+          if (/%(?:2e|5c|2f|25)/i.test(candidate)) return null;
+          if (/(?:^|\/)\.{1,2}(?:\/|[?#]|$)/.test(candidate)) return null;
+          if (/(^|[^:])\/{2,}/.test(candidate)) return null;
+
+          let url;
+          try {
+            url = new URL(candidate, location.origin);
+          } catch (_error) {
+            return null;
+          }
+          if (url.origin !== location.origin || url.username || url.password) return null;
+          if (!url.pathname.startsWith("/content/") || url.pathname === "/content/") return null;
+          if (url.pathname.includes("//") || /(?:^|\/)\.{1,2}(?:\/|$)/.test(url.pathname)) return null;
+          return {
+            href: `${url.pathname}${url.search}${url.hash}`,
+            pathname: url.pathname,
+            search: url.search,
+            hash: url.hash
+          };
+        }
+
+        function exactObject(value, keys) {
+          if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+          const actual = Object.keys(value).sort();
+          const expected = [...keys].sort();
+          return actual.length === expected.length
+            && actual.every((key, index) => key === expected[index]);
+        }
+
+        function managerStatus(value) {
+          if (!exactObject(value, ["schema", "available"])) return null;
+          if (value.schema !== 1 || typeof value.available !== "boolean") return null;
+          return { schema: 1, available: value.available };
+        }
+
+        function updateStatus(value) {
+          if (!exactObject(value, ["schema", "state", "progress_percent"])) return null;
+          const states = ["preparing", "downloading", "verifying", "validating", "promoting", "ready", "failed"];
+          const validProgress = value.progress_percent === null
+            || (Number.isInteger(value.progress_percent)
+              && value.progress_percent >= 0
+              && value.progress_percent <= 100);
+          if (value.schema !== 1 || !states.includes(value.state) || !validProgress) return null;
+          return {
+            schema: 1,
+            state: value.state,
+            progress_percent: value.progress_percent
+          };
+        }
+
+        async function readBoundedText(response, limit, label) {
+          const declared = Number(response.headers.get("Content-Length"));
+          if (Number.isFinite(declared) && declared > limit) throw new Error(`${label} exceeds byte limit`);
+          if (!response.body) {
+            const text = await response.text();
+            if (new TextEncoder().encode(text).byteLength > limit) throw new Error(`${label} exceeds byte limit`);
+            return text;
+          }
+
+          const reader = response.body.getReader();
+          const decoder = new TextDecoder();
+          const parts = [];
+          let received = 0;
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            received += value.byteLength;
+            if (received > limit) {
+              await reader.cancel();
+              throw new Error(`${label} exceeds byte limit`);
+            }
+            parts.push(decoder.decode(value, { stream: true }));
+          }
+          parts.push(decoder.decode());
+          return parts.join("");
+        }
+
+        async function loadManagerStatus() {
+          managerAvailable = false;
+          managerLink.hidden = true;
+          try {
+            const response = await fetch("/status/manager.json", {
+              cache: "no-store",
+              headers: { Accept: "application/json" }
+            });
+            if (!response.ok) return;
+            const payload = managerStatus(await response.json());
+            if (!payload) return;
+            managerAvailable = payload.available;
+            managerLink.hidden = !managerAvailable;
+          } catch (_error) {
+            // A missing or invalid public projection must not expose manager coordinates.
+          } finally {
+            if (selectedLibrary) showLibrary(selectedLibrary);
+          }
+        }
+
+        function directChildText(element, localName) {
+          const child = Array.from(element.children).find((candidate) => candidate.localName === localName);
+          return child?.textContent?.trim() || "";
+        }
+
+        function readableMonth(year, month) {
+          const date = new Date(Date.UTC(Number(year), Number(month) - 1, 1));
+          return new Intl.DateTimeFormat(undefined, { month: "short", year: "numeric", timeZone: "UTC" }).format(date);
+        }
+
+        function storedLibrary() {
+          try {
+            return localStorage.getItem(libraryKey) || "";
+          } catch (_error) {
+            return "";
+          }
+        }
+
+        function languageName(language) {
+          const languageNames = { eng: "English", spa: "Spanish" };
+          return languageNames[language] || language.toUpperCase();
+        }
+
+        function cleanLibraryTitle(title, language, bookId) {
+          const canonicalTitles = {
+            wikipedia: "Wikipedia",
+            wikibooks: "Wikibooks",
+            wikinews: "Wikinews",
+            wikiquote: "Wikiquote",
+            wikisource: "Wikisource",
+            wikiversity: "Wikiversity",
+            wikivoyage: "Wikivoyage",
+            wiktionary: "Wiktionary"
+          };
+          const family = bookId.split("_")[0].toLowerCase();
+          if (canonicalTitles[family]) return canonicalTitles[family];
+
+          const displayLanguage = languageName(language);
+          const escapedLanguage = displayLanguage.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+          return title
+            .replace(/\s+/g, " ")
+            .replace(new RegExp(`\\s*(?:[\u00b7|:\u2013\u2014-]\\s*${escapedLanguage}|\\(${escapedLanguage}\\))\\s*$`, "i"), "")
+            .replace(/\s*\((?:all|mini|maxi|nopic)(?:\s+[^)]*)?\)\s*$/i, "")
+            .trim() || "Offline library";
+        }
+
+        function libraryFromEntry(entry) {
+          const contentLink = Array.from(entry.children).find(
+            (child) => child.localName === "link" && child.getAttribute("type") === "text/html"
+          );
+          const destination = canonicalContentURL(contentLink?.getAttribute("href") || "");
+          if (!destination) return null;
+          const match = destination.pathname.match(/^\/content\/([^/]+)\/?$/);
+          if (!match) return null;
+          let bookId;
+          try {
+            bookId = decodeURIComponent(match[1]);
+          } catch (_error) {
+            return null;
+          }
+          if (!/^[A-Za-z0-9._-]+$/.test(bookId)) return null;
+          const version = bookId.match(/_(\d{4})-(\d{2})(?:[a-z])?$/);
+          const language = directChildText(entry, "language");
+          return {
+            bookId,
+            title: cleanLibraryTitle(directChildText(entry, "title") || "Offline library", language, bookId),
+            language,
+            articleCount: Number(directChildText(entry, "articleCount")),
+            version
+          };
+        }
+
+        function libraryLabel(library) {
+          const language = languageName(library.language);
+          return language ? `${library.title} · ${language}` : library.title;
+        }
+
+        function showLibrary(library) {
+          selectedLibrary = library;
+          Array.from(libraryPicker.querySelectorAll("button")).forEach((button) => {
+            button.setAttribute("aria-selected", String(button.dataset.bookId === library.bookId));
+          });
+          brandLibrary.textContent = library.title;
+          document.title = `TangleArk ${library.title}`;
+          pageTitle.textContent = `Search ${library.title}.`;
+          input.placeholder = `Search ${libraryLabel(library)}`;
+          searchLabel.textContent = `Search ${libraryLabel(library)}`;
+          const count = Number.isFinite(library.articleCount) && library.articleCount > 0
+            ? `${library.articleCount.toLocaleString()} articles`
+            : "Offline knowledge";
+          librarySummary.textContent = `${count}, available offline.`;
+          if (library.version) {
+            const snapshot = readableMonth(library.version[1], library.version[2]);
+            archiveStatus.textContent = `Ready · ${snapshot}`;
+            archiveStatus.title = `${managerAvailable ? "Manager available locally. " : ""}${libraryLabel(library)} installed snapshot ${library.version[1]}-${library.version[2]}. Local integrity checks do not authenticate the publisher.`;
+            archiveStatus.setAttribute("aria-label", archiveStatus.title);
+          } else {
+            archiveStatus.textContent = "Ready · Local";
+            archiveStatus.title = `${managerAvailable ? "Manager available locally. " : ""}${libraryLabel(library)} is installed locally. Local integrity checks do not authenticate the publisher.`;
+            archiveStatus.setAttribute("aria-label", archiveStatus.title);
+          }
+          try {
+            localStorage.setItem(libraryKey, library.bookId);
+          } catch (_error) {
+            // Selection still applies for this page when storage is unavailable.
+          }
+        }
+
+        async function loadLibraries() {
+          try {
+            const response = await fetch("/catalog/v2/entries?count=-1", {
+              headers: { Accept: "application/atom+xml" }
+            });
+            if (!response.ok) throw new Error(`Catalog returned HTTP ${response.status}`);
+            const documentText = await readBoundedText(response, maxCatalogBytes, "Catalog");
+            const xml = new DOMParser().parseFromString(documentText, "application/xml");
+            if (xml.querySelector("parsererror")) throw new Error("Catalog returned invalid XML");
+
+            const entries = Array.from(xml.getElementsByTagNameNS("*", "entry"));
+            if (entries.length > maxCatalogEntries) throw new Error("Catalog exceeds entry limit");
+            libraries = entries
+              .map(libraryFromEntry)
+              .filter(Boolean)
+              .sort((left, right) => libraryLabel(left).localeCompare(libraryLabel(right)));
+            if (!libraries.length) throw new Error("No installed library is available");
+
+            libraryPicker.replaceChildren(...libraries.map((library) => {
+              const button = document.createElement("button");
+              button.type = "button";
+              button.setAttribute("role", "option");
+              button.dataset.bookId = library.bookId;
+              button.textContent = libraryLabel(library);
+              return button;
+            }));
+            const preferred = libraries.find((library) => library.bookId === storedLibrary())
+              || libraries.find((library) => library.bookId.startsWith("wikipedia_en_all_maxi_"))
+              || libraries[0];
+            showLibrary(preferred);
+          } catch (error) {
+            const unavailable = document.createElement("p");
+            unavailable.textContent = "Libraries unavailable";
+            libraryPicker.replaceChildren(unavailable);
+            archiveStatus.textContent = "Archive status unavailable";
+            archiveStatus.title = "The local archive catalog could not be read.";
+            console.error(error);
+          }
+        }
+
+        loadLibraries();
+        loadManagerStatus();
+
+        libraryPicker.addEventListener("click", (event) => {
+          const button = event.target.closest("button[data-book-id]");
+          if (!button) return;
+          const library = libraries.find((candidate) => candidate.bookId === button.dataset.bookId);
+          if (!library) return;
+          showLibrary(library);
+          libraryMenu.open = false;
+          closeReader({ updateHistory: true });
+          results.replaceChildren();
+          status.textContent = "";
+          document.body.removeAttribute("data-has-results");
+          input.focus();
+        });
+
+        async function loadUpdateProgress() {
+          try {
+            const response = await fetch("/status/update.json", { cache: "no-store" });
+            if (response.status === 404) {
+              updatePanel.hidden = true;
+              return;
+            }
+            if (!response.ok) throw new Error(`Update status returned HTTP ${response.status}`);
+            const update = updateStatus(await response.json());
+            if (!update) throw new Error("Invalid update status projection");
+            const labels = {
+              preparing: "Preparing library update",
+              downloading: "Downloading library update",
+              verifying: "Verifying downloaded archive",
+              validating: "Validating offline archive",
+              promoting: "Activating verified archive",
+              ready: "Library is ready",
+              failed: "Library update is paused"
+            };
+            const state = update.state;
+            updatePanel.dataset.state = state;
+            updatePanel.hidden = state === "ready";
+            if (state === "ready") return;
+            updateTitle.textContent = labels[state];
+            if (update.progress_percent === null) {
+              updatePercent.textContent = "";
+              updateProgress.removeAttribute("value");
+            } else {
+              updatePercent.textContent = `${update.progress_percent}%`;
+              updateProgress.value = update.progress_percent;
+            }
+            if (state === "failed") {
+              updateDetail.textContent = "The installed archive remains available; use the local manager to resume this update.";
+            } else if (["verifying", "validating", "promoting"].includes(state)) {
+              updateDetail.textContent = "Final offline integrity checks are running; these checks do not authenticate the publisher.";
+            } else {
+              updateDetail.textContent = "The installed archive remains available while this local update continues.";
+            }
+          } catch (error) {
+            updatePanel.hidden = true;
+            console.error(error);
+          }
+        }
+
+        loadUpdateProgress();
+        window.setInterval(loadUpdateProgress, 5000);
+
+        function clearResults() {
+          results.replaceChildren();
+        }
+
+        function resultCard(item) {
+          const title = item.querySelector("title")?.textContent?.trim() || "Untitled article";
+          const destination = canonicalContentURL(item.querySelector("link")?.textContent?.trim() || "");
+          const description = item.querySelector("description")?.textContent?.trim() || "";
+          if (!destination) return null;
+
+          const link = document.createElement("a");
+          link.className = "result";
+          link.href = destination.href;
+          link.dataset.title = title;
+
+          const heading = document.createElement("h2");
+          heading.textContent = title;
+          link.append(heading);
+
+          if (description) {
+            const summary = document.createElement("p");
+            summary.textContent = description;
+            link.append(summary);
+          }
+          return link;
+        }
+
+        function articleLocation(href) {
+          const destination = canonicalContentURL(href);
+          if (!destination) return null;
+          const url = new URL(window.location.href);
+          url.search = "";
+          url.searchParams.set("article", destination.href);
+          return `${url.pathname}${url.search}`;
+        }
+
+        function openReader(href, title = "Offline article", { updateHistory = true } = {}) {
+          const destination = canonicalContentURL(href);
+          if (!destination) return false;
+          hero.hidden = true;
+          reader.hidden = false;
+          document.body.dataset.view = "reader";
+          readerTitle.textContent = title;
+          if (readerFrame.getAttribute("src") !== destination.href) readerFrame.src = destination.href;
+          if (updateHistory) {
+            const shellLocation = articleLocation(destination.href);
+            if (!shellLocation) return false;
+            history.pushState({ article: destination.href }, "", shellLocation);
+          }
+          window.scrollTo({ top: 0, behavior: "auto" });
+          return true;
+        }
+
+        function closeReader({ updateHistory = false } = {}) {
+          hero.hidden = false;
+          reader.hidden = true;
+          document.body.removeAttribute("data-view");
+          readerFrame.removeAttribute("src");
+          if (updateHistory) history.replaceState(null, "", window.location.pathname);
+        }
+
+        results.addEventListener("click", (event) => {
+          const link = event.target.closest("a.result");
+          if (!link || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+          event.preventDefault();
+          openReader(link.getAttribute("href"), link.dataset.title);
+        });
+
+        readerBack.addEventListener("click", () => {
+          if (new URL(window.location.href).searchParams.has("article")) {
+            history.back();
+          } else {
+            closeReader();
+          }
+        });
+
+        readerSearch.addEventListener("click", () => {
+          closeReader({ updateHistory: true });
+          input.focus();
+        });
+
+        window.addEventListener("popstate", () => {
+          const href = new URL(window.location.href).searchParams.get("article");
+          if (canonicalContentURL(href)) {
+            openReader(href, "Offline article", { updateHistory: false });
+          } else {
+            closeReader();
+          }
+        });
+
+        form.addEventListener("submit", async (event) => {
+          event.preventDefault();
+          const query = input.value.trim();
+          if (!query) return;
+          if (!selectedLibrary) {
+            status.textContent = "The installed libraries are still loading. Please try again.";
+            return;
+          }
+
+          clearResults();
+          document.body.dataset.hasResults = "true";
+          status.textContent = `Searching locally for “${query}”…`;
+          const params = new URLSearchParams({
+            pattern: query,
+            "books.name": selectedLibrary.bookId,
+            format: "xml",
+            pageLength: "25"
+          });
+
+          try {
+            const response = await fetch(`/search?${params}`, {
+              headers: { Accept: "application/xml" }
+            });
+            if (!response.ok) throw new Error(`Search returned HTTP ${response.status}`);
+            const documentText = await readBoundedText(response, maxSearchBytes, "Search response");
+            const xml = new DOMParser().parseFromString(documentText, "application/xml");
+            if (xml.querySelector("parsererror")) throw new Error("Search returned invalid XML");
+
+            const items = Array.from(xml.querySelectorAll("item"));
+            if (items.length > maxSearchEntries) throw new Error("Search response exceeds entry limit");
+            const cards = items.map(resultCard).filter(Boolean);
+            results.append(...cards);
+            status.textContent = cards.length
+              ? `${cards.length} result${cards.length === 1 ? "" : "s"} for “${query}”`
+              : `No results found for “${query}”`;
+          } catch (error) {
+            status.textContent = "Search is temporarily unavailable. Please try again.";
+            console.error(error);
+          }
+        });
+
+        const initialArticle = new URL(window.location.href).searchParams.get("article");
+        if (canonicalContentURL(initialArticle)) {
+          openReader(initialArticle, "Offline article", { updateHistory: false });
+        }
+      })();
+    </script>
+  </body>
+</html>

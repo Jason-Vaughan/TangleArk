@@ -274,7 +274,7 @@ def test_manager_service_uses_loopback_and_only_required_write_paths(tmp_path: P
     assert f"ReadWritePaths={archive} {staging} {status}" in content
     assert "/run/sudo" not in content
     assert "NoNewPrivileges=true" in content
-    assert "CapabilityBoundingSet=\n" in content
+    assert "CapabilityBoundingSet=" not in content
     assert "RestrictSUIDSGID=true" in content
     assert "ProtectSystem=strict" in content
     assert service.stat().st_mode & 0o777 == 0o600
@@ -289,7 +289,9 @@ def test_manager_service_uses_loopback_and_only_required_write_paths(tmp_path: P
         user_config_root=tmp_path / "operator compose config",
         python_executable=tmp_path / "venv with spaces" / "python",
     )
-    assert "NoNewPrivileges=true" in operator_compose_service.read_text(encoding="utf-8")
+    operator_compose_content = operator_compose_service.read_text(encoding="utf-8")
+    assert "NoNewPrivileges=true" in operator_compose_content
+    assert "CapabilityBoundingSet=" not in operator_compose_content
 
     (deploy / ".env").write_text(
         "TANGLEARK_MANAGER_TOKEN=secret\n"

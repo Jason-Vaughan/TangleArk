@@ -224,8 +224,11 @@ installed snapshots, invokes the existing verified acquisition path, can take a 
 roll back to an older installed snapshot, and moves removals to recoverable local trash. Mutations
 require both bearer authentication and a matching manager origin/CSRF header; the manager refuses
 non-loopback binding. The default unit grants writes only to the configured archive, staging, and
-status directories, has an empty capability bounding set, forbids set-ID transitions, and restarts
-after recoverable failures.
+status directories, runs as the unprivileged user with `NoNewPrivileges`, prevents creation of new
+set-ID files, and restarts after recoverable failures. It omits systemd capability directives
+because applying them in a user service depends on unprivileged user namespaces and can prevent
+the service from starting; `NoNewPrivileges` prevents the process from gaining capabilities or
+other privileges through `execve`.
 
 If the manager service account cannot access Docker directly, set the exact no-shell command
 `TANGLEARK_MANAGER_RELOAD_COMMAND="sudo -n /usr/bin/docker compose restart --no-deps kiwix"`.

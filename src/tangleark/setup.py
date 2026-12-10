@@ -240,7 +240,9 @@ def install_manager_service(
     uses_sudo = Path(manager_command[0]).name == "sudo"
     no_new_privileges = "false" if uses_sudo else "true"
     restrict_suid_sgid = "false" if uses_sudo else "true"
-    capability_bounding_set = "CAP_DAC_OVERRIDE CAP_SETGID CAP_SETUID" if uses_sudo else ""
+    capability_line = (
+        "CapabilityBoundingSet=CAP_DAC_OVERRIDE CAP_SETGID CAP_SETUID\n" if uses_sudo else ""
+    )
     arguments = [
         str(python),
         "-m",
@@ -289,8 +291,7 @@ PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=read-only
 ReadWritePaths={writable}
-CapabilityBoundingSet={capability_bounding_set}
-RestrictSUIDSGID={restrict_suid_sgid}
+{capability_line}RestrictSUIDSGID={restrict_suid_sgid}
 LockPersonality=true
 
 [Install]

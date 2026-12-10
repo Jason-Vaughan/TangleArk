@@ -4,9 +4,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import hmac
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -19,11 +21,17 @@ from datetime import UTC, datetime
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
-from tangleark.fetch import AcquisitionCancelled, AcquisitionError, acquire_collection
+from tangleark.fetch import (
+    AcquisitionCancelled,
+    AcquisitionError,
+    acquire_collection,
+    promote_archive,
+    validate_with_zimcheck,
+)
 from tangleark.library import (
     LibraryError,
     activate_snapshot,
@@ -33,12 +41,15 @@ from tangleark.library import (
     move_to_trash,
     mutation_lease,
 )
-from tangleark.registry import RegistryError
+from tangleark.registry import RegistryError, load_and_validate_registry
+from tangleark.storage import StorageBudgetError, enforce_storage_budget
 
 _MAX_KIWIX_CATALOG_BYTES = 1_048_576
 _MAX_KIWIX_CATALOG_ENTRIES = 2_048
 _CHILD_ENV_KEYS = ("PATH", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR")
 _FORBIDDEN_XML_MARKERS = ("<!DOCTYPE", "<!ENTITY")
+_VERSION = re.compile(r"^[0-9]{4}-(?:0[1-9]|1[0-2])$")
+_UPLOAD_CHUNK_BYTES = 1024 * 1024
 
 
 class ManagerError(RuntimeError):
@@ -190,6 +201,138 @@ class ManagerState:
                 self._finish("failed", f"promoted but activation failed: {error}")
             else:
                 self._finish("succeeded", "verified, promoted, and activated")
+
+    def import_upload(
+        self,
+        collection_id: str,
+        version: str,
+        filename: str,
+        stream: BinaryIO,
+        size_bytes: int,
+    ) -> None:
+        """Stream, validate, promote, and activate one operator-supplied ZIM."""
+        registry = load_and_validate_registry(self.config.registry_path)
+        collection = next(
+            (item for item in registry["collections"] if item["id"] == collection_id), None
+        )
+        if collection is None or not collection["enabled"]:
+            raise ManagerError("the selected library is not enabled in the registry")
+        if not _VERSION.fullmatch(version):
+            raise ManagerError("archive version must use YYYY-MM")
+        expected_filename = f"{collection_id}_{version}.zim"
+        if filename != expected_filename:
+            raise ManagerError(f"archive filename must be {expected_filename}")
+        if size_bytes < 1 or size_bytes > self.config.budget_bytes:
+            raise ManagerError("archive size is outside the configured storage budget")
+
+        with self.lock:
+            if self.operation.state == "running":
+                raise ManagerError("another library mutation is already running")
+            self._audit(
+                "library_import_requested",
+                collection_id=collection_id,
+                version=version,
+                size_bytes=size_bytes,
+            )
+            self.operation = Operation(
+                state="running",
+                action="import",
+                collection_id=collection_id,
+                detail="receiving local archive",
+                started_at=datetime.now(UTC).isoformat(),
+            )
+            self._publish_operation()
+
+        self.config.archive_root.mkdir(parents=True, exist_ok=True)
+        self.config.staging_root.mkdir(parents=True, exist_ok=True)
+        part_path = self.config.staging_root / f".{filename}.upload.part"
+        try:
+            if part_path.exists() or part_path.is_symlink():
+                raise ManagerError("a prior local import is still staged; remove it before retrying")
+            enforce_storage_budget(
+                self.config.archive_root,
+                self.config.staging_root,
+                incoming_bytes=size_bytes,
+                already_staged_bytes=0,
+                overhead_bytes=size_bytes + 16_777_216,
+                budget_bytes=self.config.budget_bytes,
+            )
+            digest = hashlib.sha256()
+            received = 0
+            with part_path.open("xb") as output:
+                while received < size_bytes:
+                    chunk = stream.read(min(_UPLOAD_CHUNK_BYTES, size_bytes - received))
+                    if not chunk:
+                        raise ManagerError("local archive upload ended before Content-Length")
+                    output.write(chunk)
+                    digest.update(chunk)
+                    received += len(chunk)
+                output.flush()
+                os.fsync(output.fileno())
+            self.operation.detail = "validating local archive"
+            self._publish_operation()
+            validation = validate_with_zimcheck(
+                part_path, executable=self.config.zimcheck_executable
+            )
+            acquired_at = datetime.now(UTC).isoformat()
+            report_bytes = validation.report_json.encode("utf-8")
+            manifest = {
+                "schema_version": 1,
+                "collection_id": collection_id,
+                "version": version,
+                "filename": filename,
+                "source_url": "local-upload",
+                "checksum_url": None,
+                "sha256": digest.hexdigest(),
+                "size_bytes": size_bytes,
+                "zimcheck_version": validation.version,
+                "zimcheck": {
+                    "policy": "tangleark-official-zim-v1",
+                    "hard_gate_passed": True,
+                    "all_checks_status": validation.all_checks_status,
+                    "checks": list(validation.checks),
+                    "content_warnings": {
+                        "url_internal_entries": validation.internal_link_entries,
+                        "url_internal_links": validation.internal_links,
+                        "url_internal_articles": validation.internal_link_articles,
+                        "redundant_entries": validation.redundant_entries,
+                    },
+                    "report_filename": "zimcheck-report.json",
+                    "report_sha256": hashlib.sha256(report_bytes).hexdigest(),
+                },
+                "acquired_at": acquired_at,
+                "integrity_note": (
+                    "This local upload was structurally validated and digest-bound during "
+                    "ingest; no publisher checksum was supplied."
+                ),
+            }
+            self.operation.detail = "promoting local archive"
+            self._publish_operation()
+            promote_archive(
+                part_path,
+                archive_root=self.config.archive_root,
+                collection_id=collection_id,
+                version=version,
+                filename=filename,
+                manifest=manifest,
+                validation_report=validation.report_json,
+                expected_size=size_bytes,
+                expected_digest=digest.hexdigest(),
+            )
+            self._activate(collection_id, version)
+        except (AcquisitionError, LibraryError, ManagerError, OSError, StorageBudgetError) as error:
+            part_path.unlink(missing_ok=True)
+            self._finish("failed", str(error))
+            raise ManagerError(str(error)) from error
+        else:
+            self._audit(
+                "library_import_succeeded",
+                collection_id=collection_id,
+                version=version,
+                size_bytes=size_bytes,
+                sha256=digest.hexdigest(),
+            )
+            self._finish("succeeded", "local archive validated, promoted, and activated")
 
     def set_active(self, collection_id: str, version: str, *, active: bool) -> None:
         """Activate/roll back or take one collection offline under the shared mutation lease."""
@@ -542,8 +685,20 @@ def _handler(state: ManagerState) -> type[BaseHTTPRequestHandler]:
                 self._json(HTTPStatus.FORBIDDEN, {"error": "authentication or origin rejected"})
                 return
             try:
-                payload = self._read_json()
                 path = urlsplit(self.path).path
+                if path == "/api/libraries/import":
+                    length = self._content_length()
+                    state.import_upload(
+                        self.headers.get("X-TangleArk-Collection", ""),
+                        self.headers.get("X-TangleArk-Version", ""),
+                        self.headers.get("X-TangleArk-Filename", ""),
+                        self.rfile,
+                        length,
+                    )
+                    self._json(HTTPStatus.CREATED, {"ok": True})
+                    return
+
+                payload = self._read_json()
                 if path == "/api/libraries/install":
                     state.start_fetch(_required(payload, "collection_id"))
                     self._json(HTTPStatus.ACCEPTED, {"operation": asdict(state.operation)})
@@ -569,6 +724,18 @@ def _handler(state: ManagerState) -> type[BaseHTTPRequestHandler]:
                     self._json(HTTPStatus.NOT_FOUND, {"error": "not found"})
             except (ManagerError, LibraryError, RegistryError, ValueError) as error:
                 self._json(HTTPStatus.BAD_REQUEST, {"error": str(error)})
+
+        def _content_length(self) -> int:
+            values = self.headers.get_all("Content-Length", failobj=[])
+            if len(values) != 1:
+                raise ManagerError("one Content-Length header is required")
+            try:
+                length = int(values[0])
+            except ValueError as error:
+                raise ManagerError("invalid content length") from error
+            if length < 1:
+                raise ManagerError("uploaded archive must not be empty")
+            return length
 
         def _authenticated(self) -> bool:
             supplied = self.headers.get("Authorization", "").removeprefix("Bearer ")
@@ -651,7 +818,7 @@ def _required(payload: dict[str, Any], field: str) -> str:
 
 
 def _publish_browser_manager_config(config: ManagerConfig) -> None:
-    """Publish only manager availability; coordinates remain on the privileged origin."""
+    """Publish a credential-free settings link when the operator explicitly configured one."""
     manager_url = config.browser_manager_url
     if manager_url is not None:
         parsed = urlsplit(manager_url)
@@ -678,7 +845,11 @@ def _publish_browser_manager_config(config: ManagerConfig) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_suffix(".json.tmp")
     temporary.write_text(
-        json.dumps({"schema": 1, "available": manager_url is not None}, sort_keys=True) + "\n",
+        json.dumps(
+            {"schema": 2, "available": manager_url is not None, "url": manager_url},
+            sort_keys=True,
+        )
+        + "\n",
         encoding="utf-8",
     )
     os.chmod(temporary, 0o644)
@@ -766,18 +937,25 @@ def _fsync_directory(path: Path) -> None:
 _MANAGER_HTML = """<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>TangleArk Manager</title><link rel="stylesheet" href="/manager.css">
+<title>TangleArk Settings</title><link rel="stylesheet" href="/manager.css">
 <script src="/manager.js" defer></script></head><body>
-<header><p class="eyebrow">TangleArk</p><h1>Library Manager</h1>
-<p>Install, activate, and roll back local knowledge packs.</p></header>
+<header><p class="eyebrow">TangleArk</p><h1>Settings</h1>
+<p>Manage the Wikipedia library stored on this TangleArk.</p></header>
 <main>
-<section class="card connect"><label for="token">Manager token</label>
-<input id="token" type="password" autocomplete="current-password">
-<button id="connect" type="button">Connect</button></section>
-<section class="card"><div class="section-title"><h2>Libraries</h2>
-<button id="check-updates" class="secondary" type="button">Check for updates</button>
+<section class="card connect"><div><label for="token">Settings access code</label>
+<p class="meta">This code protects library changes from other devices on your network.</p></div>
+<input id="token" type="password" autocomplete="current-password" placeholder="Paste access code">
+<button id="connect" type="button">Unlock settings</button></section>
+<section class="card"><div class="section-title"><div><h2>Wikipedia library</h2>
+<p class="meta">Check online and download an update, or import a local archive file.</p></div>
+<button id="check-updates" class="secondary" type="button">Check online</button>
 <button id="cancel" class="secondary" type="button" hidden>Cancel download</button></div>
 <div id="operation" class="notice">Connect to view local status.</div>
+<div class="import-box"><div><h3>Import from this computer</h3>
+<p class="meta">Choose a <code>collection_YYYY-MM.zim</code> file. TangleArk validates it fully before activation.</p></div>
+<input id="import-file" type="file" accept=".zim,application/x-zim">
+<button id="import" class="secondary" type="button">Upload and install</button>
+<progress id="import-progress" max="100" value="0" hidden></progress></div>
 <div id="libraries"></div></section>
 </main></body></html>"""
 
@@ -789,7 +967,9 @@ background:var(--bg);color:var(--ink)}header{margin-bottom:28px}.eyebrow{color:v
 font-weight:800;letter-spacing:.12em;text-transform:uppercase}h1{font-size:clamp(2rem,6vw,4rem);
 margin:.1em 0}h2,h3{margin-top:0}.card,.library{background:var(--panel);border:1px solid var(--line);
 padding:20px;border-radius:14px;margin:14px 0}.library{background:#111a16}.row,.connect,.section-title,
-.snapshot{display:flex;gap:10px;align-items:center;flex-wrap:wrap}.section-title{justify-content:space-between}
+.snapshot,.import-box{display:flex;gap:10px;align-items:center;flex-wrap:wrap}.section-title{justify-content:space-between}
+.import-box{margin:18px 0;padding:16px;border:1px solid var(--line);border-radius:12px}.import-box div{flex:1 1 320px}
+.import-box h3,.import-box p{margin:.2rem 0}.import-box progress{width:100%;accent-color:var(--accent)}
 label{color:var(--muted)}button,input{font:inherit;padding:10px 12px;border-radius:8px}
 button{background:var(--accent);color:#07110b;border:0;font-weight:750;cursor:pointer}
 button.secondary{background:transparent;color:var(--ink);border:1px solid var(--line)}button.danger{color:var(--danger)}
@@ -803,7 +983,7 @@ _MANAGER_JS = r"""
 'use strict';
 const byId=(id)=>document.getElementById(id);
 const token=byId('token'),libraries=byId('libraries'),operation=byId('operation');
-const cancel=byId('cancel');
+const cancel=byId('cancel'),importFile=byId('import-file'),importProgress=byId('import-progress');
 const headers=()=>({'Authorization':'Bearer '+token.value,
   'X-TangleArk-CSRF':token.value,'Content-Type':'application/json'});
 async function api(path,options={}){options.headers=headers();const response=await fetch(path,options);
@@ -848,6 +1028,25 @@ async function refresh(){try{const [catalog,status]=await Promise.all([api('/api
   renderLibraries(catalog.libraries,status);renderStatus(status)}catch(error){operation.textContent=error.message}}
 byId('connect').addEventListener('click',refresh);
 byId('check-updates').addEventListener('click',refresh);
+byId('import').addEventListener('click',()=>{const file=importFile.files[0];
+  if(!file){operation.textContent='Choose a .zim file first.';return}
+  const match=file.name.match(/^(.+)_(\d{4}-(?:0[1-9]|1[0-2]))\.zim$/);
+  if(!match){operation.textContent='Filename must end in _YYYY-MM.zim.';return}
+  if(!token.value){operation.textContent='Unlock settings before importing.';return}
+  const request=new XMLHttpRequest();request.open('POST','/api/libraries/import');
+  request.setRequestHeader('Authorization','Bearer '+token.value);
+  request.setRequestHeader('X-TangleArk-CSRF',token.value);
+  request.setRequestHeader('X-TangleArk-Collection',match[1]);
+  request.setRequestHeader('X-TangleArk-Version',match[2]);
+  request.setRequestHeader('X-TangleArk-Filename',file.name);
+  importProgress.hidden=false;importProgress.value=0;operation.textContent='Uploading local archive…';
+  request.upload.addEventListener('progress',(event)=>{if(event.lengthComputable){
+    importProgress.value=Math.round(event.loaded/event.total*100);operation.textContent=`Uploading local archive — ${importProgress.value}%`}});
+  request.addEventListener('load',async()=>{let body={};try{body=JSON.parse(request.responseText)}catch(_error){}
+    if(request.status>=200&&request.status<300){operation.textContent='Upload validated and installed.';importFile.value='';await refresh()}
+    else operation.textContent=body.error||`Import failed (HTTP ${request.status})`});
+  request.addEventListener('error',()=>{operation.textContent='Upload connection failed.'});
+  request.addEventListener('loadend',()=>{importProgress.hidden=true});request.send(file)});
 cancel.addEventListener('click',async()=>{try{await api('/api/libraries/cancel',{method:'POST',body:'{}'});await refresh()}
   catch(error){operation.textContent=error.message}});
 window.setInterval(()=>{if(token.value)refresh()},2000);

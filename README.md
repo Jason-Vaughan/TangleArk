@@ -216,9 +216,13 @@ systemctl --user status tangleark-manager.service
 systemctl --user restart tangleark-manager.service
 ```
 
-Open `http://127.0.0.1:8081/` and enter the generated manager token. The manager lists offered and
-installed snapshots, invokes the existing verified acquisition path, can take a snapshot offline,
-roll back to an older installed snapshot, and moves removals to recoverable local trash. Mutations
+Open `http://127.0.0.1:8081/` and enter the settings access code generated during setup. The code
+prevents other network users from changing the installed library. The settings screen lists offered
+and installed snapshots, can download through the verified acquisition path or import a local
+`collection_YYYY-MM.zim` file, can take a snapshot offline, roll back to an older installed snapshot,
+and moves removals to recoverable local trash. Local imports are streamed to staging, digest-bound,
+fully checked with the pinned `zimcheck`, atomically promoted, and activated only after validation;
+unlike online acquisition, they do not include a separately obtained publisher checksum. Mutations
 require both bearer authentication and a matching manager origin/CSRF header; the manager refuses
 non-loopback binding. The default unit grants writes only to the configured archive, staging, and
 status directories, has an empty capability bounding set, forbids set-ID transitions, and restarts
@@ -235,10 +239,11 @@ or sudo access merely for convenience. Operator-run setup and tagged upgrades ha
 `TANGLEARK_COMPOSE_COMMAND`/`--compose-command` prefix when a host requires it; those broader
 deployment commands require their own explicit privilege policy.
 
-The archive browser does not guess a manager address. Its update links stay disabled unless
+The archive browser does not guess a manager address. Its settings gear stays hidden unless
 `TANGLEARK_BROWSER_MANAGER_URL` names a validated credential-free HTTPS origin (or a local loopback
 HTTP origin) and `TANGLEARK_MANAGER_ORIGIN` names that same exact origin for Origin/CSRF checks.
-Publishing the URL does not expose the bearer token and does not create an ingress route; any
+The public status projection contains only that operator-approved URL and availability flag;
+publishing it does not expose the access code or create an ingress route. Any
 retained proxy remains a separately approved deployment concern.
 
 The current product registry offers the English Wikipedia pack only. **Check for updates** makes a

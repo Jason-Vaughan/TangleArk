@@ -78,7 +78,7 @@ Direct Kiwix content URLs intentionally continue to return the original archive 
 shell.
 
 The header reads Kiwix's local OPDS catalog and displays the selected library plus a compact
-`Ready · Mon YYYY` snapshot status. The later download or deployment time is deliberately not
+`Offline · Wikipedia · Mon YYYY` snapshot status. The later download or deployment time is deliberately not
 presented as content freshness. Before a versioned archive is promoted, the status identifies a
 local fixture without implying a production snapshot is installed.
 

@@ -145,8 +145,8 @@ def test_canonical_content_url_rejects_path_and_origin_escapes() -> None:
 def test_public_status_parsers_accept_only_the_locked_shapes() -> None:
     """Fail closed on private, extra, malformed or legacy status fields."""
     manager_vectors = [
-        {"schema": 1, "available": True},
-        {"schema": 1, "available": False},
+        {"schema": 2, "available": True, "url": "https://manager.example/"},
+        {"schema": 2, "available": False, "url": None},
         {"schema": 1, "available": True, "manager_url": "private"},
         {"schema": 1, "available": 1},
         {"schema": 2, "available": True},
@@ -173,8 +173,8 @@ def test_public_status_parsers_accept_only_the_locked_shapes() -> None:
     """
     assert _run_node(source) == {
         "managers": [
-            {"schema": 1, "available": True},
-            {"schema": 1, "available": False},
+            {"schema": 2, "available": True, "url": "https://manager.example/"},
+            {"schema": 2, "available": False, "url": None},
             None,
             None,
             None,

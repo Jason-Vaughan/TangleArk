@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import os
 import threading
 from dataclasses import replace
 from http.server import ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
@@ -57,8 +59,11 @@ def test_browser_manager_config_requires_an_explicit_matching_secure_origin(tmp_
     _publish_browser_manager_config(config)
 
     published = json.loads(config.status_path.with_name("manager.json").read_text(encoding="utf-8"))
-    assert published == {"schema": 1, "available": True}
-    assert "manager.example.com" not in config.status_path.with_name("manager.json").read_text()
+    assert published == {
+        "schema": 2,
+        "available": True,
+        "url": "https://manager.example.com/",
+    }
 
     with pytest.raises(ManagerError, match="credential-free HTTPS origin"):
         _publish_browser_manager_config(
@@ -70,14 +75,15 @@ def test_browser_manager_config_requires_an_explicit_matching_secure_origin(tmp_
         )
 
 
-def test_public_manager_status_exposes_only_unavailable_boolean(tmp_path: Path) -> None:
+def test_public_manager_status_exposes_no_url_when_unavailable(tmp_path: Path) -> None:
     config = _manager_config(tmp_path)
 
     _publish_browser_manager_config(config)
 
     assert json.loads(config.status_path.with_name("manager.json").read_text()) == {
-        "schema": 1,
+        "schema": 2,
         "available": False,
+        "url": None,
     }
 
 
@@ -621,6 +627,74 @@ def test_manager_install_promotes_and_activates_verified_result(
     audit = state.config.audit_path.read_text(encoding="utf-8")
     assert '"event": "library_install_requested"' in audit
     assert '"event": "library_install_succeeded"' in audit
+
+
+def test_manager_import_streams_validates_promotes_and_activates_local_zim(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state = _state(tmp_path, lambda: b"")
+    payload = b"local-zim-bytes"
+    promoted: dict[str, object] = {}
+    validation = SimpleNamespace(
+        version="3.8.0",
+        report_json='{"status":"PASS"}\n',
+        all_checks_status="PASS",
+        checks=("checksum",),
+        internal_link_entries=0,
+        internal_links=0,
+        internal_link_articles=0,
+        redundant_entries=0,
+    )
+
+    monkeypatch.setattr(
+        manager_module, "validate_with_zimcheck", lambda *args, **kwargs: validation
+    )
+    monkeypatch.setattr(manager_module, "enforce_storage_budget", lambda *args, **kwargs: None)
+
+    def promote(part_path: Path, **kwargs) -> tuple[Path, Path]:
+        promoted.update(kwargs)
+        assert part_path.read_bytes() == payload
+        return tmp_path / "archive.zim", tmp_path / "manifest.json"
+
+    monkeypatch.setattr(manager_module, "promote_archive", promote)
+    monkeypatch.setattr(state, "_activate", lambda collection_id, version: None)
+
+    state.import_upload(
+        "wikipedia_en_all_maxi",
+        "2026-11",
+        "wikipedia_en_all_maxi_2026-11.zim",
+        io.BytesIO(payload),
+        len(payload),
+    )
+
+    assert state.operation.state == "succeeded"
+    assert promoted["expected_digest"] == hashlib.sha256(payload).hexdigest()
+    manifest = promoted["manifest"]
+    assert isinstance(manifest, dict)
+    assert manifest["source_url"] == "local-upload"
+    assert manifest["checksum_url"] is None
+    audit = state.config.audit_path.read_text(encoding="utf-8")
+    assert '"event": "library_import_requested"' in audit
+    assert '"event": "library_import_succeeded"' in audit
+
+
+def test_manager_import_rejects_truncated_upload_and_removes_staging(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state = _state(tmp_path, lambda: b"")
+    monkeypatch.setattr(manager_module, "enforce_storage_budget", lambda *args, **kwargs: None)
+
+    with pytest.raises(ManagerError, match="ended before Content-Length"):
+        state.import_upload(
+            "wikipedia_en_all_maxi",
+            "2026-11",
+            "wikipedia_en_all_maxi_2026-11.zim",
+            io.BytesIO(b"short"),
+            10,
+        )
+
+    assert state.operation.state == "failed"
+    assert not list(state.config.staging_root.glob("*.part"))
 
 
 @pytest.mark.parametrize(

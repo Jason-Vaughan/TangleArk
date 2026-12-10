@@ -138,6 +138,10 @@
         gap: 12px;
       }
 
+      .topbar-status[hidden] {
+        display: none;
+      }
+
       .library-menu {
         position: relative;
       }
@@ -230,8 +234,8 @@
       }
 
       .archive-pill:hover {
-        background: var(--surface-strong);
-        color: var(--text);
+        background: var(--surface);
+        color: var(--muted);
       }
 
       .archive-pill::before {
@@ -259,15 +263,17 @@
       }
 
       .manager-link {
+        width: 42px;
         min-height: 42px;
         display: inline-flex;
         align-items: center;
-        padding: 8px 13px;
+        justify-content: center;
+        padding: 8px;
         border: 1px solid var(--border);
         border-radius: 999px;
         background: var(--surface);
         color: var(--text);
-        font-size: 0.86rem;
+        font-size: 1.18rem;
         font-weight: 650;
         text-decoration: none;
       }
@@ -302,10 +308,10 @@
       }
 
       h1 {
-        max-width: 760px;
+        max-width: 680px;
         margin: 0 auto 16px;
         font-family: Georgia, "Times New Roman", serif;
-        font-size: clamp(2.5rem, 6vw, 4.4rem);
+        font-size: clamp(2.15rem, 4.5vw, 3.35rem);
         font-weight: 650;
         letter-spacing: -0.045em;
         line-height: 0.98;
@@ -623,7 +629,7 @@
       <nav class="topbar" aria-label="Primary navigation">
         <a class="brand" href="/" aria-label="TangleArk home">
           <span class="brand-mark">TangleArk</span>
-          <span class="brand-library" id="brand-library">Libraries</span>
+          <span class="brand-library" id="brand-library">Wikipedia</span>
         </a>
         <div class="topbar-status">
           <details class="library-menu" id="library-menu">
@@ -636,7 +642,8 @@
                 title="Reading the local archive catalog">
             Checking archive…
           </span>
-          <span class="manager-link" id="manager-link" hidden>Manager available locally</span>
+          <a class="manager-link" id="manager-link" href="#" aria-label="Open settings"
+             title="Settings" hidden>⚙</a>
           <button class="theme-toggle" id="theme-toggle" type="button" aria-label="Change color theme">
             Theme: System
           </button>
@@ -644,8 +651,7 @@
       </nav>
 
       <section class="hero" id="hero" aria-labelledby="page-title">
-        <p class="eyebrow">Offline library</p>
-        <h1 id="page-title">Search Wikipedia.</h1>
+        <h1 id="page-title">Search Wikipedia</h1>
         <p class="subtitle" id="library-summary">Millions of articles, available offline.</p>
 
         <section class="update-panel" id="update-panel" aria-live="polite" hidden>
@@ -791,9 +797,24 @@
         }
 
         function managerStatus(value) {
-          if (!exactObject(value, ["schema", "available"])) return null;
-          if (value.schema !== 1 || typeof value.available !== "boolean") return null;
-          return { schema: 1, available: value.available };
+          if (!exactObject(value, ["schema", "available", "url"])) return null;
+          if (value.schema !== 2 || typeof value.available !== "boolean") return null;
+          if (value.url !== null && typeof value.url !== "string") return null;
+          if (value.available !== Boolean(value.url)) return null;
+          if (value.url) {
+            let url;
+            try {
+              url = new URL(value.url);
+            } catch (_error) {
+              return null;
+            }
+            const secure = url.protocol === "https:";
+            const loopback = url.protocol === "http:"
+              && ["127.0.0.1", "[::1]", "localhost"].includes(url.hostname);
+            if ((!secure && !loopback) || url.username || url.password
+                || url.pathname !== "/" || url.search || url.hash) return null;
+          }
+          return { schema: 2, available: value.available, url: value.url };
         }
 
         function updateStatus(value) {
@@ -850,6 +871,7 @@
             const payload = managerStatus(await response.json());
             if (!payload) return;
             managerAvailable = payload.available;
+            if (payload.url) managerLink.href = payload.url;
             managerLink.hidden = !managerAvailable;
           } catch (_error) {
             // A missing or invalid public projection must not expose manager coordinates.
@@ -942,7 +964,7 @@
           });
           brandLibrary.textContent = library.title;
           document.title = `TangleArk ${library.title}`;
-          pageTitle.textContent = `Search ${library.title}.`;
+          pageTitle.textContent = `Search ${library.title}`;
           input.placeholder = `Search ${libraryLabel(library)}`;
           searchLabel.textContent = `Search ${libraryLabel(library)}`;
           const count = Number.isFinite(library.articleCount) && library.articleCount > 0
@@ -951,12 +973,12 @@
           librarySummary.textContent = `${count}, available offline.`;
           if (library.version) {
             const snapshot = readableMonth(library.version[1], library.version[2]);
-            archiveStatus.textContent = `Ready · ${snapshot}`;
-            archiveStatus.title = `${managerAvailable ? "Manager available locally. " : ""}${libraryLabel(library)} installed snapshot ${library.version[1]}-${library.version[2]}. Local integrity checks do not authenticate the publisher.`;
+            archiveStatus.textContent = `Offline · ${library.title} · ${snapshot}`;
+            archiveStatus.title = `${libraryLabel(library)} offline snapshot version ${library.version[1]}-${library.version[2]}. Local integrity checks do not authenticate the publisher.`;
             archiveStatus.setAttribute("aria-label", archiveStatus.title);
           } else {
-            archiveStatus.textContent = "Ready · Local";
-            archiveStatus.title = `${managerAvailable ? "Manager available locally. " : ""}${libraryLabel(library)} is installed locally. Local integrity checks do not authenticate the publisher.`;
+            archiveStatus.textContent = `Offline · ${library.title} · Local`;
+            archiveStatus.title = `${libraryLabel(library)} is installed locally. Local integrity checks do not authenticate the publisher.`;
             archiveStatus.setAttribute("aria-label", archiveStatus.title);
           }
           try {
@@ -984,6 +1006,12 @@
               .sort((left, right) => libraryLabel(left).localeCompare(libraryLabel(right)));
             if (!libraries.length) throw new Error("No installed library is available");
 
+            const realLibraries = libraries.filter((library) =>
+              !library.bookId.toLowerCase().includes("fixture")
+              && !library.title.toLowerCase().includes("fixture")
+            );
+            if (realLibraries.length) libraries = realLibraries;
+
             libraryPicker.replaceChildren(...libraries.map((library) => {
               const button = document.createElement("button");
               button.type = "button";
@@ -992,6 +1020,7 @@
               button.textContent = libraryLabel(library);
               return button;
             }));
+            libraryMenu.hidden = libraries.length < 2;
             const preferred = libraries.find((library) => library.bookId === storedLibrary())
               || libraries.find((library) => library.bookId.startsWith("wikipedia_en_all_maxi_"))
               || libraries[0];

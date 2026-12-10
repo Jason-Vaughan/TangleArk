@@ -4,6 +4,16 @@ All notable changes to this project are documented here. Format: [Keep a Changel
 
 ## [Unreleased]
 
+### Added
+- Let a fresh operator create and confirm a Settings password in the local UI, migrate an existing
+  Settings access code without exposing it, and perform an audited host-local password reset
+  without recovery codes.
+
+### Security
+- Store only a private salted scrypt verifier outside release slots and public status data; issue
+  bounded in-memory browser sessions with an independent CSRF value and no cookie, browser-storage,
+  or query-string credentials.
+
 ## [0.1.2] - 2026-12-10
 
 ### Added

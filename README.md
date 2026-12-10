@@ -66,7 +66,7 @@ The command checks Linux architecture, Docker Compose, systemd, the listener, av
 and the exact `zim-tools 3.8.0` validator; generates a mode-0600 `deploy/.env`; installs the tiny
 offline fixture on an empty host; pulls the digest-pinned images; waits for the stack to become
 healthy; and installs and health checks a hardened `tangleark-manager.service` user unit. It is
-idempotent and preserves the generated manager token. The browser is then at
+idempotent and preserves its private internal Settings secret. The browser is then at
 `http://localhost:8080/` and the authenticated manager is available only on
 `http://127.0.0.1:8081/`. If `zimcheck` is outside `PATH`, pass its absolute path with
 `--zimcheck`.
@@ -291,16 +291,31 @@ systemctl --user status tangleark-manager.service
 systemctl --user restart tangleark-manager.service
 ```
 
-Open `http://127.0.0.1:8081/` and enter the generated manager token. The manager lists offered and
-installed snapshots, invokes the existing verified acquisition path, can take a snapshot offline,
-roll back to an older installed snapshot, and moves removals to recoverable local trash. Mutations
-require both bearer authentication and a matching manager origin/CSRF header; the manager refuses
-non-loopback binding. The default unit grants writes only to the configured archive, staging, and
-status directories, runs as the unprivileged user with `NoNewPrivileges`, prevents creation of new
+Open `http://127.0.0.1:8081/`. On a fresh installation, Settings explains why changes are protected
+and asks you to create and confirm a password. Reading installed content never needs that password.
+An installation upgraded from v0.1.1 first asks for its Existing Settings access code and a new
+password; adopting the password does not expose or rewrite the preserved internal credential.
+The manager lists offered and installed snapshots, invokes the existing verified acquisition path,
+can take a snapshot offline, roll back to an older installed snapshot, and moves removals to
+recoverable local trash. Protected requests use an ephemeral browser-session credential and a
+separate CSRF value with an exact matching manager origin; neither is stored in cookies, browser
+storage, or URLs. The manager refuses non-loopback binding. The default unit grants writes only to
+the configured archive, staging, status, and private Settings-state directories, runs as the
+unprivileged user with `NoNewPrivileges`, prevents creation of new
 set-ID files, and restarts after recoverable failures. It omits systemd capability directives
 because applying them in a user service depends on unprivileged user namespaces and can prevent
 the service from starting; `NoNewPrivileges` prevents the process from gaining capabilities or
 other privileges through `execve`.
+
+There are no recovery codes. Someone with terminal authority on the host can require a new password
+and append an audit record without placing a password on the command line:
+
+```bash
+uv run tangleark manager reset-settings-password
+```
+
+Then open Settings locally and create the replacement password. Existing browser sessions stop
+working as soon as the credential-state revision changes.
 
 If the manager service account cannot access Docker directly, set the exact no-shell command
 `TANGLEARK_MANAGER_RELOAD_COMMAND="sudo -n /usr/bin/docker compose restart --no-deps kiwix"`.
@@ -316,7 +331,7 @@ deployment commands require their own explicit privilege policy.
 The archive browser does not guess a manager address. Its update links stay disabled unless
 `TANGLEARK_BROWSER_MANAGER_URL` names a validated credential-free HTTPS origin (or a local loopback
 HTTP origin) and `TANGLEARK_MANAGER_ORIGIN` names that same exact origin for Origin/CSRF checks.
-Publishing the URL does not expose the bearer token and does not create an ingress route; any
+Publishing the URL does not expose any Settings credential and does not create an ingress route; any
 retained proxy remains a separately approved deployment concern.
 
 The current product registry offers the English Wikipedia pack only. **Check for updates** makes a

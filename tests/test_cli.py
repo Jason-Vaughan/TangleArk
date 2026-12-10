@@ -25,6 +25,34 @@ def test_registry_validate_command_reports_failure(tmp_path: Path) -> None:
     assert main(["registry", "validate", str(registry_path)]) == 2
 
 
+def test_settings_password_reset_command_uses_explicit_host_paths(
+    tmp_path: Path, monkeypatch
+) -> None:
+    observed: dict[str, Path] = {}
+
+    def reset(auth_state: Path, audit_log: Path) -> None:
+        observed.update(auth_state=auth_state, audit_log=audit_log)
+
+    monkeypatch.setattr(cli_module, "reset_settings_password", reset)
+    auth_state = tmp_path / "private" / "settings-auth.json"
+    audit_log = tmp_path / "status" / "audit.jsonl"
+
+    assert (
+        main(
+            [
+                "manager",
+                "reset-settings-password",
+                "--auth-state",
+                str(auth_state),
+                "--audit-log",
+                str(audit_log),
+            ]
+        )
+        == 0
+    )
+    assert observed == {"auth_state": auth_state, "audit_log": audit_log}
+
+
 def test_archive_fetch_command_passes_configured_safety_paths(tmp_path: Path, monkeypatch) -> None:
     """The CLI forwards explicit budget, storage and validator configuration."""
     observed = {}

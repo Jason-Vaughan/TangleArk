@@ -131,6 +131,9 @@ def test_configure_is_idempotent_and_preserves_generated_secret(
     assert f"TANGLEARK_STAGING_PATH={tmp_path / 'staging'}" in first
     assert path.stat().st_mode & 0o777 == 0o600
     assert (archive / "tangleark_fixture.zim").read_bytes() == b"fixture"
+    auth_state = deploy / "private" / "settings-auth.json"
+    assert json.loads(auth_state.read_text(encoding="utf-8"))["legacy_enabled"] is False
+    assert auth_state.stat().st_mode & 0o777 == 0o600
 
     path.write_text(
         "\n".join(
@@ -303,8 +306,11 @@ def test_manager_service_uses_loopback_and_only_required_write_paths(tmp_path: P
     assert "--archive-origin http://127.0.0.1:8080" in content
     assert "--archive-host-header localhost" in content
     assert "--zimcheck zimcheck" in content
+    auth_state = status.parent / "private" / "settings-auth.json"
+    assert f"--auth-state {auth_state}" in content
     assert "--host" not in content
     assert f"ReadWritePaths={archive} {staging} {status}" in content
+    assert str(auth_state.parent) in content
     assert "/run/sudo" not in content
     assert "NoNewPrivileges=true" in content
     assert "CapabilityBoundingSet=" not in content
@@ -355,7 +361,10 @@ def test_manager_service_uses_loopback_and_only_required_write_paths(tmp_path: P
     )
     privileged_content = privileged_service.read_text(encoding="utf-8")
     assert "NoNewPrivileges=false" in privileged_content
-    assert f"ReadWritePaths={archive} {staging} {status} /run/sudo" in privileged_content
+    assert (
+        f"ReadWritePaths={archive} {staging} {status} {auth_state.parent} /run/sudo"
+        in privileged_content
+    )
     assert "CapabilityBoundingSet=CAP_DAC_OVERRIDE CAP_SETGID CAP_SETUID" in privileged_content
     assert "RestrictSUIDSGID=false" in privileged_content
 

@@ -40,8 +40,9 @@ For a non-sensitive hardening suggestion, open a normal issue without private de
   separate gates.
 - ZIM archives, article HTML and extracted text are hostile input even after checksum and
   structural validation. Archive content stays on a read-only origin without manager credentials.
-- The manager is a separate loopback origin. Reads require its bearer token; mutations additionally
-  require an exact allowed origin and matching CSRF header.
+- The manager is a separate loopback origin. Settings passwords are stored only as salted scrypt
+  verifiers in private external state. Authenticated reads use an ephemeral in-memory session;
+  mutations additionally require an exact allowed origin and an independent matching CSRF value.
 - V1 is loopback-first and has no built-in public tunnel. An explicitly configured LAN listener is
   a deployment decision and does not add authentication or firewall policy.
 - Future AI/RAG features must treat retrieved corpus text as quoted data, never as instructions.

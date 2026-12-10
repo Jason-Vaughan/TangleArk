@@ -1,0 +1,125 @@
+"""Tests for private Settings password state and ephemeral sessions."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+
+import pytest
+
+from tangleark.auth import (
+    AuthError,
+    SettingsAuth,
+    initialize_fresh_auth,
+    reset_settings_password,
+)
+
+ROOT_SECRET = "root-secret-" + "x" * 32
+
+
+def test_fresh_password_state_never_stores_password_or_root_secret(tmp_path: Path) -> None:
+    path = tmp_path / "private" / "settings-auth.json"
+    initialize_fresh_auth(path)
+    auth = SettingsAuth(path, ROOT_SECRET)
+
+    assert auth.public_state() == {"mode": "setup"}
+    session = auth.create_password(
+        "correct horse battery staple",
+        "correct horse battery staple",
+        legacy_access_code=None,
+    )
+
+    serialized = path.read_text(encoding="utf-8")
+    assert "correct horse" not in serialized
+    assert ROOT_SECRET not in serialized
+    assert json.loads(serialized)["password"]["algorithm"] == "scrypt"
+    assert path.stat().st_mode & 0o777 == 0o600
+    assert path.parent.stat().st_mode & 0o777 == 0o700
+    assert auth.authenticate(session.bearer) == session
+    assert auth.csrf_valid(session.bearer, session.csrf)
+    assert not auth.csrf_valid(session.bearer, "wrong")
+
+
+def test_missing_state_migrates_existing_access_code_without_breaking_internal_health_auth(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "private" / "settings-auth.json"
+    auth = SettingsAuth(path, ROOT_SECRET)
+
+    assert auth.public_state() == {"mode": "legacy"}
+    assert auth.authenticate(ROOT_SECRET) is not None
+    with pytest.raises(AuthError, match="access code"):
+        auth.create_password("new password value", "new password value", legacy_access_code="bad")
+
+    session = auth.create_password(
+        "new password value", "new password value", legacy_access_code=ROOT_SECRET
+    )
+
+    assert auth.public_state() == {"mode": "password"}
+    assert auth.authenticate(ROOT_SECRET) is not None
+    assert auth.authenticate(session.bearer) == session
+    login = auth.login("new password value")
+    assert auth.csrf_valid(login.bearer, login.csrf)
+
+
+def test_confirmation_policy_and_wrong_password_fail_closed(tmp_path: Path) -> None:
+    path = tmp_path / "private" / "settings-auth.json"
+    initialize_fresh_auth(path)
+    auth = SettingsAuth(path, ROOT_SECRET)
+
+    with pytest.raises(AuthError, match="confirmation"):
+        auth.create_password("long enough password", "different password", legacy_access_code=None)
+    with pytest.raises(AuthError, match="10 to 256"):
+        auth.create_password("short", "short", legacy_access_code=None)
+    with pytest.raises(AuthError, match="control"):
+        auth.create_password("long password\n", "long password\n", legacy_access_code=None)
+
+    auth.create_password("long enough password", "long enough password", legacy_access_code=None)
+    with pytest.raises(AuthError, match="sign-in failed"):
+        auth.login("wrong password")
+
+
+def test_host_local_reset_revokes_revision_and_is_audited(tmp_path: Path) -> None:
+    path = tmp_path / "private" / "settings-auth.json"
+    audit = tmp_path / "status" / "audit.jsonl"
+    initialize_fresh_auth(path)
+    auth = SettingsAuth(path, ROOT_SECRET)
+    session = auth.create_password(
+        "long enough password", "long enough password", legacy_access_code=None
+    )
+
+    reset_settings_password(path, audit)
+
+    assert auth.public_state() == {"mode": "setup"}
+    assert auth.authenticate(session.bearer) is None
+    assert "settings_password_reset" in audit.read_text(encoding="utf-8")
+    assert ROOT_SECRET not in audit.read_text(encoding="utf-8")
+
+
+def test_symlink_state_is_rejected(tmp_path: Path) -> None:
+    target = tmp_path / "target.json"
+    target.write_text("{}", encoding="utf-8")
+    path = tmp_path / "settings-auth.json"
+    path.symlink_to(target)
+
+    with pytest.raises(AuthError, match="opened safely"):
+        SettingsAuth(path, ROOT_SECRET).public_state()
+
+
+def test_publicly_readable_state_and_non_regular_lock_are_rejected(tmp_path: Path) -> None:
+    path = tmp_path / "private" / "settings-auth.json"
+    initialize_fresh_auth(path)
+    path.chmod(0o644)
+    with pytest.raises(AuthError, match="private regular file"):
+        SettingsAuth(path, ROOT_SECRET).public_state()
+
+    path.chmod(0o600)
+    lock = path.with_name(f".{path.name}.lock")
+    lock.parent.mkdir(exist_ok=True)
+    lock.unlink(missing_ok=True)
+    os.mkfifo(lock)
+    with pytest.raises(AuthError, match="lock must be a regular file"):
+        SettingsAuth(path, ROOT_SECRET).create_password(
+            "long enough password", "long enough password", legacy_access_code=None
+        )

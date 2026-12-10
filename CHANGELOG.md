@@ -4,6 +4,21 @@ All notable changes to this project are documented here. Format: [Keep a Changel
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-10
+
+### Added
+- Add authenticated automatic software updates with a default-On preference, explicit On/Off and
+  Check now controls, atomic activation, automatic failure rollback, and zero-egress Offline/ARK
+  import and rollback.
+- Publish an authenticated amd64/x86_64 offline-update bundle while retaining normal authenticated
+  online updates for arm64; track authenticated arm64 offline-update bundles as future work.
+- Promote shipped updater behavior into offline Help while keeping downloadable libraries, maps,
+  ARK mode guidance, and arm64 offline-update bundles clearly labeled as coming soon.
+
+### Security
+- Bind software-update discovery, download, import, activation, and rollback to authenticated
+  release evidence while keeping library acquisition a separate administrator action.
+
 ## [0.1.1] - 2026-12-10
 
 ### Added

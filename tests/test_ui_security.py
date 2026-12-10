@@ -87,12 +87,14 @@ def test_header_and_offline_help_keep_the_mvp_contract_local() -> None:
     assert "Coming soon" in INDEX
     assert "These are planned capabilities, not controls or features in this release." in INDEX
     for future_capability in (
-        "Library marketplace and additional libraries",
-        "Maps",
-        "ARK mode",
-        "Automatic software updates",
+        "Downloadable libraries",
+        "Maps and ARK mode",
+        "Authenticated arm64 offline-update bundles",
+        "GitHub issue #18",
     ):
         assert future_capability in INDEX
+    assert 'aria-label="Coming soon Help sections"' not in INDEX
+    assert '<a href="#help-software-updates">Software updates</a>' in INDEX
     assert "Offline snapshots may be incomplete, outdated, or inaccurate." in INDEX
     for risk in ("medical", "navigation", "emergency", "legal", "safety-critical"):
         assert risk in INDEX
@@ -152,16 +154,20 @@ def test_help_keyboard_focus_and_responsive_header_contracts() -> None:
 
 
 def test_automatic_software_update_help_is_truthful_and_has_no_fake_controls() -> None:
-    """Describe the planned policy without presenting it as shipped UI."""
+    """Describe the shipped policy without presenting fake Help-local controls."""
     section = INDEX.split('id="help-software-updates"', 1)[1].split("</section>", 1)[0]
-    assert "Coming soon:" in section
-    assert "not available in this release" in section
-    assert "will be <strong>On</strong> by default" in section
-    assert "<strong>Off</strong> in Settings" in section
+    assert "Coming soon:" not in section
+    assert "are <strong>On</strong> by default" in section
+    assert "<strong>On</strong> or <strong>Off</strong> in Settings" in section
     assert "<strong>Check now</strong>" in section
-    assert "only an authenticated release" in section
-    assert "restore the last working release" in section
+    assert "accepts only an authenticated release" in section
+    assert "installs the application atomically" in section
+    assert "automatically restores the last working release" in section
     assert "never download Wikipedia or another library" in section
+    assert "Online updates support both x86_64 and arm64" in section
+    assert "makes zero external requests" in section
+    assert "limited to amd64/x86_64" in section
+    assert "GitHub issue #18" in section
     assert "<button" not in section
     assert "<input" not in section
     assert "<select" not in section
@@ -538,6 +544,31 @@ def test_help_and_settings_link_behavior_in_a_real_browser() -> None:
       document.body.dataset.helpOpenHistory = String(
         history.length === shellHistoryLength && window.location.href === shellURL
       );
+      const helpRoutes = [
+        "help-start",
+        "help-content",
+        "help-safety",
+        "help-troubleshooting",
+        "help-support",
+        "help-software-updates"
+      ];
+      document.body.dataset.everyHelpSubmenu = String(helpRoutes.every((route) => {
+        const link = document.querySelector(`.help-nav a[href="#${route}"]`);
+        link.click();
+        const opened = (
+          document.activeElement.id === route
+          && !document.querySelector(`#${route}`).hidden
+          && !document.querySelector("#help-back").hidden
+          && history.length === shellHistoryLength
+          && window.location.href === shellURL
+        );
+        document.querySelector("#help-back").click();
+        return opened
+          && !document.querySelector("#help-home").hidden
+          && document.activeElement === link
+          && history.length === shellHistoryLength
+          && window.location.href === shellURL;
+      }));
       const helpDialog = document.querySelector("#help-dialog");
       const helpLastControl = document.querySelector(
         '.help-nav a[href="#help-software-updates"]'
@@ -724,6 +755,7 @@ def test_help_and_settings_link_behavior_in_a_real_browser() -> None:
     assert 'data-focus-open="help-title"' in completed.stdout
     assert 'data-help-landing="true"' in completed.stdout
     assert 'data-help-open-history="true"' in completed.stdout
+    assert 'data-every-help-submenu="true"' in completed.stdout
     assert 'data-help-tab-contained="true"' in completed.stdout
     assert 'data-help-shift-tab-contained="true"' in completed.stdout
     assert 'data-help-fits="true"' in completed.stdout
@@ -757,6 +789,7 @@ def test_help_deep_link_and_back_work_from_the_offline_local_shell() -> None:
       const initialHistoryLength = history.length;
       const initialURL = window.location.href;
       const postLoadRoute = new URL(window.location.href).searchParams.get("post-load");
+      const directRoute = window.location.hash.slice(1);
       if (postLoadRoute) {
         window.location.hash = `#${postLoadRoute}`;
         const changedHistoryLength = history.length;
@@ -776,7 +809,7 @@ def test_help_deep_link_and_back_work_from_the_offline_local_shell() -> None:
           );
           document.body.dataset.changedHelpFocused = document.activeElement.id;
           document.body.dataset.changedHelpOnly = String(
-            !document.querySelector("#help-content").hidden
+            !document.querySelector(`#${postLoadRoute}`).hidden
             && document.querySelector("#help-home").hidden
             && !document.querySelector("#help-back").hidden
           );
@@ -786,16 +819,17 @@ def test_help_deep_link_and_back_work_from_the_offline_local_shell() -> None:
           document.querySelector("#help-back").click();
           setTimeout(() => {
             document.body.dataset.changedHelpHome = String(
-              window.location.hash === "#help-content"
+              window.location.hash === `#${postLoadRoute}`
               && !document.querySelector("#help-home").hidden
-              && document.querySelector("#help-content").hidden
+              && document.querySelector(`#${postLoadRoute}`).hidden
             );
             document.body.dataset.changedHelpFocusRestored = String(
-              document.activeElement.matches('.help-nav a[href="#help-content"]')
+              document.activeElement.matches(`.help-nav a[href="#${postLoadRoute}"]`)
             );
             document.body.dataset.changedHelpBackHistoryStable = String(
               history.length === changedHistoryLength && window.location.href === changedURL
             );
+            if (postLoadRoute !== "help-content") return;
             window.location.hash = "#help-safety";
             const renavigateHistoryLength = history.length;
             const renavigateURL = window.location.href;
@@ -822,7 +856,7 @@ def test_help_deep_link_and_back_work_from_the_offline_local_shell() -> None:
             }, 50);
           }, 50);
         }, 50);
-      } else if (window.location.hash === "#help-unknown") {
+      } else if (directRoute === "help-unknown") {
         document.body.dataset.unknownHelpSafe = String(
           !document.querySelector("#help-dialog").open
           && document.querySelector("#help-back").hidden
@@ -833,19 +867,19 @@ def test_help_deep_link_and_back_work_from_the_offline_local_shell() -> None:
       document.body.dataset.deepHelpOpen = String(document.querySelector("#help-dialog").open);
       document.body.dataset.deepHelpFocused = document.activeElement.id;
       document.body.dataset.deepHelpOnly = String(
-        !document.querySelector("#help-safety").hidden
+        !document.querySelector(`#${directRoute}`).hidden
         && document.querySelector("#help-home").hidden
         && !document.querySelector("#help-back").hidden
       );
       document.querySelector("#help-back").click();
       setTimeout(() => {
         document.body.dataset.deepHelpHome = String(
-          window.location.hash === "#help-safety"
+          window.location.hash === `#${directRoute}`
           && !document.querySelector("#help-home").hidden
-          && document.querySelector("#help-safety").hidden
+          && document.querySelector(`#${directRoute}`).hidden
         );
         document.body.dataset.deepHelpFocusRestored = String(
-          document.activeElement.matches('.help-nav a[href="#help-safety"]')
+          document.activeElement.matches(`.help-nav a[href="#${directRoute}"]`)
         );
         document.body.dataset.deepHelpHistoryStable = String(
           history.length === initialHistoryLength && window.location.href === initialURL
@@ -916,29 +950,40 @@ def test_help_deep_link_and_back_work_from_the_offline_local_shell() -> None:
                 timeout=30,
             )
 
-    completed = run_target("#help-safety")
+    help_routes = (
+        "help-start",
+        "help-content",
+        "help-safety",
+        "help-troubleshooting",
+        "help-support",
+        "help-software-updates",
+    )
+    completed = {route: run_target(f"#{route}") for route in help_routes}
     unknown = run_target("#help-unknown")
-    changed = run_target("?post-load=help-content")
+    changed = {route: run_target(f"?post-load={route}") for route in help_routes}
     changed_unknown = run_target("?post-load=help-unknown")
 
-    assert 'data-deep-help-open="true"' in completed.stdout
-    assert 'data-deep-help-focused="help-safety"' in completed.stdout
-    assert 'data-deep-help-only="true"' in completed.stdout
-    assert 'data-deep-help-home="true"' in completed.stdout
-    assert 'data-deep-help-focus-restored="true"' in completed.stdout
-    assert 'data-deep-help-history-stable="true"' in completed.stdout
-    assert 'data-deep-help-closed="true"' in completed.stdout
+    for route, result in completed.items():
+        assert 'data-deep-help-open="true"' in result.stdout
+        assert f'data-deep-help-focused="{route}"' in result.stdout
+        assert 'data-deep-help-only="true"' in result.stdout
+        assert 'data-deep-help-home="true"' in result.stdout
+        assert 'data-deep-help-focus-restored="true"' in result.stdout
+        assert 'data-deep-help-history-stable="true"' in result.stdout
+        assert 'data-deep-help-closed="true"' in result.stdout
     assert 'data-unknown-help-safe="true"' in unknown.stdout
-    assert 'data-changed-help-open="true"' in changed.stdout
-    assert 'data-changed-help-focused="help-content"' in changed.stdout
-    assert 'data-changed-help-only="true"' in changed.stdout
-    assert 'data-changed-help-history-stable="true"' in changed.stdout
-    assert 'data-changed-help-home="true"' in changed.stdout
-    assert 'data-changed-help-focus-restored="true"' in changed.stdout
-    assert 'data-changed-help-back-history-stable="true"' in changed.stdout
-    assert 'data-changed-help-renavigated="true"' in changed.stdout
-    assert 'data-changed-help-renavigate-history-stable="true"' in changed.stdout
-    assert 'data-changed-help-renavigate-back="true"' in changed.stdout
+    for route, result in changed.items():
+        assert 'data-changed-help-open="true"' in result.stdout
+        assert f'data-changed-help-focused="{route}"' in result.stdout
+        assert 'data-changed-help-only="true"' in result.stdout
+        assert 'data-changed-help-history-stable="true"' in result.stdout
+        assert 'data-changed-help-home="true"' in result.stdout
+        assert 'data-changed-help-focus-restored="true"' in result.stdout
+        assert 'data-changed-help-back-history-stable="true"' in result.stdout
+    renavigated = changed["help-content"]
+    assert 'data-changed-help-renavigated="true"' in renavigated.stdout
+    assert 'data-changed-help-renavigate-history-stable="true"' in renavigated.stdout
+    assert 'data-changed-help-renavigate-back="true"' in renavigated.stdout
     assert 'data-changed-unknown-help-safe="true"' in changed_unknown.stdout
 
 

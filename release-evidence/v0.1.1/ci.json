@@ -1,0 +1,19 @@
+{
+  "schema": "tangleark.ci-receipt/1",
+  "repository": "Jason-Vaughan/TangleArk",
+  "commit": "2e6a3d02e6a6eccee27697989ae1c762647b3060",
+  "tree": "cb42cb14549ea32cc0bb2c2c99dcec14ec88003e",
+  "conclusion": "success",
+  "evidence": {
+    "identical_tree_pr_run": "https://github.com/Jason-Vaughan/TangleArk/actions/runs/48614721677/attempts/1",
+    "identical_tree_pr_checks": "9 of 9 succeeded, including macOS backup safety",
+    "exact_main_run": "https://github.com/Jason-Vaughan/TangleArk/actions/runs/48616271044/attempts/2",
+    "exact_main_checks": "all non-macOS CI jobs and both dependency graph jobs succeeded",
+    "runner_exception": "GitHub never assigned the macos-15 job; attempts were cancelled without execution",
+    "local_exact_main_platform": "darwin-arm64",
+    "local_exact_main_restic_version": "0.20.0",
+    "local_exact_main_restic_signer": "CF8F18F2844575973F79D4E191A6868BD3F7A907",
+    "local_exact_main_restic_asset_sha256": "0962c515acd9fb6937a658e9d8505200f72a6a0c6a2d334c0290b8002377dfb7",
+    "local_exact_main_backup_tests": "74 passed, 1 expected unavailable-path skip"
+  }
+}

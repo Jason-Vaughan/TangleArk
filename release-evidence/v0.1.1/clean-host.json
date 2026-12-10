@@ -1,0 +1,32 @@
+{
+  "schema": "tangleark.clean-host-receipt/1",
+  "repository": "Jason-Vaughan/TangleArk",
+  "host_id": "ubuntu-24.04-arm64-disposable-01",
+  "run_id": "clean-host-v011-20261210",
+  "commit": "2e6a3d02e6a6eccee27697989ae1c762647b3060",
+  "artifact_sha256": "32e85a17e5a2837290c993b12a0946ecd9a60a6b6a4bb39b57738e030eefeb43",
+  "attestation": "https://github.com/Jason-Vaughan/TangleArk/attestations/79427608",
+  "install_source": "release-artifact",
+  "status": "passed",
+  "checks": {
+    "checksum_verified": true,
+    "provenance_verified": true,
+    "github_attestation_verified": true,
+    "locked_install": true,
+    "containers_healthy": true,
+    "manager_active": true,
+    "browse": true,
+    "search": true,
+    "article": true,
+    "manager_authenticated_status": true,
+    "rebooted": true,
+    "post_reboot_healthy": true,
+    "wan_disconnected": true,
+    "external_wan_blocked": true,
+    "guest_offline_browse_search": true,
+    "second_lan_client_browse": true,
+    "second_lan_client_search": true,
+    "wan_auto_restored": true,
+    "post_restore_healthy": true
+  }
+}

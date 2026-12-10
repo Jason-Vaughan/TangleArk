@@ -1,0 +1,23 @@
+{
+  "schema": "tangleark.review-receipt/1",
+  "repository": "Jason-Vaughan/TangleArk",
+  "identity": "ta-setup",
+  "commit": "2e6a3d02e6a6eccee27697989ae1c762647b3060",
+  "tree": "cb42cb14549ea32cc0bb2c2c99dcec14ec88003e",
+  "decision": "approved",
+  "basis": {
+    "candidate_commit": "ba7b7660a067b721af1597661634fc110ce76b98",
+    "candidate_tree_identical": true,
+    "pre_tag_run": 48619375031,
+    "artifact_sha256": "32e85a17e5a2837290c993b12a0946ecd9a60a6b6a4bb39b57738e030eefeb43",
+    "attestation": 79427608,
+    "identical_tree_pr_macos_passed": true,
+    "exact_main_local_macos_backup": "74 passed, 1 expected unavailable-path skip",
+    "clean_host_exact_artifact": true,
+    "reboot_offline_second_client": true,
+    "forced_failure_rollback": true,
+    "attested_target_redeployed_healthy": true
+  },
+  "runner_exception": "The exact-main macos-15 job was cancelled without runner allocation; no test executed or failed.",
+  "status": "passed"
+}

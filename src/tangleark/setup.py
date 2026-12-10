@@ -614,6 +614,8 @@ def _env_value(value: str) -> str:
 def _systemd_quote(value: str) -> str:
     if any(unicodedata.category(character) == "Cc" for character in value):
         raise SetupError("systemd unit values must not contain control characters")
+    if "$" in value:
+        raise SetupError("systemd unit values must not contain U+0024 dollar signs")
     escaped = value.replace("%", "%%")
     if not escaped or any(character.isspace() or character in '\\"' for character in escaped):
         return '"' + escaped.replace("\\", "\\\\").replace('"', '\\"') + '"'

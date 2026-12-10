@@ -394,6 +394,57 @@ def test_systemd_quote_rejects_control_characters(control: str) -> None:
         setup_impl._systemd_quote(f"safe{control}ExecStart=/bin/false")
 
 
+@pytest.mark.parametrize("value", ("$HOME/bin/python", "${TANGLEARK_MANAGER_TOKEN}"))
+def test_systemd_quote_rejects_command_variables(value: str) -> None:
+    with pytest.raises(SetupError, match=r"U\+0024"):
+        setup_impl._systemd_quote(value)
+
+
+@pytest.mark.parametrize("path_role", ("interpreter", "project", "archive", "status"))
+@pytest.mark.parametrize("variable_text", ("$HOME", "${TANGLEARK_MANAGER_TOKEN}"))
+def test_manager_service_rejects_command_variables_before_install(
+    tmp_path: Path, path_role: str, variable_text: str
+) -> None:
+    project_root = tmp_path / "checkout"
+    archive_root = tmp_path / "archive"
+    status_root = tmp_path / "status"
+    python_executable = tmp_path / "venv" / "bin" / "python"
+    tainted = tmp_path / variable_text
+    if path_role == "interpreter":
+        python_executable = tainted / "python"
+    elif path_role == "project":
+        project_root = tainted / "checkout"
+    elif path_role == "archive":
+        archive_root = tainted / "archive"
+    else:
+        status_root = tainted / "status"
+    deploy = project_root / "deploy"
+    deploy.mkdir(parents=True)
+    (deploy / ".env").write_text("TANGLEARK_MANAGER_TOKEN=secret\n", encoding="utf-8")
+    plan = setup_impl.SetupPlan(
+        project_root=project_root,
+        archive_root=archive_root,
+        staging_root=tmp_path / "staging",
+        status_root=status_root,
+        bind_address="127.0.0.1",
+        port=8080,
+        architecture="x86_64",
+        free_bytes=10_000,
+        docker="docker",
+        systemctl="systemctl",
+    )
+    config_root = tmp_path / "config"
+
+    with pytest.raises(SetupError, match=r"U\+0024"):
+        install_manager_service(
+            plan,
+            user_config_root=config_root,
+            python_executable=python_executable,
+        )
+
+    assert not (config_root / "systemd/user/tangleark-manager.service").exists()
+
+
 @pytest.mark.parametrize(
     "reload_command",
     (

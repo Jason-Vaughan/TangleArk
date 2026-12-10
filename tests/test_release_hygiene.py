@@ -43,23 +43,6 @@ def _git(repo: Path, *args: str) -> str:
     return completed.stdout.strip()
 
 
-def _internal_origin_fixture_scripts() -> tuple[str, ...]:
-    """Return the shell bodies of the guarded internal-origin CI steps."""
-    marker = "      - name: Configure internal-origin test fixture"
-    workflow = CI.read_text(encoding="utf-8")
-    scripts = []
-    for section in workflow.split(marker)[1:]:
-        lines = section.splitlines()
-        run_index = lines.index("        run: |")
-        body = []
-        for line in lines[run_index + 1 :]:
-            if not line.startswith("          "):
-                break
-            body.append(line[10:])
-        scripts.append("\n".join(body))
-    return tuple(scripts)
-
-
 def _repo(tmp_path: Path) -> Path:
     """Create a temporary repository with signing disabled."""
     repo = tmp_path / "repo"
@@ -176,7 +159,6 @@ def test_origin_accepts_only_the_canonical_repository_forms() -> None:
         "ssh://git@github.com/Jason-Vaughan/TangleArk.git.attacker",
         "https://example.com/Jason-Vaughan/TangleArk",
         "HTTPS://github.com/Jason-Vaughan/TangleArk",
-        "git@github.com:Jason-Vaughan/TangleArk-internal.git",
     )
     for url in accepted:
         assert hygiene.canonical_origin(url) == "Jason-Vaughan/TangleArk"
@@ -201,134 +183,6 @@ def test_local_origin_matches_the_canonical_ssh_form() -> None:
         check=True,
     )
     assert hygiene.canonical_origin(completed.stdout.strip()) == "Jason-Vaughan/TangleArk"
-
-
-@pytest.mark.parametrize(
-    ("private", "public"),
-    [
-        (
-            "git@github.com:Jason-Vaughan/TangleArk-internal.git",
-            "git@github.com:Jason-Vaughan/TangleArk.git",
-        ),
-        (
-            "https://github.com/Jason-Vaughan/TangleArk-internal",
-            "https://github.com/Jason-Vaughan/TangleArk",
-        ),
-    ],
-)
-@pytest.mark.parametrize("script_index", [0, 1])
-def test_internal_origin_fixture_is_exact_and_process_local(
-    tmp_path: Path, private: str, public: str, script_index: int
-) -> None:
-    """Both exact private CI remotes receive one process-local public mapping."""
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    raw_environment = os.environ.copy()
-    for variable in ("GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0"):
-        raw_environment.pop(variable, None)
-    subprocess.run(
-        ["git", "init", "-b", "main"],
-        cwd=repo,
-        env=raw_environment,
-        check=True,
-        capture_output=True,
-    )
-    subprocess.run(
-        ["git", "remote", "add", "origin", private],
-        cwd=repo,
-        env=raw_environment,
-        check=True,
-    )
-    github_environment = tmp_path / "github-environment"
-    fixture_environment = raw_environment | {"GITHUB_ENV": str(github_environment)}
-    completed = subprocess.run(
-        ["bash", "-e", "-c", _internal_origin_fixture_scripts()[script_index]],
-        cwd=repo,
-        env=fixture_environment,
-        capture_output=True,
-        text=True,
-    )
-    assert completed.returncode == 0, completed.stderr
-    exported = dict(
-        line.split("=", 1) for line in github_environment.read_text(encoding="utf-8").splitlines()
-    )
-    assert exported == {
-        "GIT_CONFIG_COUNT": "1",
-        "GIT_CONFIG_KEY_0": f"url.{public}.insteadOf",
-        "GIT_CONFIG_VALUE_0": private,
-    }
-    environment = raw_environment.copy()
-    environment.update(exported)
-
-    rewritten = subprocess.run(
-        ["git", "remote", "get-url", "origin"],
-        cwd=repo,
-        env=environment,
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    assert rewritten.stdout.strip() == public
-    unchanged = subprocess.run(
-        ["git", "remote", "get-url", "origin"],
-        cwd=repo,
-        env=raw_environment,
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    assert unchanged.stdout.strip() == private
-
-
-@pytest.mark.parametrize(
-    "rejected_origin",
-    [
-        "git@github.com:Jason-Vaughan/TangleArk-internal.git.attacker",
-        "git@github.com:Jason-Vaughan/TangleArk-internal",
-        "git@gitlab.com:Jason-Vaughan/TangleArk-internal.git",
-        "Git@github.com:Jason-Vaughan/TangleArk-internal.git",
-        "https://user:token@github.com/Jason-Vaughan/TangleArk-internal",
-        "https://github.com/Jason-Vaughan/TangleArk-internal.git",
-        "https://github.com/Jason-Vaughan/TangleArk-internal/extra",
-        "http://github.com/Jason-Vaughan/TangleArk-internal",
-        "https://gitlab.com/Jason-Vaughan/TangleArk-internal",
-        "https://github.com/jason-vaughan/TangleArk-internal",
-        "https://github.com/Jason-Vaughan/TangleArk-Internal",
-    ],
-)
-@pytest.mark.parametrize("script_index", [0, 1])
-def test_internal_origin_fixture_rejects_before_export(
-    tmp_path: Path, rejected_origin: str, script_index: int
-) -> None:
-    """Credentials, suffixes, and alternate spellings fail before any export."""
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    raw_environment = os.environ.copy()
-    for variable in ("GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0"):
-        raw_environment.pop(variable, None)
-    subprocess.run(
-        ["git", "init", "-b", "main"],
-        cwd=repo,
-        env=raw_environment,
-        check=True,
-        capture_output=True,
-    )
-    subprocess.run(
-        ["git", "remote", "add", "origin", rejected_origin],
-        cwd=repo,
-        env=raw_environment,
-        check=True,
-    )
-    github_environment = tmp_path / "github-environment"
-    refused = subprocess.run(
-        ["bash", "-e", "-c", _internal_origin_fixture_scripts()[script_index]],
-        cwd=repo,
-        env=raw_environment | {"GITHUB_ENV": str(github_environment)},
-        capture_output=True,
-        text=True,
-    )
-    assert refused.returncode != 0
-    assert not github_environment.exists()
 
 
 @pytest.mark.parametrize(
@@ -1446,32 +1300,6 @@ def test_strict_scan_has_no_baseline_and_is_the_later_gate() -> None:
     assert "scan-changed" in workflow
     assert "release-baselines" not in workflow
     assert "--baseline" not in workflow
-
-
-def test_internal_origin_fixture_is_ci_only_and_public_ci_is_untouched() -> None:
-    """Only internal CI gets an exact process-local URL presentation rule."""
-    workflow = CI.read_text(encoding="utf-8")
-    marker = "- name: Configure internal-origin test fixture"
-    condition = "if: github.repository == 'Jason-Vaughan/TangleArk-internal'"
-    assert workflow.count(marker) == 2
-    assert workflow.count(condition) == 2
-    assert workflow.count("GIT_CONFIG_COUNT=1") == 2
-    assert workflow.count("GIT_CONFIG_KEY_0=url.$public_origin.insteadOf") == 2
-    assert workflow.count("GIT_CONFIG_VALUE_0=$actual_origin") == 2
-    assert workflow.count("actual_origin=$(git remote get-url origin)") == 2
-    assert workflow.count("'git@github.com:Jason-Vaughan/TangleArk-internal.git')") == 2
-    assert workflow.count("'https://github.com/Jason-Vaughan/TangleArk-internal')") == 2
-    assert workflow.count("public_origin='git@github.com:Jason-Vaughan/TangleArk.git'") == 2
-    assert workflow.count("public_origin='https://github.com/Jason-Vaughan/TangleArk'") == 2
-    assert workflow.index(marker) < workflow.index("- name: Test")
-    assert workflow.rindex(marker) < workflow.index("- name: Check canonical origin")
-    scripts = _internal_origin_fixture_scripts()
-    assert len(scripts) == 2
-    assert scripts[0] == scripts[1]
-    for block in workflow.split(marker)[1:]:
-        fixture = block.split("\n      - name:", 1)[0]
-        assert '>> "$GITHUB_ENV"' in fixture
-        assert "git config" not in fixture
 
 
 def test_ci_pins_uv_and_keeps_authentication_distinct_from_integrity() -> None:

@@ -66,7 +66,6 @@ def test_reader_is_an_opaque_hostile_content_boundary() -> None:
         "onmessage",
     ):
         assert forbidden not in INDEX
-    assert 'target="_blank"' not in INDEX
     assert 'id="reader-open"' not in INDEX
     assert "Integrity checked, not publisher-authenticated" in INDEX
     assert "Sandboxed articles" in INDEX
@@ -75,7 +74,7 @@ def test_reader_is_an_opaque_hostile_content_boundary() -> None:
 
 
 def test_header_and_offline_help_keep_the_mvp_contract_local() -> None:
-    """Keep Help available offline and preserve the hardened schema-1 boundary."""
+    """Keep Help offline and expose only a validated schema-2 Settings link."""
     assert '<span class="brand-library" id="brand-library">Wikipedia</span>' in INDEX
     assert "Offline · ${library.title} · ${snapshot}" in INDEX
     assert "libraryMenu.hidden = libraries.length < 2" in INDEX
@@ -88,9 +87,15 @@ def test_header_and_offline_help_keep_the_mvp_contract_local() -> None:
     for risk in ("medical", "navigation", "emergency", "legal", "safety-critical"):
         assert risk in INDEX
 
-    assert 'exactObject(value, ["schema", "available"])' in INDEX
-    assert "value.schema !== 1" in INDEX
-    assert "managerLink.href" not in INDEX
+    assert 'exactObject(value, ["schema", "available", "settings_url"])' in INDEX
+    assert "value.schema !== 2" in INDEX
+    assert 'id="manager-link"' in INDEX
+    assert 'target="_blank"' in INDEX
+    assert 'rel="noopener noreferrer"' in INDEX
+    assert 'referrerpolicy="no-referrer"' in INDEX
+    assert 'settingsLink.setAttribute("href", payload.settings_url)' in INDEX
+    assert 'settingsLink.removeAttribute("href")' in INDEX
+    assert "Manager available locally" not in INDEX
     assert 'fetch("/status/manager.json"' in INDEX
     for remote_asset in ('src="http://', 'src="https://', 'href="http://', 'href="https://'):
         assert remote_asset not in INDEX
@@ -111,7 +116,7 @@ def test_help_keyboard_focus_and_responsive_header_contracts() -> None:
     assert 'helpDialog.addEventListener("close", () => helpButton.focus())' in INDEX
     assert '"library help theme"' in INDEX
     assert '"archive archive archive"' in INDEX
-    assert '"manager manager manager"' in INDEX
+    assert '"settings settings settings"' in INDEX
     assert "grid-template-columns: minmax(0, 1fr) auto auto" in INDEX
 
 
@@ -295,11 +300,18 @@ def test_canonical_content_url_rejects_path_and_origin_escapes() -> None:
 def test_public_status_parsers_accept_only_the_locked_shapes() -> None:
     """Fail closed on private, extra, malformed or legacy status fields."""
     manager_vectors = [
-        {"schema": 1, "available": True},
-        {"schema": 1, "available": False},
-        {"schema": 1, "available": True, "manager_url": "private"},
-        {"schema": 1, "available": 1},
+        {"schema": 2, "available": True, "settings_url": "https://settings.example/"},
+        {"schema": 2, "available": False, "settings_url": "http://localhost:8080/"},
+        {"schema": 1, "available": True, "settings_url": "https://settings.example/"},
+        {"schema": 2, "available": 1, "settings_url": "https://settings.example/"},
+        {"schema": 2, "available": True, "settings_url": "http://settings.example/"},
         {"schema": 2, "available": True},
+        {
+            "schema": 2,
+            "available": True,
+            "settings_url": "https://settings.example/",
+            "manager_url": "private",
+        },
     ]
     update_vectors = [
         {"schema": 1, "state": "downloading", "progress_percent": 42},
@@ -312,6 +324,7 @@ def test_public_status_parsers_accept_only_the_locked_shapes() -> None:
     ]
     source = f"""
       {_function_source("exactObject")}
+      {_function_source("canonicalSettingsURL")}
       {_function_source("managerStatus")}
       {_function_source("updateStatus")}
       const managers = {json.dumps(manager_vectors)};
@@ -323,8 +336,10 @@ def test_public_status_parsers_accept_only_the_locked_shapes() -> None:
     """
     assert _run_node(source) == {
         "managers": [
-            {"schema": 1, "available": True},
-            {"schema": 1, "available": False},
+            {"schema": 2, "available": True, "settings_url": "https://settings.example/"},
+            {"schema": 2, "available": False, "settings_url": "http://localhost:8080/"},
+            None,
+            None,
             None,
             None,
             None,
@@ -347,6 +362,43 @@ def test_public_status_parsers_accept_only_the_locked_shapes() -> None:
         "schema_version",
     ):
         assert private_name not in INDEX
+
+
+def test_settings_url_accepts_only_https_or_loopback_http_roots() -> None:
+    """Reject credentials, non-roots, remote HTTP and parser-normalization tricks."""
+    vectors = [
+        "https://settings.example/",
+        "https://settings.example:8443",
+        "http://localhost/",
+        "http://127.0.0.1:45123/",
+        "http://[::1]:8080/",
+        " https://settings.example/",
+        "https://settings.example/ ",
+        "https://user:pass@settings.example/",
+        "http://settings.example/",
+        "http://localhost.evil/",
+        "http://0.0.0.0/",
+        "https://settings.example/path",
+        "https://settings.example/?query=1",
+        "https://settings.example/#fragment",
+        "https://settings.example/?",
+        "https://settings.example/#",
+        "https://settings.example/%2e%2e/",
+        "https://settings.example/%252e%252e/",
+        "https://settings.example/../admin",
+        "https://settings.example\\@evil.example/",
+        "https://settings.example/\n",
+        "ftp://settings.example/",
+        "//settings.example/",
+        "",
+        None,
+    ]
+    source = f"""
+      {_function_source("canonicalSettingsURL")}
+      const vectors = {json.dumps(vectors)};
+      console.log(JSON.stringify(vectors.map(canonicalSettingsURL)));
+    """
+    assert _run_node(source) == vectors[:5] + [None] * (len(vectors) - 5)
 
 
 def test_catalog_and_search_xml_have_byte_and_entry_limits() -> None:
@@ -401,11 +453,32 @@ def _send(handler: BaseHTTPRequestHandler, body: bytes, content_type: str, csp: 
     _chrome() is None,
     reason="Chrome/Chromium unavailable for Help interaction proof",
 )
-def test_help_dialog_keyboard_focus_and_narrow_header_in_a_real_browser() -> None:
-    """Exercise open/focus/Escape restoration and 320px header fit in Chromium."""
+def test_help_and_settings_link_behavior_in_a_real_browser() -> None:
+    """Exercise Help/history plus safe Settings visibility and click behavior."""
     probe = """<script>
       const topbar = document.querySelector(".topbar");
       document.body.dataset.headerFits = String(topbar.scrollWidth <= topbar.clientWidth);
+      const settingsLink = document.querySelector("#manager-link");
+      const observeSettings = () => {
+        if (settingsLink.hidden) {
+          setTimeout(observeSettings, 10);
+          return;
+        }
+        document.body.dataset.settingsVisible = "true";
+        document.body.dataset.settingsHref = settingsLink.getAttribute("href");
+        document.body.dataset.settingsSafe = String(
+          settingsLink.target === "_blank"
+          && settingsLink.relList.contains("noopener")
+          && settingsLink.relList.contains("noreferrer")
+          && settingsLink.referrerPolicy === "no-referrer"
+        );
+        settingsLink.addEventListener("click", (event) => {
+          event.preventDefault();
+          document.body.dataset.settingsClicked = event.currentTarget.getAttribute("href");
+        }, {once: true});
+        settingsLink.click();
+      };
+      observeSettings();
       document.querySelector("#help-button").click();
       document.body.dataset.helpOpen = String(document.querySelector("#help-dialog").open);
       document.body.dataset.focusOpen = document.activeElement.id;
@@ -474,7 +547,7 @@ def test_help_dialog_keyboard_focus_and_narrow_header_in_a_real_browser() -> Non
             elif path == "/status/manager.json":
                 _send(
                     self,
-                    b'{"schema":1,"available":false}',
+                    b'{"schema":2,"available":true,"settings_url":"https://settings.example.test/"}',
                     "application/json",
                     "default-src 'none'",
                 )
@@ -523,6 +596,10 @@ def test_help_dialog_keyboard_focus_and_narrow_header_in_a_real_browser() -> Non
         )
 
     assert 'data-header-fits="true"' in completed.stdout
+    assert 'data-settings-visible="true"' in completed.stdout
+    assert 'data-settings-href="https://settings.example.test/"' in completed.stdout
+    assert 'data-settings-safe="true"' in completed.stdout
+    assert 'data-settings-clicked="https://settings.example.test/"' in completed.stdout
     assert 'data-help-open="true"' in completed.stdout
     assert 'data-focus-open="help-title"' in completed.stdout
     assert 'data-download-gated="true"' in completed.stdout
@@ -534,6 +611,89 @@ def test_help_dialog_keyboard_focus_and_narrow_header_in_a_real_browser() -> Non
     assert 'data-help-history-stable="true"' in completed.stdout
     assert 'data-help-target-focused="true"' in completed.stdout
     assert 'data-one-back-shell="true"' in completed.stdout
+
+
+@pytest.mark.skipif(
+    _chrome() is None,
+    reason="Chrome/Chromium unavailable for Settings interaction proof",
+)
+@pytest.mark.parametrize(
+    "manager_payload",
+    [
+        b'{"schema":2,"available":false,"settings_url":"https://settings.example.test/"}',
+        b'{"schema":2,"available":true,"settings_url":"http://settings.example.test/"}',
+    ],
+)
+def test_settings_link_stays_hidden_for_unavailable_or_invalid_projection_in_a_real_browser(
+    manager_payload: bytes,
+) -> None:
+    """Keep the Settings destination absent unless availability and URL both validate."""
+    probe = """<script>
+      setTimeout(() => {
+        const settingsLink = document.querySelector("#manager-link");
+        document.body.dataset.settingsHidden = String(
+          settingsLink.hidden && !settingsLink.hasAttribute("href")
+        );
+      }, 100);
+    </script>"""
+    instrumented = INDEX.replace("</body>", f"{probe}</body>").encode()
+
+    class SettingsHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            path = urlsplit(self.path).path
+            csp = (
+                "default-src 'self'; script-src 'self' 'unsafe-inline'; "
+                "style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
+                "connect-src 'self'; frame-src 'self'; object-src 'none'; base-uri 'none'"
+            )
+            if path == "/":
+                _send(self, instrumented, "text/html; charset=utf-8", csp)
+            elif path == "/catalog/v2/entries":
+                _send(
+                    self,
+                    b"<?xml version='1.0'?><feed xmlns='http://www.w3.org/2005/Atom'/>",
+                    "application/atom+xml",
+                    "default-src 'none'",
+                )
+            elif path == "/status/manager.json":
+                _send(self, manager_payload, "application/json", "default-src 'none'")
+            elif path == "/status/update.json":
+                _send(
+                    self,
+                    b'{"schema":1,"state":"ready","progress_percent":100}',
+                    "application/json",
+                    "default-src 'none'",
+                )
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+        def log_message(self, _format: str, *_args: object) -> None:
+            return
+
+    with _server(SettingsHandler) as server, tempfile.TemporaryDirectory() as profile:
+        completed = subprocess.run(
+            [
+                _chrome() or "",
+                "--headless=new",
+                "--disable-background-networking",
+                "--disable-component-update",
+                "--disable-default-apps",
+                "--disable-extensions",
+                "--disable-sync",
+                "--no-first-run",
+                f"--user-data-dir={profile}",
+                "--virtual-time-budget=1000",
+                "--dump-dom",
+                f"http://127.0.0.1:{server.server_port}/",
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+
+    assert 'data-settings-hidden="true"' in completed.stdout
 
 
 @pytest.mark.skipif(

@@ -277,10 +277,11 @@
         background: var(--surface-strong);
       }
 
-      .manager-link {
+      .settings-link {
         min-height: 42px;
         display: inline-flex;
         align-items: center;
+        gap: 6px;
         padding: 8px 13px;
         border: 1px solid var(--border);
         border-radius: 999px;
@@ -291,7 +292,7 @@
         text-decoration: none;
       }
 
-      .manager-link:hover {
+      .settings-link:hover {
         background: var(--surface-strong);
       }
 
@@ -753,7 +754,7 @@
           grid-template-areas:
             "library help theme"
             "archive archive archive"
-            "manager manager manager";
+            "settings settings settings";
           grid-template-columns: minmax(0, 1fr) auto auto;
         }
 
@@ -778,8 +779,8 @@
           text-overflow: ellipsis;
         }
 
-        .manager-link {
-          grid-area: manager;
+        .settings-link {
+          grid-area: settings;
           justify-self: start;
         }
 
@@ -821,7 +822,7 @@
         .library-list button,
         .reader-toolbar a,
         .reader-toolbar button,
-        .manager-link,
+        .settings-link,
         .help-button,
         .theme-toggle,
         .search-form button {
@@ -848,7 +849,10 @@
                 title="Reading the local archive catalog">
             Checking archive…
           </span>
-          <span class="manager-link" id="manager-link" hidden>Manager available locally</span>
+          <a class="settings-link" id="manager-link" href="" target="_blank"
+             rel="noopener noreferrer" referrerpolicy="no-referrer" hidden>
+            <span aria-hidden="true">⚙</span> Settings
+          </a>
           <button class="help-button" id="help-button" type="button" aria-haspopup="dialog"
                   aria-controls="help-dialog">Help</button>
           <button class="theme-toggle" id="theme-toggle" type="button" aria-label="Change color theme">
@@ -1031,7 +1035,7 @@
         const libraryMenu = document.querySelector("#library-menu");
         const libraryPicker = document.querySelector("#library-picker");
         const archiveStatus = document.querySelector("#archive-status");
-        const managerLink = document.querySelector("#manager-link");
+        const settingsLink = document.querySelector("#manager-link");
         const updatePanel = document.querySelector("#update-panel");
         const updateTitle = document.querySelector("#update-title");
         const updatePercent = document.querySelector("#update-percent");
@@ -1057,7 +1061,6 @@
         const maxSearchEntries = 100;
         let libraries = [];
         let selectedLibrary = null;
-        let managerAvailable = false;
         let pendingSupportReport = "";
 
         function canonicalContentURL(candidate) {
@@ -1092,10 +1095,32 @@
             && actual.every((key, index) => key === expected[index]);
         }
 
+        function canonicalSettingsURL(candidate) {
+          if (typeof candidate !== "string" || !candidate || candidate !== candidate.trim()) return null;
+          if (/[\\\u0000-\u001f\u007f]/.test(candidate)) return null;
+          if (/[?#]/.test(candidate) || /%(?:2e|2f|5c|25)/i.test(candidate)) return null;
+          if (/(?:^|\/)\.{1,2}(?:\/|$)/.test(candidate)) return null;
+
+          let url;
+          try {
+            url = new URL(candidate);
+          } catch (_error) {
+            return null;
+          }
+          if (url.username || url.password || url.pathname !== "/" || url.search || url.hash) return null;
+          const loopback = url.hostname === "localhost"
+            || url.hostname === "[::1]"
+            || /^127(?:\.\d{1,3}){3}$/.test(url.hostname);
+          if (url.protocol !== "https:" && !(url.protocol === "http:" && loopback)) return null;
+          return candidate;
+        }
+
         function managerStatus(value) {
-          if (!exactObject(value, ["schema", "available"])) return null;
-          if (value.schema !== 1 || typeof value.available !== "boolean") return null;
-          return { schema: 1, available: value.available };
+          if (!exactObject(value, ["schema", "available", "settings_url"])) return null;
+          if (value.schema !== 2 || typeof value.available !== "boolean") return null;
+          const settingsURL = canonicalSettingsURL(value.settings_url);
+          if (!settingsURL) return null;
+          return { schema: 2, available: value.available, settings_url: settingsURL };
         }
 
         function updateStatus(value) {
@@ -1267,23 +1292,26 @@
           return parts.join("");
         }
 
+        function renderManagerStatus(value) {
+          settingsLink.hidden = true;
+          settingsLink.removeAttribute("href");
+          const payload = managerStatus(value);
+          if (!payload?.available) return;
+          settingsLink.setAttribute("href", payload.settings_url);
+          settingsLink.hidden = false;
+        }
+
         async function loadManagerStatus() {
-          managerAvailable = false;
-          managerLink.hidden = true;
+          renderManagerStatus(null);
           try {
             const response = await fetch("/status/manager.json", {
               cache: "no-store",
               headers: { Accept: "application/json" }
             });
             if (!response.ok) return;
-            const payload = managerStatus(await response.json());
-            if (!payload) return;
-            managerAvailable = payload.available;
-            managerLink.hidden = !managerAvailable;
+            renderManagerStatus(await response.json());
           } catch (_error) {
             // A missing or invalid public projection must not expose manager coordinates.
-          } finally {
-            if (selectedLibrary) showLibrary(selectedLibrary);
           }
         }
 
@@ -1381,11 +1409,11 @@
           if (library.version) {
             const snapshot = readableMonth(library.version[1], library.version[2]);
             archiveStatus.textContent = `Offline · ${library.title} · ${snapshot}`;
-            archiveStatus.title = `${managerAvailable ? "Manager available locally. " : ""}${libraryLabel(library)} offline snapshot version ${library.version[1]}-${library.version[2]}. Local integrity checks do not authenticate the publisher.`;
+            archiveStatus.title = `${libraryLabel(library)} offline snapshot version ${library.version[1]}-${library.version[2]}. Local integrity checks do not authenticate the publisher.`;
             archiveStatus.setAttribute("aria-label", archiveStatus.title);
           } else {
             archiveStatus.textContent = `Offline · ${library.title} · Local`;
-            archiveStatus.title = `${managerAvailable ? "Manager available locally. " : ""}${libraryLabel(library)} is installed locally. Local integrity checks do not authenticate the publisher.`;
+            archiveStatus.title = `${libraryLabel(library)} is installed locally. Local integrity checks do not authenticate the publisher.`;
             archiveStatus.setAttribute("aria-label", archiveStatus.title);
           }
           try {

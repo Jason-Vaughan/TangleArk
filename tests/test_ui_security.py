@@ -136,6 +136,7 @@ def test_help_keyboard_focus_and_responsive_header_contracts() -> None:
             assert forbidden not in source
     assert 'helpBack.addEventListener("click", backHelp)' in INDEX
     assert 'helpDialog.addEventListener("click", navigateHelp)' in INDEX
+    assert 'window.addEventListener("hashchange", openHelpFromLocation)' in INDEX
     assert "openHelpFromLocation()" in INDEX
     focus_trap = _function_source("containHelpFocus")
     assert 'event.key !== "Tab"' in focus_trap
@@ -751,11 +752,77 @@ def test_help_and_settings_link_behavior_in_a_real_browser() -> None:
     reason="Chrome/Chromium unavailable for Help deep-link proof",
 )
 def test_help_deep_link_and_back_work_from_the_offline_local_shell() -> None:
-    """Open a local Help subsection directly and return to its menu in place."""
+    """Open local Help deep links at load or on hashchange and return in place."""
     probe = """<script>
       const initialHistoryLength = history.length;
       const initialURL = window.location.href;
-      if (window.location.hash === "#help-unknown") {
+      const postLoadRoute = new URL(window.location.href).searchParams.get("post-load");
+      if (postLoadRoute) {
+        window.location.hash = `#${postLoadRoute}`;
+        const changedHistoryLength = history.length;
+        const changedURL = window.location.href;
+        setTimeout(() => {
+          if (postLoadRoute === "help-unknown") {
+            document.body.dataset.changedUnknownHelpSafe = String(
+              !document.querySelector("#help-dialog").open
+              && document.querySelector("#help-back").hidden
+              && history.length === changedHistoryLength
+              && window.location.href === changedURL
+            );
+            return;
+          }
+          document.body.dataset.changedHelpOpen = String(
+            document.querySelector("#help-dialog").open
+          );
+          document.body.dataset.changedHelpFocused = document.activeElement.id;
+          document.body.dataset.changedHelpOnly = String(
+            !document.querySelector("#help-content").hidden
+            && document.querySelector("#help-home").hidden
+            && !document.querySelector("#help-back").hidden
+          );
+          document.body.dataset.changedHelpHistoryStable = String(
+            history.length === changedHistoryLength && window.location.href === changedURL
+          );
+          document.querySelector("#help-back").click();
+          setTimeout(() => {
+            document.body.dataset.changedHelpHome = String(
+              window.location.hash === "#help-content"
+              && !document.querySelector("#help-home").hidden
+              && document.querySelector("#help-content").hidden
+            );
+            document.body.dataset.changedHelpFocusRestored = String(
+              document.activeElement.matches('.help-nav a[href="#help-content"]')
+            );
+            document.body.dataset.changedHelpBackHistoryStable = String(
+              history.length === changedHistoryLength && window.location.href === changedURL
+            );
+            window.location.hash = "#help-safety";
+            const renavigateHistoryLength = history.length;
+            const renavigateURL = window.location.href;
+            setTimeout(() => {
+              document.body.dataset.changedHelpRenavigated = String(
+                document.querySelector("#help-dialog").open
+                && !document.querySelector("#help-safety").hidden
+                && document.querySelector("#help-home").hidden
+                && document.activeElement.id === "help-safety"
+              );
+              document.body.dataset.changedHelpRenavigateHistoryStable = String(
+                history.length === renavigateHistoryLength
+                && window.location.href === renavigateURL
+              );
+              document.querySelector("#help-back").click();
+              setTimeout(() => {
+                document.body.dataset.changedHelpRenavigateBack = String(
+                  !document.querySelector("#help-home").hidden
+                  && document.activeElement.matches('.help-nav a[href="#help-safety"]')
+                  && history.length === renavigateHistoryLength
+                  && window.location.href === renavigateURL
+                );
+              }, 50);
+            }, 50);
+          }, 50);
+        }, 50);
+      } else if (window.location.hash === "#help-unknown") {
         document.body.dataset.unknownHelpSafe = String(
           !document.querySelector("#help-dialog").open
           && document.querySelector("#help-back").hidden
@@ -825,7 +892,7 @@ def test_help_deep_link_and_back_work_from_the_offline_local_shell() -> None:
         def log_message(self, _format: str, *_args: object) -> None:
             return
 
-    def run_fragment(fragment: str) -> subprocess.CompletedProcess[str]:
+    def run_target(target: str) -> subprocess.CompletedProcess[str]:
         with _server(DeepHelpHandler) as server, tempfile.TemporaryDirectory() as profile:
             return subprocess.run(
                 [
@@ -841,7 +908,7 @@ def test_help_deep_link_and_back_work_from_the_offline_local_shell() -> None:
                     f"--user-data-dir={profile}",
                     "--virtual-time-budget=1000",
                     "--dump-dom",
-                    f"http://127.0.0.1:{server.server_port}/{fragment}",
+                    f"http://127.0.0.1:{server.server_port}/{target}",
                 ],
                 check=True,
                 capture_output=True,
@@ -849,8 +916,10 @@ def test_help_deep_link_and_back_work_from_the_offline_local_shell() -> None:
                 timeout=30,
             )
 
-    completed = run_fragment("#help-safety")
-    unknown = run_fragment("#help-unknown")
+    completed = run_target("#help-safety")
+    unknown = run_target("#help-unknown")
+    changed = run_target("?post-load=help-content")
+    changed_unknown = run_target("?post-load=help-unknown")
 
     assert 'data-deep-help-open="true"' in completed.stdout
     assert 'data-deep-help-focused="help-safety"' in completed.stdout
@@ -860,6 +929,17 @@ def test_help_deep_link_and_back_work_from_the_offline_local_shell() -> None:
     assert 'data-deep-help-history-stable="true"' in completed.stdout
     assert 'data-deep-help-closed="true"' in completed.stdout
     assert 'data-unknown-help-safe="true"' in unknown.stdout
+    assert 'data-changed-help-open="true"' in changed.stdout
+    assert 'data-changed-help-focused="help-content"' in changed.stdout
+    assert 'data-changed-help-only="true"' in changed.stdout
+    assert 'data-changed-help-history-stable="true"' in changed.stdout
+    assert 'data-changed-help-home="true"' in changed.stdout
+    assert 'data-changed-help-focus-restored="true"' in changed.stdout
+    assert 'data-changed-help-back-history-stable="true"' in changed.stdout
+    assert 'data-changed-help-renavigated="true"' in changed.stdout
+    assert 'data-changed-help-renavigate-history-stable="true"' in changed.stdout
+    assert 'data-changed-help-renavigate-back="true"' in changed.stdout
+    assert 'data-changed-unknown-help-safe="true"' in changed_unknown.stdout
 
 
 @pytest.mark.skipif(

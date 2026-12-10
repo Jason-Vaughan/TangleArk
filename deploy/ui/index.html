@@ -1374,13 +1374,13 @@
 
         function openHelpFromLocation() {
           const route = helpRouteFromLocation();
-          if (!route || helpDialog.open) return;
+          if (!route) return;
           helpViewStack = [{ route: "help-home", invoker: null }];
           if (route !== "help-home") {
             const invoker = helpDialog.querySelector(`.help-nav a[href="#${route}"]`);
             helpViewStack.push({ route, invoker });
           }
-          helpDialog.showModal();
+          if (!helpDialog.open) helpDialog.showModal();
           showHelpRoute(route);
         }
 
@@ -1617,6 +1617,7 @@
           closeHelp();
         });
         helpDialog.addEventListener("close", () => helpButton.focus());
+        window.addEventListener("hashchange", openHelpFromLocation);
         supportForm.addEventListener("submit", previewSupportReport);
         supportForm.addEventListener("input", () => {
           pendingSupportReport = "";

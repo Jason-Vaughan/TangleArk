@@ -1,0 +1,69 @@
+{
+  "schema": "tangleark.release-evidence/1",
+  "repository": "Jason-Vaughan/TangleArk",
+  "tag": "v0.1.1",
+  "commit": "2e6a3d02e6a6eccee27697989ae1c762647b3060",
+  "author_identity": "Jason-Vaughan",
+  "producer": {
+    "identity": "github-actions-pretag",
+    "run_id": "48619375031",
+    "commit": "2e6a3d02e6a6eccee27697989ae1c762647b3060",
+    "evidence_url": "https://github.com/Jason-Vaughan/TangleArk/actions/runs/48619375031/attempts/1"
+  },
+  "artifact": {
+    "name": "tangleark-v0.1.1.tar.gz",
+    "commit": "2e6a3d02e6a6eccee27697989ae1c762647b3060",
+    "sha256": "32e85a17e5a2837290c993b12a0946ecd9a60a6b6a4bb39b57738e030eefeb43",
+    "attestation": {
+      "identity": "github-attestations-79427608",
+      "repository": "Jason-Vaughan/TangleArk",
+      "commit": "2e6a3d02e6a6eccee27697989ae1c762647b3060",
+      "status": "verified",
+      "subject_sha256": "32e85a17e5a2837290c993b12a0946ecd9a60a6b6a4bb39b57738e030eefeb43",
+      "url": "https://github.com/Jason-Vaughan/TangleArk/attestations/79427608"
+    }
+  },
+  "ci": {
+    "identity": "composite-ci-48616271044",
+    "commit": "2e6a3d02e6a6eccee27697989ae1c762647b3060",
+    "conclusion": "success",
+    "url": "https://github.com/Jason-Vaughan/TangleArk/raw/a34a41b444ea8ae186df54ec0751f03859458c00/release-evidence/v0.1.1/ci.json"
+  },
+  "reviews": [
+    {
+      "identity": "ta-setup",
+      "commit": "2e6a3d02e6a6eccee27697989ae1c762647b3060",
+      "decision": "approved",
+      "url": "https://github.com/Jason-Vaughan/TangleArk/raw/a34a41b444ea8ae186df54ec0751f03859458c00/release-evidence/v0.1.1/review-ta-setup.json"
+    },
+    {
+      "identity": "ta-share",
+      "commit": "2e6a3d02e6a6eccee27697989ae1c762647b3060",
+      "decision": "approved",
+      "url": "https://github.com/Jason-Vaughan/TangleArk/raw/a34a41b444ea8ae186df54ec0751f03859458c00/release-evidence/v0.1.1/review-ta-share.json"
+    }
+  ],
+  "clean_host": {
+    "host_id": "ubuntu-24.04-arm64-disposable-01",
+    "run_id": "clean-host-v011-20261210",
+    "commit": "2e6a3d02e6a6eccee27697989ae1c762647b3060",
+    "status": "passed",
+    "install_source": "release-artifact",
+    "wan_disconnected": true,
+    "rebooted": true,
+    "second_lan_client": {
+      "browse": true,
+      "search": true
+    },
+    "evidence_url": "https://github.com/Jason-Vaughan/TangleArk/raw/a34a41b444ea8ae186df54ec0751f03859458c00/release-evidence/v0.1.1/clean-host.json"
+  },
+  "rollback": {
+    "run_id": "rollback-v011-20261210",
+    "target_commit": "2e6a3d02e6a6eccee27697989ae1c762647b3060",
+    "restored_commit": "ba7b7660a067b721af1597661634fc110ce76b98",
+    "forced_failure": true,
+    "status": "passed",
+    "health": "healthy",
+    "evidence_url": "https://github.com/Jason-Vaughan/TangleArk/raw/a34a41b444ea8ae186df54ec0751f03859458c00/release-evidence/v0.1.1/rollback.json"
+  }
+}

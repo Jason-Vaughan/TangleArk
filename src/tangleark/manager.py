@@ -711,34 +711,42 @@ def _required(payload: dict[str, Any], field: str) -> str:
 
 
 def _publish_browser_manager_config(config: ManagerConfig) -> None:
-    """Publish only manager availability; coordinates remain on the privileged origin."""
+    """Publish only a validated, explicitly configured manager settings origin."""
     manager_url = config.browser_manager_url
+    settings_url = None
     if manager_url is not None:
-        parsed = urlsplit(manager_url)
-        loopback_http = parsed.scheme == "http" and parsed.hostname in {
-            "127.0.0.1",
-            "::1",
-            "localhost",
-        }
-        if not (
-            (parsed.scheme == "https" or loopback_http)
-            and parsed.hostname
-            and parsed.username is None
-            and parsed.password is None
-            and parsed.path in {"", "/"}
-            and not parsed.query
-            and not parsed.fragment
-        ):
-            raise ManagerError("browser manager URL must be a credential-free HTTPS origin")
-        manager_origin = f"{parsed.scheme}://{parsed.netloc}"
-        if manager_origin != config.manager_origin.rstrip("/"):
-            raise ManagerError("browser manager URL origin must match the manager CSRF origin")
-        manager_url = manager_origin + "/"
+        try:
+            parsed = urlsplit(manager_url)
+            _validated_port = parsed.port
+            loopback_http = parsed.scheme == "http" and parsed.hostname in {
+                "127.0.0.1",
+                "::1",
+                "localhost",
+            }
+            valid_origin = (
+                (parsed.scheme == "https" or loopback_http)
+                and parsed.hostname
+                and parsed.username is None
+                and parsed.password is None
+                and parsed.path in {"", "/"}
+                and not parsed.query
+                and not parsed.fragment
+            )
+        except (TypeError, ValueError):
+            valid_origin = False
+        if valid_origin:
+            manager_origin = f"{parsed.scheme}://{parsed.netloc}"
+            if manager_origin == config.manager_origin.rstrip("/"):
+                settings_url = manager_origin + "/"
     path = config.status_path.with_name("manager.json")
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_suffix(".json.tmp")
     temporary.write_text(
-        json.dumps({"schema": 1, "available": manager_url is not None}, sort_keys=True) + "\n",
+        json.dumps(
+            {"schema": 2, "available": settings_url is not None, "settings_url": settings_url},
+            sort_keys=True,
+        )
+        + "\n",
         encoding="utf-8",
     )
     os.chmod(temporary, 0o644)

@@ -57,27 +57,78 @@ def test_browser_manager_config_requires_an_explicit_matching_secure_origin(tmp_
     _publish_browser_manager_config(config)
 
     published = json.loads(config.status_path.with_name("manager.json").read_text(encoding="utf-8"))
-    assert published == {"schema": 1, "available": True}
-    assert "manager.example.com" not in config.status_path.with_name("manager.json").read_text()
-
-    with pytest.raises(ManagerError, match="credential-free HTTPS origin"):
-        _publish_browser_manager_config(
-            _manager_config(
-                tmp_path,
-                manager_origin="http://manager.example.com",
-                browser_manager_url="http://manager.example.com/",
-            )
-        )
+    assert published == {
+        "schema": 2,
+        "available": True,
+        "settings_url": "https://manager.example.com/",
+    }
+    serialized = config.status_path.with_name("manager.json").read_text()
+    assert TOKEN not in serialized
+    assert "csrf" not in serialized.lower()
 
 
-def test_public_manager_status_exposes_only_unavailable_boolean(tmp_path: Path) -> None:
+def test_browser_manager_config_allows_an_explicit_matching_loopback_http_origin(
+    tmp_path: Path,
+) -> None:
+    config = _manager_config(
+        tmp_path,
+        manager_origin="http://127.0.0.1:8081",
+        browser_manager_url="http://127.0.0.1:8081",
+    )
+
+    _publish_browser_manager_config(config)
+
+    assert json.loads(config.status_path.with_name("manager.json").read_text()) == {
+        "schema": 2,
+        "available": True,
+        "settings_url": "http://127.0.0.1:8081/",
+    }
+
+
+@pytest.mark.parametrize(
+    ("manager_origin", "browser_manager_url"),
+    [
+        ("http://manager.example.com", "http://manager.example.com/"),
+        ("https://manager.example.com", "https://user:secret@manager.example.com/"),
+        ("https://manager.example.com", "https://manager.example.com/settings"),
+        ("https://manager.example.com", "https://manager.example.com/?token=secret"),
+        ("https://manager.example.com", "https://manager.example.com/#private"),
+        ("https://manager.example.com", "https://different.example.com/"),
+        ("https://manager.example.com:bad", "https://manager.example.com:bad/"),
+        ("https://manager.example.com", "https://[::1"),
+    ],
+)
+def test_invalid_browser_manager_config_publishes_only_unavailable(
+    manager_origin: str,
+    browser_manager_url: str,
+    tmp_path: Path,
+) -> None:
+    config = _manager_config(
+        tmp_path,
+        manager_origin=manager_origin,
+        browser_manager_url=browser_manager_url,
+    )
+
+    _publish_browser_manager_config(config)
+
+    assert json.loads(config.status_path.with_name("manager.json").read_text()) == {
+        "schema": 2,
+        "available": False,
+        "settings_url": None,
+    }
+
+
+def test_public_manager_status_exposes_unavailable_without_a_configured_origin(
+    tmp_path: Path,
+) -> None:
     config = _manager_config(tmp_path)
 
     _publish_browser_manager_config(config)
 
     assert json.loads(config.status_path.with_name("manager.json").read_text()) == {
-        "schema": 1,
+        "schema": 2,
         "available": False,
+        "settings_url": None,
     }
 
 

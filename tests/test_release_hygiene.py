@@ -44,6 +44,20 @@ def _git(repo: Path, *args: str) -> str:
     return completed.stdout.strip()
 
 
+def _workflow_step_script(workflow_path: Path, step_name: str) -> str:
+    """Return the shell body of one named workflow step."""
+    marker = f"      - name: {step_name}\n"
+    section = workflow_path.read_text(encoding="utf-8").split(marker, 1)[1]
+    lines = section.splitlines()
+    run_index = lines.index("        run: |")
+    body = []
+    for line in lines[run_index + 1 :]:
+        if not line.startswith("          "):
+            break
+        body.append(line[10:])
+    return "\n".join(body)
+
+
 def _repo(tmp_path: Path) -> Path:
     """Create a temporary repository with signing disabled."""
     repo = tmp_path / "repo"
@@ -1418,9 +1432,44 @@ def test_pre_tag_producer_binds_validated_inputs_to_public_main() -> None:
     assert '[[ "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]*)' in workflow
     assert 'test "$GITHUB_REPOSITORY" = "Jason-Vaughan/TangleArk"' in workflow
     assert 'git merge-base --is-ancestor "$RELEASE_COMMIT" refs/remotes/origin/main' in workflow
-    assert 'git ls-remote --tags origin "refs/tags/$RELEASE_TAG"' in workflow
+    assert 'remote_tag=$(git ls-remote --tags origin "refs/tags/$RELEASE_TAG")' in workflow
+    assert 'test -z "$remote_tag"' in workflow
     assert "ref: ${{ inputs.commit }}" in workflow
     assert 'test "$(git rev-parse --verify HEAD)" = "$RELEASE_COMMIT"' in workflow
+
+
+def test_pre_tag_remote_failure_fails_closed(tmp_path: Path) -> None:
+    """A failed remote tag query aborts instead of looking like an unused tag."""
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    fake_git = fake_bin / "git"
+    fake_git.write_text(
+        "#!/bin/sh\n"
+        'if [ "$1" = "ls-remote" ]; then\n'
+        '  echo "simulated ls-remote failure" >&2\n'
+        "  exit 23\n"
+        "fi\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    fake_git.chmod(0o755)
+    script = _workflow_step_script(
+        PRE_TAG_ARTIFACT, "Require candidate commit on public main and unused tag"
+    )
+    completed = subprocess.run(
+        ["bash", "-c", script],
+        env=os.environ
+        | {
+            "PATH": f"{fake_bin}{os.pathsep}{os.environ['PATH']}",
+            "RELEASE_COMMIT": "a" * 40,
+            "RELEASE_TAG": "v1.2.3",
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert completed.returncode == 23
+    assert "simulated ls-remote failure" in completed.stderr
 
 
 def test_pre_tag_producer_attests_before_upload_and_exposes_immutable_receipts() -> None:

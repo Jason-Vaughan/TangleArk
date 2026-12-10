@@ -59,7 +59,8 @@ jobs:
             +refs/heads/main:refs/remotes/origin/main
           git cat-file -e "$RELEASE_COMMIT^{commit}"
           git merge-base --is-ancestor "$RELEASE_COMMIT" refs/remotes/origin/main
-          test -z "$(git ls-remote --tags origin "refs/tags/$RELEASE_TAG")"
+          remote_tag=$(git ls-remote --tags origin "refs/tags/$RELEASE_TAG")
+          test -z "$remote_tag"
 
       - name: Check out exact candidate commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

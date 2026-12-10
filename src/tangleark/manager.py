@@ -714,7 +714,13 @@ def _publish_browser_manager_config(config: ManagerConfig) -> None:
     """Publish only a validated, explicitly configured manager settings origin."""
     manager_url = config.browser_manager_url
     settings_url = None
-    if manager_url is not None:
+    raw_url_is_valid = (
+        isinstance(manager_url, str)
+        and bool(manager_url)
+        and manager_url == manager_url.strip()
+        and not any(ord(character) <= 0x1F or ord(character) == 0x7F for character in manager_url)
+    )
+    if raw_url_is_valid:
         try:
             parsed = urlsplit(manager_url)
             _validated_port = parsed.port

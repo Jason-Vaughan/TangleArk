@@ -118,6 +118,48 @@ def test_invalid_browser_manager_config_publishes_only_unavailable(
     }
 
 
+@pytest.mark.parametrize(
+    "browser_manager_url",
+    [
+        "",
+        " https://manager.example.com/",
+        "https://manager.example.com/ ",
+        "\thttps://manager.example.com/",
+        "https://manager.example.com/\n",
+        "https://manager.example.com/\r",
+        "https://manager.example.com/\x00",
+        "https://manager.example.com/\x01",
+        "https://manager.example.com/\x1f",
+        "https://manager.example.com/\x7f",
+    ],
+)
+def test_raw_invalid_browser_manager_url_fails_closed_before_parsing(
+    browser_manager_url: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = _manager_config(
+        tmp_path,
+        manager_origin="https://manager.example.com",
+        browser_manager_url=browser_manager_url,
+    )
+
+    def unexpected_urlsplit(value: str):
+        pytest.fail(f"raw invalid browser manager URL reached urlsplit: {value!r}")
+
+    monkeypatch.setattr(manager_module, "urlsplit", unexpected_urlsplit)
+
+    _publish_browser_manager_config(config)
+
+    serialized = config.status_path.with_name("manager.json").read_text()
+    assert json.loads(serialized) == {
+        "schema": 2,
+        "available": False,
+        "settings_url": None,
+    }
+    assert "manager.example.com" not in serialized
+
+
 def test_public_manager_status_exposes_unavailable_without_a_configured_origin(
     tmp_path: Path,
 ) -> None:

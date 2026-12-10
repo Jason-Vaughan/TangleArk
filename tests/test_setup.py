@@ -400,13 +400,14 @@ def test_systemd_quote_rejects_command_variables(value: str) -> None:
         setup_impl._systemd_quote(value)
 
 
-@pytest.mark.parametrize("path_role", ("interpreter", "project", "archive", "status"))
+@pytest.mark.parametrize("path_role", ("interpreter", "project", "archive", "staging", "status"))
 @pytest.mark.parametrize("variable_text", ("$HOME", "${TANGLEARK_MANAGER_TOKEN}"))
 def test_manager_service_rejects_command_variables_before_install(
     tmp_path: Path, path_role: str, variable_text: str
 ) -> None:
     project_root = tmp_path / "checkout"
     archive_root = tmp_path / "archive"
+    staging_root = tmp_path / "staging"
     status_root = tmp_path / "status"
     python_executable = tmp_path / "venv" / "bin" / "python"
     tainted = tmp_path / variable_text
@@ -416,6 +417,8 @@ def test_manager_service_rejects_command_variables_before_install(
         project_root = tainted / "checkout"
     elif path_role == "archive":
         archive_root = tainted / "archive"
+    elif path_role == "staging":
+        staging_root = tainted / "staging"
     else:
         status_root = tainted / "status"
     deploy = project_root / "deploy"
@@ -424,7 +427,7 @@ def test_manager_service_rejects_command_variables_before_install(
     plan = setup_impl.SetupPlan(
         project_root=project_root,
         archive_root=archive_root,
-        staging_root=tmp_path / "staging",
+        staging_root=staging_root,
         status_root=status_root,
         bind_address="127.0.0.1",
         port=8080,

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import os
@@ -12,15 +13,19 @@ import shutil
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from urllib.request import Request, urlopen
 
 from tangleark.setup import (
     SetupError,
     SetupPlan,
+    _assert_compose_identity_available,
     atomic_write,
     compose_invocation,
     install_manager_service,
@@ -38,6 +43,7 @@ _ORIGIN_PATTERNS = (
     re.compile(r"^ssh://git@github\.com/Jason-Vaughan/TangleArk(?:\.git)?$"),
 )
 _GIT_ALIASES = (
+    "archive",
     "bundle",
     "cat-file",
     "fetch",
@@ -96,6 +102,948 @@ class _Transition:
     previous_fingerprint: str
     target_commit: str
     target_fingerprint: str
+
+
+def authenticate_remote_tag(tag: str, expected_commit: str, trusted: set[str]) -> str:
+    """Authenticate one exact canonical remote tag without mutating an installation."""
+    if not _RELEASE_TAG.fullmatch(tag) or not _FULL_SHA.fullmatch(expected_commit) or not trusted:
+        raise UpgradeError("remote release authentication inputs are invalid")
+    git = shutil.which("git")
+    if not git:
+        raise UpgradeError("git is required to authenticate a software release")
+    with tempfile.TemporaryDirectory(prefix="tangleark-tag-") as temporary:
+        bare = Path(temporary) / "repo.git"
+        _git_check(git, Path(temporary), ["init", "--bare", str(bare)])
+        _git_check(
+            git,
+            bare,
+            ["fetch", "--no-tags", _CANONICAL_FETCH_URL, f"refs/tags/{tag}:refs/tags/{tag}"],
+        )
+        return _validate_evidence(_read_signature(git, bare, tag), expected_commit, trusted)
+
+
+def authenticate_release_archive(
+    tag: str,
+    archive: Path,
+    public_key: Path,
+    trusted: set[str],
+    *,
+    source: str = _CANONICAL_FETCH_URL,
+    evidence_output: Path | None = None,
+    offline_manifest_sha256: str | None = None,
+) -> tuple[str, str]:
+    """Bind an archive to a signed canonical tag using an isolated public-key keyring."""
+    if not _RELEASE_TAG.fullmatch(tag) or not trusted:
+        raise UpgradeError("release authentication inputs are invalid")
+    if source != _CANONICAL_FETCH_URL:
+        local_source = Path(source)
+        if not local_source.is_absolute() or not (local_source.is_dir() or local_source.is_file()):
+            raise UpgradeError(
+                "offline release source must be an absolute local Git repository or bundle"
+            )
+    git, gpg = shutil.which("git"), shutil.which("gpg")
+    if not git or not gpg:
+        raise UpgradeError("git and gpg are required to authenticate a software release")
+    key_bytes = _read_regular(public_key, "release public key")
+    with tempfile.TemporaryDirectory(prefix="tangleark-auth-") as temporary:
+        root = Path(temporary)
+        keyring = root / "gnupg"
+        keyring.mkdir(mode=0o700)
+        key_file = root / "release-key.asc"
+        key_file.write_bytes(key_bytes)
+        environment = {
+            "PATH": _APPROVED_GIT_PATH,
+            "HOME": str(root),
+            "GNUPGHOME": str(keyring),
+            "LC_ALL": "C",
+        }
+        imported = subprocess.run(
+            [gpg, "--batch", "--homedir", str(keyring), "--import", str(key_file)],
+            env=environment,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        if imported.returncode != 0:
+            raise UpgradeError("release public key could not be imported")
+        fingerprints = subprocess.run(
+            [gpg, "--batch", "--homedir", str(keyring), "--with-colons", "--fingerprint"],
+            env=environment,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        present = {
+            line.split(":")[9]
+            for line in fingerprints.stdout.splitlines()
+            if line.startswith("fpr:") and len(line.split(":")) > 9
+        }
+        if not present.intersection(trusted):
+            raise UpgradeError("isolated keyring does not contain the pinned release signer")
+        bare = root / "repo.git"
+        _git_check(git, root, ["init", "--bare", str(bare)])
+        _git_check(
+            git,
+            bare,
+            ["fetch", "--no-tags", source, f"refs/tags/{tag}:refs/tags/{tag}"],
+        )
+        evidence = _read_signature(git, bare, tag, gnupg_home=keyring)
+        commit = str(getattr(evidence, "peeled_commit", ""))
+        fingerprint = _validate_evidence(evidence, commit, trusted)
+        if offline_manifest_sha256 is not None:
+            if not re.fullmatch(r"[0-9a-f]{64}", offline_manifest_sha256):
+                raise UpgradeError("offline bundle manifest digest is invalid")
+            annotation = _git_text(git, bare, ["tag", "-l", "--format=%(contents)", tag])
+            marker = f"TangleArk-Offline-Manifest-SHA256: {offline_manifest_sha256}"
+            if annotation.splitlines().count(marker) != 1:
+                raise UpgradeError("signed release tag does not bind the offline bundle manifest")
+        rebuilt = root / "authenticated.tar.gz"
+        hooks = root / "hooks"
+        hooks.mkdir()
+        (root / "xdg").mkdir()
+        with rebuilt.open("wb") as output:
+            result = subprocess.run(
+                _git_argv(
+                    git,
+                    hooks,
+                    [
+                        "archive",
+                        "--format=tar.gz",
+                        f"--prefix=tangleark-{tag}/",
+                        commit,
+                        "--",
+                        ".",
+                        ":(exclude).tangleclaw",
+                    ],
+                ),
+                cwd=bare,
+                env=_git_environment(root, gpg=False),
+                stdout=output,
+                stderr=subprocess.PIPE,
+                check=False,
+            )
+        if result.returncode != 0 or _file_sha256(rebuilt) != _file_sha256(archive):
+            raise UpgradeError("release archive is not the authenticated signed-tag content")
+        if evidence_output is not None:
+            evidence_output.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            _git_check(
+                git,
+                bare,
+                ["bundle", "create", str(evidence_output), f"refs/tags/{tag}"],
+            )
+        return commit, fingerprint
+
+
+def upgrade_archive(
+    previous_root: Path,
+    archive: Path,
+    target_tag: str,
+    target_commit: str,
+    *,
+    release_root: Path,
+    offline: bool = False,
+    previous_version: str = "Unknown",
+    previous_commit: str = "Unknown",
+    previous_installed_at: str = "Unknown",
+    evidence_bundle: Path | None = None,
+    offline_wheelhouse: Path | None = None,
+    installed_at: str | None = None,
+) -> Path:
+    """Activate an authenticated immutable SHA slot and restore the prior slot on failure."""
+    previous = previous_root.resolve()
+    target_installed_at = installed_at or datetime.now(UTC).isoformat()
+    if not _RELEASE_TAG.fullmatch(target_tag) or not _FULL_SHA.fullmatch(target_commit):
+        raise UpgradeError("authenticated archive identity is invalid")
+    release_input = (
+        release_root if release_root.is_absolute() else Path(os.path.abspath(release_root))
+    )
+    if release_input.is_symlink():
+        raise UpgradeError("software release root must not be a symlink")
+    release_base = release_input.resolve()
+    release_base.mkdir(parents=True, exist_ok=True, mode=0o700)
+    slots = release_base / "releases"
+    slots.mkdir(mode=0o700, exist_ok=True)
+    destination = slots / target_commit
+    current = release_base / "current"
+    journal = release_base / "transaction.json"
+    unit_backup = release_base / "unit-backup"
+    rollback_anchor = release_base / "rollback-root.json"
+    config_path = release_base / "config" / "deploy.env"
+    docker, uv, systemctl = _upgrade_tools()
+    if journal.exists():
+        _recover_archive_transaction(
+            journal, current, unit_backup, docker, uv, systemctl, expected_initial_root=previous
+        )
+    elif unit_backup.exists():
+        shutil.rmtree(unit_backup)
+    if not journal.exists():
+        rollback_anchor.unlink(missing_ok=True)
+    try:
+        if (
+            current.is_symlink()
+            and current.resolve() == destination.resolve()
+            and destination.is_dir()
+        ):
+            return destination
+    except FileNotFoundError:
+        pass
+    if destination.exists():
+        raise UpgradeError("inactive immutable release slot already exists")
+    if not config_path.exists():
+        _write_regular(config_path, _read_regular(previous / "deploy" / ".env", "deploy/.env"))
+    unit_path = user_systemd_unit()
+    timer_enabled = _unit_state(
+        systemctl, "is-enabled", "tangleark-software-update.timer", previous
+    )
+    timer_active = _unit_state(systemctl, "is-active", "tangleark-software-update.timer", previous)
+    temporary = Path(tempfile.mkdtemp(prefix=".staged-", dir=slots))
+    unit_presence = _snapshot_unit_set(unit_path, unit_backup)
+    previous_current = os.readlink(current) if current.is_symlink() else None
+    previous_record = _read_release_record(release_base, previous_current)
+    if previous_record is not None:
+        previous_version = previous_record["tag"]
+        previous_commit = previous_record["commit"]
+        previous_installed_at = previous_record["installed_at"]
+    elif not _FULL_SHA.fullmatch(previous_commit) or previous_installed_at in {"", "Unknown"}:
+        raise UpgradeError(
+            "first-migration recovery requires exact prior commit and installed release date"
+        )
+    atomic_write(
+        rollback_anchor,
+        (json.dumps({"previous_root": str(previous)}, sort_keys=True) + "\n").encode(),
+        mode=0o600,
+    )
+    _write_journal(
+        journal,
+        phase="preparing",
+        previous_root=str(previous),
+        previous_current=previous_current,
+        target=str(destination),
+        unit_presence=unit_presence,
+        timer_enabled=timer_enabled,
+        timer_active=timer_active,
+        previous_version=previous_version,
+        previous_commit=previous_commit,
+        previous_installed_at=previous_installed_at,
+    )
+    try:
+        if not destination.exists():
+            _safe_extract(archive, temporary)
+            entries = list(temporary.iterdir())
+            if len(entries) != 1 or not entries[0].is_dir() or entries[0].is_symlink():
+                raise UpgradeError("release archive must contain one top-level directory")
+            staged = entries[0]
+            os.replace(staged, destination)
+            _fsync_directory(slots)
+        _write_journal(
+            journal,
+            phase="staged",
+            previous_root=str(previous),
+            previous_current=previous_current,
+            target=str(destination),
+            unit_presence=unit_presence,
+            timer_enabled=timer_enabled,
+            timer_active=timer_active,
+            previous_version=previous_version,
+            previous_commit=previous_commit,
+            previous_installed_at=previous_installed_at,
+        )
+        _replace_symlink(current, destination)
+        _write_journal(
+            journal,
+            phase="switched",
+            previous_root=str(previous),
+            previous_current=previous_current,
+            target=str(destination),
+            unit_presence=unit_presence,
+            timer_enabled=timer_enabled,
+            timer_active=timer_active,
+            previous_version=previous_version,
+            previous_commit=previous_commit,
+            previous_installed_at=previous_installed_at,
+        )
+        _install_archive_unit(
+            destination,
+            target_commit,
+            target_tag,
+            config_path=config_path,
+            installed_at=target_installed_at,
+        )
+        _deploy(
+            destination,
+            docker,
+            uv,
+            systemctl,
+            env_path=config_path,
+            allow_pull=not offline,
+            install_offline=offline,
+            offline_wheelhouse=offline_wheelhouse,
+            allowed_roots={destination, previous},
+        )
+        _health_check_release(destination, target_tag, target_commit, env_path=config_path)
+        _run(
+            [systemctl, "--user", "enable", "--now", "tangleark-software-update.timer"],
+            cwd=destination,
+        )
+        _write_journal(
+            journal,
+            phase="healthy",
+            previous_root=str(previous),
+            previous_current=previous_current,
+            target=str(destination),
+            unit_presence=unit_presence,
+            timer_enabled=timer_enabled,
+            timer_active=timer_active,
+            previous_version=previous_version,
+            previous_commit=previous_commit,
+            previous_installed_at=previous_installed_at,
+        )
+        _store_release_evidence(
+            release_base,
+            target_tag,
+            target_commit,
+            archive,
+            evidence_bundle,
+            target_installed_at,
+        )
+        if previous_record is not None:
+            _write_regular(
+                release_base / "last-known-good.json",
+                (json.dumps(previous_record, sort_keys=True) + "\n").encode(),
+            )
+        journal.unlink()
+        shutil.rmtree(unit_backup, ignore_errors=True)
+        rollback_anchor.unlink(missing_ok=True)
+        _fsync_directory(release_base)
+    except (UpgradeError, SetupError, OSError) as error:
+        try:
+            _restore_unit_set(unit_path, unit_backup, unit_presence)
+            _restore_current(current, previous_current)
+            _deploy(
+                previous,
+                docker,
+                uv,
+                systemctl,
+                env_path=config_path,
+                allow_pull=False,
+                allowed_roots={previous, destination},
+            )
+            _restore_timer_state(
+                systemctl,
+                enabled=timer_enabled,
+                active=timer_active,
+                unit_present=unit_presence["tangleark-software-update.timer"],
+                cwd=previous,
+            )
+            if destination.exists():
+                shutil.rmtree(destination)
+            journal.unlink(missing_ok=True)
+            shutil.rmtree(unit_backup, ignore_errors=True)
+            rollback_anchor.unlink(missing_ok=True)
+            _fsync_directory(release_base)
+        except (UpgradeError, SetupError, OSError) as rollback_error:
+            raise UpgradeError(
+                f"archive upgrade failed ({error}); rollback also failed ({rollback_error})"
+            ) from rollback_error
+        raise UpgradeError(
+            f"archive upgrade failed and previous release was restored: {error}"
+        ) from error
+    finally:
+        shutil.rmtree(temporary, ignore_errors=True)
+    return destination
+
+
+def _write_journal(path: Path, **record: object) -> None:
+    atomic_write(
+        path,
+        (json.dumps({"schema": 1, **record}, sort_keys=True) + "\n").encode(),
+        mode=0o600,
+    )
+
+
+def _replace_symlink(current: Path, target: Path) -> None:
+    temporary = current.with_name(f".{current.name}.{secrets.token_hex(8)}")
+    os.symlink(target, temporary)
+    os.replace(temporary, current)
+    _fsync_directory(current.parent)
+
+
+def _restore_current(current: Path, previous_target: str | None) -> None:
+    if previous_target is None:
+        current.unlink(missing_ok=True)
+        _fsync_directory(current.parent)
+    else:
+        _replace_symlink(current, Path(previous_target))
+
+
+_TRANSACTION_UNIT_NAMES = (
+    "tangleark-manager.service",
+    "tangleark-software-update.service",
+    "tangleark-software-update.timer",
+)
+
+
+def _snapshot_unit_set(manager_path: Path, backup: Path) -> dict[str, bool]:
+    backup.mkdir(parents=True, exist_ok=False, mode=0o700)
+    presence: dict[str, bool] = {}
+    for name in _TRANSACTION_UNIT_NAMES:
+        path = manager_path.parent / name
+        content = _snapshot_unit(path)
+        presence[name] = content is not None
+        if content is not None:
+            _write_regular(backup / name, content)
+    _fsync_directory(backup)
+    _fsync_directory(backup.parent)
+    return presence
+
+
+def _restore_unit_set(manager_path: Path, backup: Path, presence: dict[str, bool]) -> None:
+    if set(presence) != set(_TRANSACTION_UNIT_NAMES) or any(
+        type(value) is not bool for value in presence.values()
+    ):
+        raise UpgradeError("software update journal has invalid unit presence state")
+    for name in _TRANSACTION_UNIT_NAMES:
+        content = _read_regular(backup / name, f"previous {name}") if presence[name] else None
+        _restore_unit(manager_path.parent / name, content)
+    _fsync_directory(manager_path.parent)
+
+
+def _unit_state(systemctl: str, verb: str, unit: str, cwd: Path) -> bool:
+    try:
+        result = subprocess.run(
+            [systemctl, "--user", verb, unit],
+            cwd=cwd,
+            check=False,
+            text=True,
+            capture_output=True,
+            timeout=15,
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise UpgradeError(f"could not query timer state with systemctl {verb}") from error
+    token = result.stdout.strip()
+    true_states = {
+        "is-enabled": {"enabled", "enabled-runtime", "linked", "linked-runtime", "alias"},
+        "is-active": {"active"},
+    }
+    false_states = {
+        "is-enabled": {
+            "disabled",
+            "static",
+            "indirect",
+            "generated",
+            "transient",
+            "not-found",
+            "masked",
+            "masked-runtime",
+        },
+        "is-active": {"inactive", "failed", "unknown"},
+    }
+    if verb not in true_states:
+        raise UpgradeError("unsupported systemctl state query")
+    if token in true_states[verb] and result.returncode == 0:
+        return True
+    if token in false_states[verb] and result.returncode != 0:
+        return False
+    diagnostic = result.stderr.strip() or token or f"exit {result.returncode}"
+    raise UpgradeError(f"systemctl {verb} state query failed: {diagnostic}")
+
+
+def _restore_timer_state(
+    systemctl: str,
+    *,
+    enabled: bool,
+    active: bool,
+    unit_present: bool,
+    cwd: Path,
+) -> None:
+    if not unit_present:
+        if enabled or active:
+            raise UpgradeError("absent previous timer cannot have enabled or active state")
+        if _unit_state(systemctl, "is-enabled", "tangleark-software-update.timer", cwd):
+            raise UpgradeError("absent previous timer remains enabled after rollback")
+        if _unit_state(systemctl, "is-active", "tangleark-software-update.timer", cwd):
+            raise UpgradeError("absent previous timer remains active after rollback")
+        return
+    for desired, positive, negative in (
+        (enabled, "enable", "disable"),
+        (active, "start", "stop"),
+    ):
+        _run(
+            [
+                systemctl,
+                "--user",
+                positive if desired else negative,
+                "tangleark-software-update.timer",
+            ],
+            cwd=cwd,
+        )
+    if _unit_state(systemctl, "is-enabled", "tangleark-software-update.timer", cwd) != enabled:
+        raise UpgradeError("timer enabled state was not restored")
+    if _unit_state(systemctl, "is-active", "tangleark-software-update.timer", cwd) != active:
+        raise UpgradeError("timer active state was not restored")
+
+
+def _recover_archive_transaction(
+    journal: Path,
+    current: Path,
+    unit_backup: Path,
+    docker: str,
+    uv: str,
+    systemctl: str,
+    *,
+    expected_initial_root: Path | None,
+) -> dict[str, str]:
+    """Deterministically restore the recorded prior release after interruption."""
+    try:
+        record = json.loads(_read_regular(journal, "software update journal"))
+        previous = Path(record["previous_root"])
+        previous_current = record.get("previous_current")
+        target = Path(record["target"])
+        unit_presence = record["unit_presence"]
+        timer_enabled = record["timer_enabled"]
+        timer_active = record["timer_active"]
+        previous_version = record["previous_version"]
+        previous_commit = record["previous_commit"]
+        previous_installed_at = record["previous_installed_at"]
+        if previous_current is not None and not isinstance(previous_current, str):
+            raise ValueError
+        if (
+            not isinstance(unit_presence, dict)
+            or type(timer_enabled) is not bool
+            or type(timer_active) is not bool
+            or not isinstance(previous_version, str)
+            or not isinstance(previous_commit, str)
+            or not isinstance(previous_installed_at, str)
+            or not _FULL_SHA.fullmatch(previous_commit)
+            or previous_installed_at in {"", "Unknown"}
+        ):
+            raise ValueError
+        _validate_recovery_paths(
+            journal,
+            current,
+            unit_backup,
+            previous,
+            previous_current,
+            target,
+            expected_initial_root,
+        )
+        if previous_current is not None:
+            durable = _read_release_record(journal.parent, previous_current)
+            if durable is None or (
+                previous_version,
+                previous_commit,
+                previous_installed_at,
+            ) != (durable["tag"], durable["commit"], durable["installed_at"]):
+                raise ValueError
+    except (KeyError, TypeError, ValueError, json.JSONDecodeError) as error:
+        raise UpgradeError("software update journal is invalid; refusing activation") from error
+    _restore_unit_set(user_systemd_unit(), unit_backup, unit_presence)
+    _restore_current(current, previous_current)
+    _deploy(
+        previous,
+        docker,
+        uv,
+        systemctl,
+        env_path=journal.parent / "config" / "deploy.env",
+        allow_pull=False,
+        allowed_roots={previous, target},
+    )
+    _restore_timer_state(
+        systemctl,
+        enabled=timer_enabled,
+        active=timer_active,
+        unit_present=unit_presence["tangleark-software-update.timer"],
+        cwd=previous,
+    )
+    if target.exists() and (previous_current is None or target != Path(previous_current)):
+        shutil.rmtree(target)
+    slots = journal.parent / "releases"
+    if slots.is_dir():
+        for staged in slots.glob(".staged-*"):
+            if staged.is_dir() and not staged.is_symlink():
+                shutil.rmtree(staged)
+    journal.unlink()
+    shutil.rmtree(unit_backup)
+    (journal.parent / "rollback-root.json").unlink()
+    _fsync_directory(journal.parent)
+    return {
+        "version": previous_version,
+        "commit": previous_commit,
+        "installed_at": previous_installed_at,
+    }
+
+
+def _validate_recovery_paths(
+    journal: Path,
+    current: Path,
+    unit_backup: Path,
+    previous: Path,
+    previous_current: str | None,
+    target: Path,
+    expected_initial_root: Path | None,
+) -> None:
+    root = journal.parent.resolve()
+    slots = root / "releases"
+    if current != root / "current" or unit_backup != root / "unit-backup":
+        raise ValueError("recovery control paths are outside the software root")
+    if (
+        not previous.is_absolute()
+        or not target.is_absolute()
+        or target.parent != slots
+        or not _FULL_SHA.fullmatch(target.name)
+        or target.is_symlink()
+    ):
+        raise ValueError("journal release paths are invalid")
+    anchor = json.loads(_read_regular(root / "rollback-root.json", "software rollback root anchor"))
+    if not isinstance(anchor, dict) or anchor.get("previous_root") != str(previous):
+        raise ValueError("journal previous root does not match its rollback anchor")
+    if previous_current is not None:
+        prior = Path(previous_current)
+        if (
+            not prior.is_absolute()
+            or prior.parent != slots
+            or not _FULL_SHA.fullmatch(prior.name)
+            or prior != previous
+        ):
+            raise ValueError("journal previous slot is invalid")
+    else:
+        if expected_initial_root is None or previous != expected_initial_root.resolve():
+            raise ValueError("journal initial installation root is invalid")
+
+
+def _upgrade_tools() -> tuple[str, str, str]:
+    docker, uv, systemctl = shutil.which("docker"), shutil.which("uv"), shutil.which("systemctl")
+    if not docker or not uv or not systemctl:
+        raise UpgradeError("uv, Docker Compose, and systemctl are required for archive upgrades")
+    return docker, uv, systemctl
+
+
+def recover_archive_upgrade(
+    release_root: Path, initial_root: Path | None = None
+) -> dict[str, str] | None:
+    """Recover a journaled interrupted activation without release-network access."""
+    release_input = (
+        release_root if release_root.is_absolute() else Path(os.path.abspath(release_root))
+    )
+    if release_input.is_symlink():
+        raise UpgradeError("software release root must not be a symlink")
+    root = release_input.resolve()
+    journal = root / "transaction.json"
+    if not journal.exists():
+        return None
+    docker, uv, systemctl = _upgrade_tools()
+    return _recover_archive_transaction(
+        journal,
+        root / "current",
+        root / "unit-backup",
+        docker,
+        uv,
+        systemctl,
+        expected_initial_root=initial_root,
+    )
+
+
+def _read_release_record(root: Path, current_target: str | None) -> dict[str, str] | None:
+    if current_target is None:
+        return None
+    target = Path(current_target)
+    slots = root / "releases"
+    if not target.is_absolute() or target.parent != slots or not _FULL_SHA.fullmatch(target.name):
+        return None
+    record_path = root / "artifacts" / target.name / "release.json"
+    archive_path = record_path.parent / "release.tar.gz"
+    bundle_path = record_path.parent / "signed-tag.bundle"
+    try:
+        value = json.loads(_read_regular(record_path, "authenticated release record"))
+        if (
+            archive_path.is_symlink()
+            or bundle_path.is_symlink()
+            or not archive_path.is_file()
+            or not bundle_path.is_file()
+        ):
+            raise OSError("authenticated evidence path is unsafe")
+        archive_digest = _file_sha256(archive_path)
+    except (OSError, UpgradeError, json.JSONDecodeError):
+        return None
+    if (
+        not isinstance(value, dict)
+        or set(value) != {"schema", "tag", "commit", "archive_sha256", "installed_at"}
+        or value.get("schema") != "tangleark.authenticated-release/1"
+        or value.get("commit") != target.name
+        or not _RELEASE_TAG.fullmatch(str(value.get("tag", "")))
+        or not re.fullmatch(r"[0-9a-f]{64}", str(value.get("archive_sha256", "")))
+        or not isinstance(value.get("installed_at"), str)
+        or not value["installed_at"]
+        or value.get("archive_sha256") != archive_digest
+    ):
+        return None
+    return {key: str(value[key]) for key in value}
+
+
+def _store_release_evidence(
+    root: Path,
+    tag: str,
+    commit: str,
+    archive: Path,
+    evidence_bundle: Path | None,
+    installed_at: str,
+) -> None:
+    if evidence_bundle is None or not evidence_bundle.is_file():
+        raise UpgradeError("authenticated release tag evidence was not retained")
+    artifact = root / "artifacts" / commit
+    artifact.mkdir(parents=True, exist_ok=True, mode=0o700)
+    archive_copy = artifact / "release.tar.gz"
+    bundle_copy = artifact / "signed-tag.bundle"
+    shutil.copyfile(archive, archive_copy)
+    shutil.copyfile(evidence_bundle, bundle_copy)
+    _write_regular(
+        artifact / "release.json",
+        (
+            json.dumps(
+                {
+                    "schema": "tangleark.authenticated-release/1",
+                    "tag": tag,
+                    "commit": commit,
+                    "archive_sha256": _file_sha256(archive_copy),
+                    "installed_at": installed_at,
+                },
+                sort_keys=True,
+            )
+            + "\n"
+        ).encode(),
+    )
+    _fsync_directory(artifact)
+
+
+def rollback_archive_release(
+    release_root: Path,
+    trust_key: Path,
+    trusted_fingerprints: set[str],
+) -> tuple[str, str, str]:
+    """Authenticate and activate the durable last-known-good release."""
+    root = release_root.resolve()
+    record = json.loads(_read_regular(root / "last-known-good.json", "last-known-good release"))
+    if not isinstance(record, dict) or set(record) != {
+        "schema",
+        "tag",
+        "commit",
+        "archive_sha256",
+        "installed_at",
+    }:
+        raise UpgradeError("last-known-good release record is invalid")
+    tag, commit, installed_at = (
+        record.get("tag"),
+        record.get("commit"),
+        record.get("installed_at"),
+    )
+    if (
+        record.get("schema") != "tangleark.authenticated-release/1"
+        or not isinstance(tag, str)
+        or not isinstance(commit, str)
+        or not isinstance(installed_at, str)
+        or not installed_at
+    ):
+        raise UpgradeError("last-known-good release identity is invalid")
+    target = root / "releases" / commit
+    artifact = root / "artifacts" / commit
+    archive = artifact / "release.tar.gz"
+    bundle = artifact / "signed-tag.bundle"
+    if (
+        not _RELEASE_TAG.fullmatch(tag)
+        or not _FULL_SHA.fullmatch(commit)
+        or target.is_symlink()
+        or not target.is_dir()
+        or record.get("archive_sha256") != _file_sha256(archive)
+    ):
+        raise UpgradeError("last-known-good release is not confined or intact")
+    authenticated, _fingerprint = authenticate_release_archive(
+        tag,
+        archive,
+        trust_key,
+        trusted_fingerprints,
+        source=str(bundle),
+    )
+    if authenticated != commit:
+        raise UpgradeError("last-known-good release authentication changed")
+    current = root / "current"
+    old_target = os.readlink(current) if current.is_symlink() else None
+    old_record = _read_release_record(root, old_target)
+    if old_record is None:
+        raise UpgradeError("current release is not a confined authenticated release")
+    config_path = root / "config" / "deploy.env"
+    docker, uv, systemctl = _upgrade_tools()
+    unit_path = user_systemd_unit()
+    unit_backup = root / "rollback-unit-backup"
+    if unit_backup.exists():
+        shutil.rmtree(unit_backup)
+    unit_presence = _snapshot_unit_set(unit_path, unit_backup)
+    try:
+        _replace_symlink(current, target)
+        _install_archive_unit(
+            target, commit, tag, config_path=config_path, installed_at=installed_at
+        )
+        _deploy(
+            target,
+            docker,
+            uv,
+            systemctl,
+            env_path=config_path,
+            allow_pull=False,
+            allowed_roots={target, Path(old_target)},
+        )
+        _health_check_release(target, tag, commit, env_path=config_path)
+    except (OSError, SetupError, UpgradeError) as error:
+        _restore_current(current, old_target)
+        _restore_unit_set(unit_path, unit_backup, unit_presence)
+        _deploy(
+            Path(old_target),
+            docker,
+            uv,
+            systemctl,
+            env_path=config_path,
+            allow_pull=False,
+            allowed_roots={Path(old_target), target},
+        )
+        shutil.rmtree(unit_backup, ignore_errors=True)
+        raise UpgradeError(f"authenticated rollback failed: {error}") from error
+    shutil.rmtree(unit_backup, ignore_errors=True)
+    _write_regular(
+        root / "last-known-good.json",
+        (json.dumps(old_record, sort_keys=True) + "\n").encode(),
+    )
+    return tag, commit, installed_at
+
+
+def _health_check_release(
+    root: Path, tag: str, commit: str, *, env_path: Path | None = None
+) -> None:
+    """Require exact manager identity and unchanged local Wikipedia search health."""
+    env = _read_env(env_path or root / "deploy" / ".env")
+    token = env.get("TANGLEARK_MANAGER_TOKEN", "")
+    manager_origin = env.get("TANGLEARK_MANAGER_ORIGIN", "http://127.0.0.1:8081").rstrip("/")
+    try:
+        archive_port = int(env.get("TANGLEARK_PORT", "8080"))
+    except ValueError as error:
+        raise UpgradeError("deploy/.env contains an invalid TANGLEARK_PORT") from error
+    if len(token) < 32:
+        raise UpgradeError("manager credential is unavailable for post-update health checking")
+    last_error = "manager did not become healthy"
+    for _attempt in range(30):
+        try:
+            request = Request(
+                f"{manager_origin}/api/status",
+                headers={"Authorization": f"Bearer {token}"},
+            )
+            with urlopen(request, timeout=2) as response:
+                status = json.loads(response.read(256 * 1024))
+            release = status.get("release", {})
+            if release.get("version") != tag or release.get("commit") != commit:
+                raise UpgradeError("manager health identity does not match the activated release")
+            with urlopen(
+                f"http://127.0.0.1:{archive_port}/search?pattern=Wikipedia", timeout=2
+            ) as response:
+                body = response.read(1024 * 1024)
+                if response.status != 200 or b"wikipedia" not in body.lower():
+                    raise UpgradeError("local Wikipedia browser/search health check failed")
+            return
+        except (OSError, ValueError, json.JSONDecodeError, UpgradeError) as error:
+            last_error = str(error)
+            time.sleep(1)
+    raise UpgradeError(f"activated release failed health checks: {last_error}")
+
+
+def _install_archive_unit(
+    root: Path,
+    commit: str,
+    tag: str | None = None,
+    *,
+    config_path: Path | None = None,
+    installed_at: str | None = None,
+) -> None:
+    env = _read_env(config_path or root / "deploy" / ".env")
+    try:
+        port = int(env.get("TANGLEARK_PORT", "8080"))
+    except ValueError as error:
+        raise UpgradeError("deploy/.env contains an invalid TANGLEARK_PORT") from error
+    plan = SetupPlan(
+        project_root=root,
+        archive_root=_env_path(root, env, "TANGLEARK_ARCHIVE_PATH", root / "archive"),
+        staging_root=_env_path(root, env, "TANGLEARK_STAGING_PATH", root / "staging"),
+        status_root=_env_path(root, env, "TANGLEARK_STATUS_PATH", root / "deploy" / "status"),
+        bind_address="127.0.0.1",
+        port=port,
+        architecture="x86_64",
+        free_bytes=0,
+        docker="docker",
+        systemctl="systemctl",
+    )
+    installer = _target_installer(root)
+    python = root / ".venv" / "bin" / "python"
+    try:
+        installer(
+            plan,
+            release_commit=commit,
+            release_tag=tag,
+            python_executable=python,
+            config_path=config_path,
+            release_installed_at=installed_at,
+        )
+        manager_unit = user_systemd_unit()
+        for name in _TRANSACTION_UNIT_NAMES:
+            _run(
+                ["systemctl", "--user", "link", "--force", str(manager_unit.parent / name)],
+                cwd=root,
+            )
+    except (SetupError, TypeError) as error:
+        raise UpgradeError(f"target manager unit could not be installed: {error}") from error
+
+
+def _safe_extract(archive: Path, destination: Path) -> None:
+    try:
+        with tarfile.open(archive, "r:gz") as bundle:
+            members = bundle.getmembers()
+            if len(members) > 20_000:
+                raise UpgradeError("release archive contains too many entries")
+            total_size = 0
+            seen: set[tuple[str, ...]] = set()
+            for member in members:
+                path = Path(member.name)
+                total_size += member.size
+                if (
+                    path.is_absolute()
+                    or ".." in path.parts
+                    or not path.parts
+                    or len(member.name) > 1024
+                    or path.parts in seen
+                    or member.issym()
+                    or member.islnk()
+                    or member.isdev()
+                    or not (member.isfile() or member.isdir())
+                    or member.mode & 0o7000
+                ):
+                    raise UpgradeError("release archive contains an unsafe entry")
+                seen.add(path.parts)
+            if total_size > 256 * 1024 * 1024:
+                raise UpgradeError("release archive expands beyond the safe size limit")
+            bundle.extractall(destination, members=members, filter="data")
+    except (tarfile.TarError, OSError) as error:
+        raise UpgradeError(f"release archive cannot be safely extracted: {error}") from error
+
+
+def _fsync_directory(path: Path) -> None:
+    descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def _file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def upgrade(
@@ -330,23 +1278,33 @@ def _validate_evidence(evidence: object, expected_commit: str, trusted: set[str]
     return str(fingerprint)
 
 
-def _read_signature(git: str, repo: Path, tag: str) -> SignatureEvidence:
+def _read_signature(
+    git: str, repo: Path, tag: str, *, gnupg_home: Path | None = None
+) -> SignatureEvidence:
     """Pin a tag object, then peel and verify only that object ID."""
     ref = f"refs/tags/{tag}"
-    pinned = _git_raw(git, repo, ["rev-parse", "--verify", f"{ref}^{{tag}}"], gpg=True)
+    pinned = _git_raw(
+        git, repo, ["rev-parse", "--verify", f"{ref}^{{tag}}"], gpg=True, gnupg_home=gnupg_home
+    )
     tag_object = pinned.stdout.strip()
     if pinned.returncode != 0 or not _FULL_SHA.fullmatch(tag_object):
-        resolved = _git_raw(git, repo, ["rev-parse", "--verify", ref], gpg=True)
+        resolved = _git_raw(
+            git, repo, ["rev-parse", "--verify", ref], gpg=True, gnupg_home=gnupg_home
+        )
         resolved_id = resolved.stdout.strip()
         if resolved.returncode != 0 or not _FULL_SHA.fullmatch(resolved_id):
             return SignatureEvidence(False, False, None, "")
-        kind = _git_raw(git, repo, ["cat-file", "-t", resolved_id], gpg=True)
+        kind = _git_raw(git, repo, ["cat-file", "-t", resolved_id], gpg=True, gnupg_home=gnupg_home)
         peeled = resolved_id if kind.returncode == 0 and kind.stdout.strip() == "commit" else ""
         return SignatureEvidence(False, False, None, peeled)
 
-    kind = _git_raw(git, repo, ["cat-file", "-t", tag_object], gpg=True)
+    kind = _git_raw(git, repo, ["cat-file", "-t", tag_object], gpg=True, gnupg_home=gnupg_home)
     peeled_result = _git_raw(
-        git, repo, ["rev-parse", "--verify", f"{tag_object}^{{commit}}"], gpg=True
+        git,
+        repo,
+        ["rev-parse", "--verify", f"{tag_object}^{{commit}}"],
+        gpg=True,
+        gnupg_home=gnupg_home,
     )
     peeled = peeled_result.stdout.strip()
     if (
@@ -356,7 +1314,9 @@ def _read_signature(git: str, repo: Path, tag: str) -> SignatureEvidence:
         or not _FULL_SHA.fullmatch(peeled)
     ):
         return SignatureEvidence(False, False, None, "", tag_object)
-    verified = _git_raw(git, repo, ["verify-tag", "--raw", tag_object], gpg=True)
+    verified = _git_raw(
+        git, repo, ["verify-tag", "--raw", tag_object], gpg=True, gnupg_home=gnupg_home
+    )
     fingerprint = _validsig_fingerprint(f"{verified.stdout}\n{verified.stderr}")
     return SignatureEvidence(
         True,
@@ -408,7 +1368,13 @@ def _install_target_unit(root: Path, git: str, commit: str) -> None:
         systemctl="systemctl",
     )
     try:
-        installer(plan, release_commit=commit)
+        manager_unit = installer(plan, release_commit=commit)
+        if isinstance(manager_unit, Path):
+            for name in _TRANSACTION_UNIT_NAMES:
+                _run(
+                    ["systemctl", "--user", "link", "--force", str(manager_unit.parent / name)],
+                    cwd=root,
+                )
     except SetupError as error:
         raise UpgradeError(str(error)) from error
 
@@ -475,15 +1441,60 @@ def _check_clean(root: Path, git: str) -> None:
         raise UpgradeError("tracked project files are modified; refusing release upgrade")
 
 
-def _deploy(root: Path, docker: str, uv: str, systemctl: str) -> None:
+def _deploy(
+    root: Path,
+    docker: str,
+    uv: str,
+    systemctl: str,
+    *,
+    env_path: Path | None = None,
+    allow_pull: bool = True,
+    install_offline: bool = False,
+    offline_wheelhouse: Path | None = None,
+    allowed_roots: set[Path] | None = None,
+) -> None:
     deploy = root / "deploy"
     try:
-        compose = compose_invocation(root, _compose_command(deploy / ".env", docker))
+        selected_env = env_path or deploy / ".env"
+        prefix = _compose_command(selected_env, docker)
+        compose = (
+            compose_invocation(root, prefix, env_path=selected_env)
+            if env_path is not None
+            else compose_invocation(root, prefix)
+        )
+        allowed_configs = {
+            candidate.resolve() / "deploy" / "compose.yaml"
+            for candidate in (allowed_roots or {root})
+        }
+        _assert_compose_identity_available(
+            root,
+            prefix,
+            env_path=selected_env,
+            allowed_config_paths=allowed_configs,
+        )
     except SetupError as error:
         raise UpgradeError(str(error)) from error
-    _run([uv, "sync", "--locked"], cwd=root)
+    if allow_pull:
+        _run([uv, "sync", "--locked"], cwd=root)
+    elif install_offline:
+        if offline_wheelhouse is None or not offline_wheelhouse.is_dir():
+            raise UpgradeError("offline bundle wheelhouse is missing")
+        _run(
+            [
+                uv,
+                "sync",
+                "--locked",
+                "--offline",
+                "--no-cache",
+                "--no-index",
+                "--find-links",
+                str(offline_wheelhouse.resolve()),
+            ],
+            cwd=root,
+        )
     _run([*compose, "config", "--quiet"], cwd=deploy)
-    _run([*compose, "pull"], cwd=deploy)
+    if allow_pull:
+        _run([*compose, "pull"], cwd=deploy)
     _run([*compose, "up", "-d", "--wait", "--pull", "never"], cwd=deploy)
     if _manager_unit_installed():
         _run([systemctl, "--user", "daemon-reload"], cwd=root)
@@ -617,6 +1628,7 @@ def _git_raw(
     *,
     input_text: str | None = None,
     gpg: bool = False,
+    gnupg_home: Path | None = None,
 ) -> subprocess.CompletedProcess[str]:
     with tempfile.TemporaryDirectory(prefix="tangleark-git-") as temporary:
         home = Path(temporary)
@@ -626,7 +1638,7 @@ def _git_raw(
         return subprocess.run(
             _git_argv(git, hooks, args),
             cwd=repo,
-            env=_git_environment(home, gpg=gpg),
+            env=_git_environment(home, gpg=gpg, gnupg_home=gnupg_home),
             input=input_text,
             text=True,
             capture_output=True,
@@ -656,7 +1668,7 @@ def _git_argv(git: str, hooks: Path, args: list[str]) -> list[str]:
     return command
 
 
-def _git_environment(home: Path, *, gpg: bool) -> dict[str, str]:
+def _git_environment(home: Path, *, gpg: bool, gnupg_home: Path | None = None) -> dict[str, str]:
     env = {
         "PATH": _APPROVED_GIT_PATH,
         "HOME": str(home),
@@ -668,9 +1680,12 @@ def _git_environment(home: Path, *, gpg: bool) -> dict[str, str]:
         "LC_ALL": "C",
     }
     if gpg:
-        env["HOME"] = os.environ.get("HOME", "/")
-        if gnupg := os.environ.get("GNUPGHOME"):
-            env["GNUPGHOME"] = gnupg
+        if gnupg_home is not None:
+            env["GNUPGHOME"] = str(gnupg_home)
+        else:
+            env["HOME"] = os.environ.get("HOME", "/")
+            if gnupg := os.environ.get("GNUPGHOME"):
+                env["GNUPGHOME"] = gnupg
     return env
 
 

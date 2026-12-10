@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 import hashlib
+import json
+import os
+import platform
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -116,10 +120,31 @@ def test_configure_is_idempotent_and_preserves_generated_secret(
 
     assert path.read_text(encoding="utf-8") == first
     assert "TANGLEARK_MANAGER_TOKEN=" in first
+    assert "TANGLEARK_RUNTIME_MODE=online" in first
+    compose_identity = next(
+        line.split("=", 1)[1]
+        for line in first.splitlines()
+        if line.startswith("TANGLEARK_COMPOSE_PROJECT=")
+    )
+    assert compose_identity.startswith("tangleark-")
     assert "TANGLEARK_ROUTE_IDENTITY=" not in first
     assert f"TANGLEARK_STAGING_PATH={tmp_path / 'staging'}" in first
     assert path.stat().st_mode & 0o777 == 0o600
     assert (archive / "tangleark_fixture.zim").read_bytes() == b"fixture"
+
+    path.write_text(
+        "\n".join(
+            line
+            for line in first.splitlines()
+            if not line.startswith(("TANGLEARK_RUNTIME_MODE=", "TANGLEARK_COMPOSE_PROJECT="))
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    configure(plan)
+    migrated = path.read_text(encoding="utf-8")
+    assert "TANGLEARK_RUNTIME_MODE=offline" in migrated
+    assert "TANGLEARK_COMPOSE_PROJECT=tangleark" in migrated
 
     retired_sharing_values = {
         "TANGLEARK_ROUTE_IDENTITY": f"ta1_{'x' * 43}",
@@ -213,12 +238,15 @@ def test_start_uses_only_images_pulled_during_the_validated_phase(
     )
     monkeypatch.setattr(setup_impl, "_run", lambda argv, cwd: observed.append((argv, cwd)))
     monkeypatch.setattr(setup_impl, "install_manager_service", lambda plan: tmp_path / "unit")
+    monkeypatch.setattr(setup_impl, "_assert_compose_identity_available", lambda *_args: None)
 
     setup_impl.start(plan)
 
     compose = [
         "docker",
         "compose",
+        "--project-name",
+        "tangleark",
         "--env-file",
         str((deploy / ".env").resolve()),
         "--file",
@@ -228,8 +256,12 @@ def test_start_uses_only_images_pulled_during_the_validated_phase(
     ]
     assert ([*compose, "up", "-d", "--wait", "--pull", "never"], deploy) in observed
     assert all("HOSTILE" not in " ".join(command) for command, _cwd in observed)
-    assert observed[-2] == (
+    assert observed[-3] == (
         ["systemctl", "--user", "enable", "--now", "tangleark-manager.service"],
+        tmp_path,
+    )
+    assert observed[-2] == (
+        ["systemctl", "--user", "enable", "--now", "tangleark-software-update.timer"],
         tmp_path,
     )
     assert observed[-1] == (
@@ -279,6 +311,22 @@ def test_manager_service_uses_loopback_and_only_required_write_paths(tmp_path: P
     assert "RestrictSUIDSGID=true" in content
     assert "ProtectSystem=strict" in content
     assert service.stat().st_mode & 0o777 == 0o600
+    helper = service.with_name("tangleark-software-update.service")
+    timer = service.with_name("tangleark-software-update.timer")
+    helper_content = helper.read_text(encoding="utf-8")
+    assert "software-update-helper" in helper_content
+    assert "Type=oneshot" in helper_content
+    assert "EnvironmentFile=" not in helper_content
+    assert "IPAddressDeny=any" in helper_content
+    assert "IPAddressAllow=localhost" in helper_content
+    assert "ReadWritePaths=" in helper_content
+    assert str(service.parent) in helper_content
+    assert service.parent.name == "tangleark-managed"
+    assert str(service.parent.parent / "unrelated.service") not in helper_content
+    assert str(status.parent / "software") not in content
+    assert "OnUnitActiveSec=24h" in timer.read_text(encoding="utf-8")
+    assert helper.stat().st_mode & 0o777 == 0o600
+    assert timer.stat().st_mode & 0o777 == 0o600
 
     (deploy / ".env").write_text(
         "TANGLEARK_MANAGER_TOKEN=secret\n"
@@ -554,6 +602,79 @@ def test_compose_prefix_cannot_inject_another_file(tmp_path: Path) -> None:
             setup_impl.compose_invocation(tmp_path, injected)
 
 
+def test_durable_compose_identity_isolates_installations_and_rejects_collision(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    roots = [tmp_path / "alpha", tmp_path / "beta"]
+    identities = ["tangleark-alpha", "tangleark-beta"]
+    for root, identity in zip(roots, identities, strict=True):
+        deploy = root / "deploy"
+        deploy.mkdir(parents=True)
+        (deploy / "compose.yaml").write_bytes(
+            (Path(__file__).parents[1] / "deploy/compose.yaml").read_bytes()
+        )
+        (deploy / ".env").write_text(f"TANGLEARK_COMPOSE_PROJECT={identity}\n", encoding="utf-8")
+    commands = [setup_impl.compose_invocation(root, ("docker", "compose")) for root in roots]
+    assert commands[0][commands[0].index("--project-name") + 1] == identities[0]
+    assert commands[1][commands[1].index("--project-name") + 1] == identities[1]
+    assert set(commands[0]).isdisjoint({identities[1]})
+    assert set(commands[1]).isdisjoint({identities[0]})
+
+    inventory = json.dumps(
+        [
+            {
+                "Name": identities[0],
+                "ConfigFiles": str((roots[0] / "deploy/compose.yaml").resolve()),
+            }
+        ]
+    )
+    monkeypatch.setattr(
+        setup_impl.subprocess,
+        "run",
+        lambda *_args, **_kwargs: subprocess.CompletedProcess([], 0, inventory, ""),
+    )
+    setup_impl._assert_compose_identity_available(roots[0], ("docker", "compose"))
+    (roots[1] / "deploy/.env").write_text(
+        f"TANGLEARK_COMPOSE_PROJECT={identities[0]}\n", encoding="utf-8"
+    )
+    setup_impl._assert_compose_identity_available(
+        roots[1],
+        ("docker", "compose"),
+        allowed_config_paths={
+            roots[0] / "deploy/compose.yaml",
+            roots[1] / "deploy/compose.yaml",
+        },
+    )
+    with pytest.raises(SetupError, match="belongs to another installation"):
+        setup_impl._assert_compose_identity_available(roots[1], ("docker", "compose"))
+
+
+def test_actual_systemd_sandbox_confines_atomic_unit_replace(tmp_path: Path) -> None:
+    if os.environ.get("TANGLEARK_RUN_USER_SYSTEMD_PROOF") != "1":
+        pytest.skip("user-scope systemd proof requires explicit opt-in")
+    systemctl = shutil.which("systemctl")
+    systemd_run = shutil.which("systemd-run")
+    if platform.system() != "Linux" or not systemctl or not systemd_run:
+        pytest.skip("Linux systemd user manager is required for sandbox integration")
+    probe = subprocess.run(
+        [systemctl, "--user", "show-environment"], capture_output=True, check=False
+    )
+    if probe.returncode != 0:
+        pytest.skip("running systemd user manager is required for sandbox integration")
+    script = Path(__file__).parents[1] / "scripts/prove-updater-systemd-sandbox.sh"
+    result = subprocess.run(
+        ["sh", str(script), str(tmp_path / "proof")],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, (
+        f"user-scope systemd proof failed\nstdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+    )
+    assert "dedicated atomic replace" in result.stdout
+
+
 def test_extracted_release_uses_exact_digest_and_explicit_compose_paths(tmp_path: Path) -> None:
     root, deploy = _extracted_release_tree(tmp_path)
 
@@ -562,6 +683,8 @@ def test_extracted_release_uses_exact_digest_and_explicit_compose_paths(tmp_path
     assert command == (
         "docker",
         "compose",
+        "--project-name",
+        "tangleark",
         "--env-file",
         str((deploy / ".env").resolve()),
         "--file",

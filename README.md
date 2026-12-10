@@ -88,6 +88,77 @@ switches back to the prior exact commit, restores the configuration backup, and 
 release. The checkout must have no modified tracked files; archives and generated runtime state
 remain outside the checkout and are not replaced by a software upgrade.
 
+The operator-owned `TANGLEARK_RUNTIME_MODE` in `deploy/.env` is the durable authority for software
+update networking. `online` permits the separate updater helper to use its narrow GitHub transport;
+`offline` (ARK mode) permits only authenticated local import and rollback. A missing, unreadable, or
+invalid value fails closed as Offline in the helper even when the manager has never started. Set the
+value through deployment configuration and reinstall/restart the units; the manager does not cache
+or override it. The automatic-update preference is **On** when its preference record is missing,
+both on fresh installs and after migration; choosing Off writes an explicit durable record.
+
+Offline import requires three public release files: the attested payload, its unchanged checksum,
+and separate signed-tag evidence. The
+`tangleark-TAG-offline.tar.gz` is built with its final public name and promoted byte-for-byte from
+the pre-tag workflow. It contains the exact release archive and checksum, candidate provenance, a
+complete `wheels/`
+wheelhouse, and `images/*.tar` containing every digest-pinned OCI image named by the signed Compose
+file. Its precomputed `.sha256` file is promoted unchanged. The separately attested
+`tangleark-TAG.signed-tag.bundle` supplies the signed tag evidence and must remain outside the
+extracted payload directory. The payload manifest digest must appear once as
+`TangleArk-Offline-Manifest-SHA256` in that signed tag annotation.
+The amd64 wheelhouse includes and is network-isolation-tested against every supported CPython ABI,
+3.11 through 3.14.
+**Offline-update architecture:** the v0.1 offline-update asset is explicitly amd64/x86_64-only,
+and import rejects every other host architecture before loading an image. Ordinary online
+installation continues to support both x86_64 and arm64.
+
+### Coming soon
+
+Authenticated arm64 offline-update bundles are tracked in
+[GitHub issue #18](https://github.com/Jason-Vaughan/TangleArk/issues?q=is%3Aissue+18). Until that issue is
+closed in a release, arm64 operators must use the authenticated online update path.
+The release workflows reproducibly build and attest the unchanged payload with
+`scripts/build-offline-update-bundle.sh`; the pre-tag workflow reports the digest that the release
+signer must put in the tag. The final workflow does not extract or repack the published payload; it
+publishes the signed-tag bundle as separate evidence. Import authenticates both assets together,
+rejects signed evidence inserted into the payload directory and any missing/extra/changed payload
+file, and lets `uv` verify all locked wheel hashes with
+`--offline --no-cache --no-index`, loads the OCI archives, and verifies every signed image digest before
+activation. It never pulls or uses a package cache. Ordinary import rejects replay, downgrade, and
+prerelease tags. A prior authenticated release is restored separately with
+`software-update-rollback`; the manager Settings page exposes the same explicit action when a
+durable last-known-good selection exists.
+
+After verifying the publisher-supplied outer checksum and extracting the unchanged payload archive,
+one local command imports it with the separate signed evidence (paths shown explicitly so no ambient
+repository, cache, or evidence is selected):
+
+```bash
+cd /media
+sha256sum -c tangleark-v0.1.2-offline.tar.gz.sha256
+tar -xzf tangleark-v0.1.2-offline.tar.gz
+```
+
+```bash
+uv run tangleark software-update-import \
+  --bundle /media/tangleark-v0.1.2-offline \
+  --archive /media/tangleark-v0.1.2-offline/tangleark-v0.1.2.tar.gz \
+  --checksum /media/tangleark-v0.1.2-offline/tangleark-v0.1.2.tar.gz.sha256 \
+  --provenance /media/tangleark-v0.1.2-offline/tangleark-v0.1.2.provenance.json \
+  --signed-tag-bundle /media/tangleark-v0.1.2.signed-tag.bundle \
+  --trust-key /var/lib/tangleark/trust/release-signing-key.asc \
+  --tag v0.1.2 --project-root /srv/tangleark/current \
+  --status-root /var/lib/tangleark/status --release-root /var/lib/tangleark/software \
+  --current-version v0.1.1 --current-commit FULL_40_CHARACTER_SHA \
+  --current-installed-at 2026-12-01T00:00:00+00:00
+```
+
+`TANGLEARK_COMPOSE_PROJECT` is also durable operator-owned configuration. Fresh installations get a
+collision-resistant project name; migration preserves the historical `tangleark` identity. Every
+setup, upgrade, recovery, rollback, and health path passes the exact name with `--project-name` and
+refuses an identity already owned by another Compose configuration, so installations cannot address
+each other's containers, networks, volumes, or environment.
+
 Release bundles are generated only from a tag that resolves to the current exact commit. The
 candidate flag is reserved for CI's pre-tag extracted-source smoke test and must not be used for a
 published release. The attached bundle is a reproducible source snapshot; in-place upgrades use

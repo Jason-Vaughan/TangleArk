@@ -7,6 +7,7 @@ import json
 import logging
 import os
 from collections.abc import Sequence
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
 from tangleark.backup import (
@@ -31,6 +32,12 @@ from tangleark.manager import (
 )
 from tangleark.registry import RegistryError, load_and_validate_registry
 from tangleark.setup import SetupError, configure, preflight, start
+from tangleark.software_update import (
+    SoftwareUpdateError,
+    import_local_release,
+    rollback_local_release,
+    run_update_helper,
+)
 from tangleark.upgrade import UpgradeError, upgrade
 
 LOGGER = logging.getLogger("tangleark")
@@ -212,11 +219,54 @@ def build_parser() -> argparse.ArgumentParser:
     serve_parser.add_argument("--archive-host-header", default="localhost")
     serve_parser.add_argument("--manager-origin", default="http://127.0.0.1:8081")
     serve_parser.add_argument("--deploy-root", type=Path, default=Path("deploy"))
+    serve_parser.add_argument("--project-root", type=Path, default=Path.cwd())
     serve_parser.add_argument("--zimcheck", default="zimcheck")
     serve_parser.add_argument("--host", default="127.0.0.1")
     serve_parser.add_argument("--port", type=int, default=8081)
     serve_parser.add_argument("--token-env", default="TANGLEARK_MANAGER_TOKEN")
     serve_parser.add_argument("--offline", action="store_true")
+    helper_parser = subcommands.add_parser("software-update-helper", help=argparse.SUPPRESS)
+    helper_parser.add_argument("--project-root", type=Path, required=True)
+    helper_parser.add_argument("--status-root", type=Path, required=True)
+    helper_parser.add_argument("--release-root", type=Path, required=True)
+    helper_parser.add_argument("--current-version", required=True)
+    helper_parser.add_argument("--current-commit", required=True)
+    helper_parser.add_argument("--current-installed-at", required=True)
+    helper_parser.add_argument("--trust-key", type=Path, required=True)
+    helper_parser.add_argument("--config-path", type=Path, required=True)
+    import_parser = subcommands.add_parser(
+        "software-update-import",
+        help="import an authenticated amd64/x86_64 offline-update bundle",
+    )
+    import_parser.add_argument("--project-root", type=Path, required=True)
+    import_parser.add_argument("--status-root", type=Path, required=True)
+    import_parser.add_argument("--release-root", type=Path, required=True)
+    import_parser.add_argument("--archive", type=Path, required=True)
+    import_parser.add_argument("--checksum", type=Path, required=True)
+    import_parser.add_argument("--provenance", type=Path, required=True)
+    import_parser.add_argument(
+        "--signed-tag-bundle",
+        type=Path,
+        required=True,
+        help="separately published signed-tag bundle outside the offline payload directory",
+    )
+    import_parser.add_argument("--trust-key", type=Path, required=True)
+    import_parser.add_argument("--tag", required=True)
+    import_parser.add_argument("--current-version", default=_installed_release_tag())
+    import_parser.add_argument("--current-commit", required=True)
+    import_parser.add_argument("--current-installed-at", required=True)
+    import_parser.add_argument(
+        "--bundle",
+        type=Path,
+        required=True,
+        help="publisher bundle directory (v0.1 offline assets require amd64/x86_64)",
+    )
+    rollback_parser = subcommands.add_parser("software-update-rollback")
+    rollback_parser.add_argument("--project-root", type=Path, required=True)
+    rollback_parser.add_argument("--status-root", type=Path, required=True)
+    rollback_parser.add_argument("--release-root", type=Path, required=True)
+    rollback_parser.add_argument("--trust-key", type=Path, required=True)
+    rollback_parser.add_argument("--current-version", default=_installed_release_tag())
     return parser
 
 
@@ -372,6 +422,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         token = os.environ.get(args.token_env, "")
         manager_origin = os.environ.get("TANGLEARK_MANAGER_ORIGIN", args.manager_origin)
         try:
+            runtime_mode = os.environ.get("TANGLEARK_RUNTIME_MODE", "offline")
+            if runtime_mode not in {"online", "offline"}:
+                raise ManagerError("TANGLEARK_RUNTIME_MODE must be online or offline")
             reload_value = os.environ.get("TANGLEARK_MANAGER_RELOAD_COMMAND")
             reload_command = (
                 parse_reload_command(reload_value)
@@ -389,21 +442,87 @@ def main(argv: Sequence[str] | None = None) -> int:
                     archive_origin=args.archive_origin,
                     archive_host_header=args.archive_host_header,
                     manager_origin=manager_origin,
-                    offline_mode=args.offline,
+                    offline_mode=args.offline or runtime_mode == "offline",
                     deploy_root=args.deploy_root,
                     browser_manager_url=os.environ.get("TANGLEARK_BROWSER_MANAGER_URL") or None,
                     zimcheck_executable=args.zimcheck,
                     reload_command=reload_command,
+                    project_root=args.project_root,
+                    release_tag=os.environ.get("TANGLEARK_RELEASE_TAG", _installed_release_tag()),
+                    release_commit=os.environ.get("TANGLEARK_RELEASE_COMMIT", ""),
+                    release_installed_at=os.environ.get(
+                        "TANGLEARK_RELEASE_INSTALLED_AT", "Unknown"
+                    ),
                 ),
                 host=args.host,
                 port=args.port,
             )
-            return 0
         except (ManagerError, OSError) as error:
             LOGGER.error("%s", error)
             return 2
+        return 0
+
+    if args.command == "software-update-helper":
+        try:
+            run_update_helper(
+                project_root=args.project_root,
+                status_root=args.status_root,
+                release_root=args.release_root,
+                current_version=args.current_version,
+                current_commit=args.current_commit,
+                current_installed_at=args.current_installed_at,
+                trust_key=args.trust_key,
+                config_path=args.config_path,
+            )
+        except (SoftwareUpdateError, OSError) as error:
+            LOGGER.error("%s", error)
+            return 2
+        return 0
+
+    if args.command == "software-update-import":
+        try:
+            import_local_release(
+                project_root=args.project_root,
+                status_root=args.status_root,
+                release_root=args.release_root,
+                archive=args.archive,
+                checksum=args.checksum,
+                provenance=args.provenance,
+                source_repo=args.signed_tag_bundle,
+                trust_key=args.trust_key,
+                tag=args.tag,
+                current_version=args.current_version,
+                current_commit=args.current_commit,
+                current_installed_at=args.current_installed_at,
+                bundle_root=args.bundle,
+            )
+        except (SoftwareUpdateError, OSError) as error:
+            LOGGER.error("%s", error)
+            return 2
+        return 0
+
+    if args.command == "software-update-rollback":
+        try:
+            rollback_local_release(
+                project_root=args.project_root,
+                status_root=args.status_root,
+                release_root=args.release_root,
+                trust_key=args.trust_key,
+                current_version=args.current_version,
+            )
+        except (SoftwareUpdateError, OSError) as error:
+            LOGGER.error("%s", error)
+            return 2
+        return 0
 
     raise AssertionError("argparse accepted an unhandled command")
+
+
+def _installed_release_tag() -> str:
+    try:
+        return f"v{version('tangleark')}"
+    except PackageNotFoundError:
+        return "Unknown"
 
 
 if __name__ == "__main__":  # pragma: no cover

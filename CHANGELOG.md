@@ -27,6 +27,9 @@ All notable changes to this project are documented here. Format: [Keep a Changel
   synthetic review routes, and any evidence fetch not pinned to an immutable allowed URL shape.
 - Keep internal CI origin accommodation out of the public projection; public validation accepts
   only the canonical public repository origin.
+- Rotate the v0.1.1 release-signing identity from the v0.1.0 identity because the prior private
+  custody was lost; pin the replacement public key and fail closed unless its exact fingerprint is
+  the sole imported release identity.
 
 ## [0.1.0] - 2026-12-10
 

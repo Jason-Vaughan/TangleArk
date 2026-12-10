@@ -24,8 +24,9 @@ response times are best effort.
 
 Stable release tags are annotated and signed by the TangleArk release key. Its reviewed armored
 public key is [`.github/release-signing-key.asc`](.github/release-signing-key.asc), with fingerprint
-`27BF DC73 359D 2D1B EB13 AA07 4AF5 1AD4 8F61 28A1` (compact form
-`27BFDC73359D2D1BEB13AA074AF51AD48F6128A1`). The release workflow rejects a lightweight,
+`FEA2 2F2A BAB0 0E7D B017 556F 139A 02DE A33E 9491` (compact form
+`FEA22F2ABAB00E7DB017556F139A02DEA33E9491`). v0.1.1 rotates from the v0.1.0 release identity
+because the prior identity's private custody was lost. The release workflow rejects a lightweight,
 unsigned, untrusted or wrong-commit tag before it builds a bundle. It emits authenticated
 provenance for the exact Git archive and verifies that provenance before attestation.
 

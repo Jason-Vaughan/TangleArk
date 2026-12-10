@@ -101,9 +101,11 @@ The supported release artifact is this Git archive bundle, not a Python sdist or
 push of the exact annotated, signed `v0.1.1` tag builds the same bundle, verifies authenticated
 provenance, and records GitHub artifact attestation for it; verify the downloaded bundle with
 `gh attestation verify tangleark-v0.1.1.tar.gz -R Jason-Vaughan/TangleArk`. The reviewed release
-public key has fingerprint `27BFDC73359D2D1BEB13AA074AF51AD48F6128A1` and is stored at
-`.github/release-signing-key.asc`. The checksum remains an integrity check and is not a substitute
-for that authenticated provenance.
+public key for v0.1.1 and later has fingerprint
+`FEA22F2ABAB00E7DB017556F139A02DEA33E9491` and is stored at
+`.github/release-signing-key.asc`. v0.1.0 was signed by the prior release identity; v0.1.1 rotates
+that identity because its private custody was lost. The checksum remains an integrity check and is
+not a substitute for authenticated provenance.
 
 `collections.yaml` is the product registry. Its bundled JSON Schema and semantic validator
 reject unknown fields, duplicate IDs, unsupported languages, unsafe source URL templates,

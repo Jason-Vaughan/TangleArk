@@ -13,7 +13,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
-      TRUSTED_RELEASE_FINGERPRINT: 27BFDC73359D2D1BEB13AA074AF51AD48F6128A1
+      TRUSTED_RELEASE_FINGERPRINT: FEA22F2ABAB00E7DB017556F139A02DEA33E9491
     permissions:
       contents: read
       id-token: write

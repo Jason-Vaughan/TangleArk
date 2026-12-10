@@ -21,7 +21,7 @@ CI = ROOT / ".github" / "workflows" / "ci.yml"
 RELEASE_ATTESTATION = ROOT / ".github" / "workflows" / "release-attestation.yml"
 PRE_TAG_ARTIFACT = ROOT / ".github" / "workflows" / "pre-tag-artifact.yml"
 RELEASE_KEY = ROOT / ".github" / "release-signing-key.asc"
-RELEASE_FINGERPRINT = "27BFDC73359D2D1BEB13AA074AF51AD48F6128A1"
+RELEASE_FINGERPRINT = "FEA22F2ABAB00E7DB017556F139A02DEA33E9491"
 EVIDENCE_TAG = "v0.1.1"
 EVIDENCE_COMMIT = "b" * 40
 RESTORED_COMMIT = "a" * 40
@@ -1512,7 +1512,7 @@ def test_pre_tag_producer_has_minimal_permissions_and_cannot_publish() -> None:
 
 
 def test_release_public_key_and_fingerprint_are_reviewable() -> None:
-    """Only the armored public release identity is committed and documented."""
+    """Exactly one armored public release identity is committed and pinned."""
     key = RELEASE_KEY.read_text(encoding="utf-8")
     security = (ROOT / "SECURITY.md").read_text(encoding="utf-8")
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
@@ -1521,3 +1521,32 @@ def test_release_public_key_and_fingerprint_are_reviewable() -> None:
     assert "PRIVATE KEY" not in key
     assert RELEASE_FINGERPRINT in security
     assert RELEASE_FINGERPRINT in readme
+    inspected = subprocess.run(
+        [
+            "gpg",
+            "--batch",
+            "--no-options",
+            "--import-options",
+            "show-only",
+            "--dry-run",
+            "--with-colons",
+            "--import",
+            str(RELEASE_KEY),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    records = [line.split(":") for line in inspected.stdout.splitlines()]
+    assert sum(record[0] == "pub" for record in records) == 1
+    primary_fingerprints = []
+    awaiting_primary_fingerprint = False
+    for record in records:
+        if record[0] == "pub":
+            awaiting_primary_fingerprint = True
+        elif record[0] == "sub":
+            awaiting_primary_fingerprint = False
+        elif record[0] == "fpr" and awaiting_primary_fingerprint:
+            primary_fingerprints.append(record[9])
+            awaiting_primary_fingerprint = False
+    assert primary_fingerprints == [RELEASE_FINGERPRINT]

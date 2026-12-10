@@ -1127,6 +1127,7 @@
         let selectedLibrary = null;
         let pendingSupportReport = "";
         let currentHelpRoute = "";
+        let helpViewStack = [];
 
         function canonicalContentURL(candidate) {
           if (typeof candidate !== "string" || !candidate || candidate !== candidate.trim()) return null;
@@ -1315,13 +1316,7 @@
           return helpRouteIds.has(route) ? route : "";
         }
 
-        function helpLocation(route) {
-          const url = new URL(window.location.href);
-          url.hash = route;
-          return `${url.pathname}${url.search}${url.hash}`;
-        }
-
-        function showHelpRoute(route, { focus = true, restoreRoute = "" } = {}) {
+        function showHelpRoute(route, { focus = true, restoreFocus = null } = {}) {
           const target = helpViews.find((view) => view.id === route);
           if (!target) return false;
           helpViews.forEach((view) => {
@@ -1331,14 +1326,11 @@
           helpBack.hidden = route === "help-home";
           if (!focus) return true;
           if (route === "help-home") {
-            const returnLink = restoreRoute
-              ? helpDialog.querySelector(`.help-nav a[href="#${restoreRoute}"]`)
-              : null;
-            (returnLink || helpTitle).focus({ preventScroll: true });
-            if (returnLink) {
+            (restoreFocus || helpTitle).focus({ preventScroll: true });
+            if (restoreFocus) {
               setTimeout(() => {
                 if (currentHelpRoute === "help-home" && helpDialog.open) {
-                  returnLink.focus({ preventScroll: true });
+                  restoreFocus.focus({ preventScroll: true });
                 }
               }, 0);
             }
@@ -1350,25 +1342,15 @@
 
         function openHelp() {
           if (helpDialog.open) return;
-          const state = { ...(history.state || {}), helpRoute: "help-home", helpDepth: 1 };
-          history.pushState(state, "", helpLocation("help-home"));
+          helpViewStack = [{ route: "help-home", invoker: null }];
           helpDialog.showModal();
           showHelpRoute("help-home", { focus: false });
           helpTitle.focus();
         }
 
         function closeHelp() {
-          const depth = Number(history.state?.helpDepth);
-          if (Number.isInteger(depth) && depth > 0) {
-            if (helpDialog.open) helpDialog.close();
-            helpButton.focus();
-            history.go(-depth);
-            return;
-          }
-          const state = { ...(history.state || {}) };
-          delete state.helpRoute;
-          delete state.helpDepth;
-          history.replaceState(Object.keys(state).length ? state : null, "", helpLocation(""));
+          helpViewStack = [];
+          currentHelpRoute = "";
           if (helpDialog.open) helpDialog.close();
           helpButton.focus();
         }
@@ -1379,42 +1361,44 @@
           const route = link.hash.slice(1);
           if (!helpRouteIds.has(route)) return;
           event.preventDefault();
-          const depth = Number(history.state?.helpDepth);
-          const nextDepth = Number.isInteger(depth) && depth >= 0 ? depth + 1 : 1;
-          const state = { ...(history.state || {}), helpRoute: route, helpDepth: nextDepth };
-          history.pushState(state, "", helpLocation(route));
+          helpViewStack.push({ route, invoker: link });
           showHelpRoute(route);
         }
 
         function backHelp() {
-          if (!currentHelpRoute || currentHelpRoute === "help-home") return;
-          const returnRoute = currentHelpRoute;
-          const depth = Number(history.state?.helpDepth);
-          if (Number.isInteger(depth) && depth > 0) {
-            history.back();
-            return;
-          }
-          const state = { ...(history.state || {}), helpRoute: "help-home", helpDepth: 0 };
-          history.replaceState(state, "", helpLocation("help-home"));
-          showHelpRoute("help-home", { restoreRoute: returnRoute });
+          if (helpViewStack.length <= 1) return;
+          const departed = helpViewStack.pop();
+          const previous = helpViewStack.at(-1);
+          showHelpRoute(previous.route, { restoreFocus: departed.invoker });
         }
 
-        function syncHelpFromLocation() {
+        function openHelpFromLocation() {
           const route = helpRouteFromLocation();
-          const previousRoute = currentHelpRoute;
-          if (!route) {
-            currentHelpRoute = "";
-            if (helpDialog.open) helpDialog.close();
-            return;
+          if (!route || helpDialog.open) return;
+          helpViewStack = [{ route: "help-home", invoker: null }];
+          if (route !== "help-home") {
+            const invoker = helpDialog.querySelector(`.help-nav a[href="#${route}"]`);
+            helpViewStack.push({ route, invoker });
           }
-          if (!helpDialog.open) helpDialog.showModal();
-          if (history.state?.helpRoute !== route) {
-            const state = { ...(history.state || {}), helpRoute: route, helpDepth: 0 };
-            history.replaceState(state, "", helpLocation(route));
+          helpDialog.showModal();
+          showHelpRoute(route);
+        }
+
+        function containHelpFocus(event) {
+          if (event.key !== "Tab") return;
+          const controls = Array.from(
+            helpDialog.querySelectorAll('button:not([disabled]), a[href], input, select, textarea')
+          ).filter((control) => !control.closest("[hidden]"));
+          if (!controls.length) return;
+          const first = controls[0];
+          const last = controls.at(-1);
+          if (event.shiftKey && document.activeElement === first) {
+            event.preventDefault();
+            last.focus();
+          } else if (!event.shiftKey && document.activeElement === last) {
+            event.preventDefault();
+            first.focus();
           }
-          showHelpRoute(route, {
-            restoreRoute: route === "help-home" ? previousRoute : ""
-          });
         }
 
         async function readBoundedText(response, limit, label) {
@@ -1627,6 +1611,7 @@
         helpBack.addEventListener("click", backHelp);
         helpDialog.addEventListener("click", navigateHelp);
         helpDialog.addEventListener("keydown", (event) => {
+          containHelpFocus(event);
           if (event.key !== "Escape") return;
           event.preventDefault();
           closeHelp();
@@ -1792,7 +1777,6 @@
           } else {
             closeReader();
           }
-          syncHelpFromLocation();
         });
 
         form.addEventListener("submit", async (event) => {
@@ -1840,7 +1824,7 @@
         if (canonicalContentURL(initialArticle)) {
           openReader(initialArticle, "Offline article", { updateHistory: false });
         }
-        syncHelpFromLocation();
+        openHelpFromLocation();
       })();
     </script>
   </body>

@@ -1511,7 +1511,7 @@ def test_pre_tag_producer_has_minimal_permissions_and_cannot_publish() -> None:
     assert "persist-credentials: false" in workflow
 
 
-def test_release_public_key_and_fingerprint_are_reviewable() -> None:
+def test_release_public_key_and_fingerprint_are_reviewable(tmp_path: Path) -> None:
     """Exactly one armored public release identity is committed and pinned."""
     key = RELEASE_KEY.read_text(encoding="utf-8")
     security = (ROOT / "SECURITY.md").read_text(encoding="utf-8")
@@ -1521,11 +1521,15 @@ def test_release_public_key_and_fingerprint_are_reviewable() -> None:
     assert "PRIVATE KEY" not in key
     assert RELEASE_FINGERPRINT in security
     assert RELEASE_FINGERPRINT in readme
+    gnupg_home = tmp_path / "gnupg"
+    gnupg_home.mkdir(mode=0o700)
     inspected = subprocess.run(
         [
             "gpg",
             "--batch",
             "--no-options",
+            "--homedir",
+            str(gnupg_home),
             "--import-options",
             "show-only",
             "--dry-run",

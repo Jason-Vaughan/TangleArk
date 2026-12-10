@@ -18,6 +18,7 @@ cache/
 *.p12
 *.pfx
 credentials*.json
+deploy/private/
 
 # Local agent and project-lifecycle state is never public release content
 .codex.yaml

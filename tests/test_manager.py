@@ -15,6 +15,7 @@ from urllib.request import Request, urlopen
 import pytest
 
 import tangleark.manager as manager_module
+from tangleark.auth import initialize_fresh_auth
 from tangleark.fetch import AcquisitionError, AcquisitionResult
 from tangleark.library import active_version
 from tangleark.manager import (
@@ -382,6 +383,79 @@ def test_manager_assets_use_strict_csp_and_no_html_injection_sink(manager_server
     assert "transfer.progress_percent" in script
     assert "transfer.downloaded_bytes" not in script
     assert "transfer.expected_bytes" not in script
+    assert "Manager token" not in html
+    assert "localStorage" not in script
+    assert "sessionBearer" in script
+    assert "sessionCsrf" in script
+    assert "renderAuth('signed-in')" in script
+    assert "clearAuthFields()" in script
+    assert "authSubmit.hidden=signedIn" in script
+    assert 'id="password-row"' in html
+
+
+def test_fresh_settings_password_onboarding_issues_ephemeral_session(tmp_path: Path) -> None:
+    auth_path = tmp_path / "private" / "settings-auth.json"
+    initialize_fresh_auth(auth_path)
+    state = ManagerState(
+        _manager_config(
+            tmp_path,
+            auth_path=auth_path,
+            manager_origin="http://127.0.0.1:8081",
+        )
+    )
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _handler(state))
+    origin = f"http://127.0.0.1:{server.server_port}"
+    state.config = replace(state.config, manager_origin=origin)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        with urlopen(f"{origin}/api/auth/state") as response:
+            assert json.load(response) == {"mode": "setup"}
+        request = Request(
+            f"{origin}/api/auth/setup",
+            data=json.dumps(
+                {
+                    "password": "friendly settings password",
+                    "confirmation": "friendly settings password",
+                }
+            ).encode(),
+            method="POST",
+            headers={"Content-Type": "application/json", "Origin": origin},
+        )
+        with urlopen(request) as response:
+            session = json.load(response)
+        assert session["bearer"] != session["csrf"]
+        assert TOKEN not in session.values()
+        audit = state.config.audit_path.read_text(encoding="utf-8")
+        assert "friendly settings password" not in audit
+        assert session["bearer"] not in audit
+        assert session["csrf"] not in audit
+
+        request = Request(
+            f"{origin}/api/status",
+            headers={"Authorization": f"Bearer {session['bearer']}"},
+        )
+        with urlopen(request) as response:
+            assert json.load(response)["release"]["version"] == "Unknown"
+
+        request = Request(
+            f"{origin}/api/software-updates/check",
+            data=b"{}",
+            method="POST",
+            headers={
+                "Authorization": f"Bearer {session['bearer']}",
+                "Content-Type": "application/json",
+                "Origin": origin,
+                "X-TangleArk-CSRF": "wrong",
+            },
+        )
+        with pytest.raises(HTTPError) as error:
+            urlopen(request)
+        assert error.value.code == 403
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
 
 
 def test_authenticated_content_check_enforces_origin_and_csrf(

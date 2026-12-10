@@ -37,8 +37,10 @@ identifies the library while the compact status reports only readiness and snaps
 
 Archive pages are active, untrusted content. They remain on the read-only browser origin and have
 no credential or same-origin access to management. The operator manager binds loopback on a
-different port, requires a generated bearer secret for every API read, and additionally requires
-the exact manager origin plus a matching CSRF header for mutations.
+different port, verifies the Settings password through a private salted scrypt record, and issues
+ephemeral in-memory browser sessions. Mutations additionally require the exact manager origin plus
+an independent matching CSRF value. Credential state remains outside authenticated release slots
+and outside the status tree mounted into the archive-serving stack.
 
 The manager presents offered collections, installed immutable snapshots, storage/licence facts,
 and update state. Install/update always delegates to the same resumable checksum, full-zimcheck,

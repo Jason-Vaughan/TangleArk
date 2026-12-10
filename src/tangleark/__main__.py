@@ -10,6 +10,7 @@ from collections.abc import Sequence
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
+from tangleark.auth import AuthError, reset_settings_password
 from tangleark.backup import (
     BackupError,
     assess_resilience,
@@ -215,6 +216,9 @@ def build_parser() -> argparse.ArgumentParser:
     serve_parser.add_argument("--staging-root", type=Path, default=Path("staging"))
     serve_parser.add_argument("--status-json", type=Path, default=Path("deploy/status/update.json"))
     serve_parser.add_argument("--audit-log", type=Path, default=Path("deploy/status/audit.jsonl"))
+    serve_parser.add_argument(
+        "--auth-state", type=Path, default=Path("deploy/private/settings-auth.json")
+    )
     serve_parser.add_argument("--archive-origin", default="http://127.0.0.1:8080")
     serve_parser.add_argument("--archive-host-header", default="localhost")
     serve_parser.add_argument("--manager-origin", default="http://127.0.0.1:8081")
@@ -225,6 +229,13 @@ def build_parser() -> argparse.ArgumentParser:
     serve_parser.add_argument("--port", type=int, default=8081)
     serve_parser.add_argument("--token-env", default="TANGLEARK_MANAGER_TOKEN")
     serve_parser.add_argument("--offline", action="store_true")
+    reset_parser = manager_commands.add_parser(
+        "reset-settings-password", help="require a new host-local Settings password"
+    )
+    reset_parser.add_argument(
+        "--auth-state", type=Path, default=Path("deploy/private/settings-auth.json")
+    )
+    reset_parser.add_argument("--audit-log", type=Path, default=Path("deploy/status/audit.jsonl"))
     helper_parser = subcommands.add_parser("software-update-helper", help=argparse.SUPPRESS)
     helper_parser.add_argument("--project-root", type=Path, required=True)
     helper_parser.add_argument("--status-root", type=Path, required=True)
@@ -418,6 +429,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         return 0
 
+    if args.command == "manager" and args.manager_command == "reset-settings-password":
+        try:
+            reset_settings_password(args.auth_state.resolve(), args.audit_log.resolve())
+        except (AuthError, OSError) as error:
+            LOGGER.error("%s", error)
+            return 2
+        LOGGER.info("Settings password reset recorded; create a new password from this host")
+        return 0
+
     if args.command == "manager" and args.manager_command == "serve":
         token = os.environ.get(args.token_env, "")
         manager_origin = os.environ.get("TANGLEARK_MANAGER_ORIGIN", args.manager_origin)
@@ -453,6 +473,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     release_installed_at=os.environ.get(
                         "TANGLEARK_RELEASE_INSTALLED_AT", "Unknown"
                     ),
+                    auth_path=args.auth_state.resolve(),
                 ),
                 host=args.host,
                 port=args.port,

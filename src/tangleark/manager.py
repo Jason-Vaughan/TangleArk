@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-import hmac
+import ipaddress
 import json
 import os
 import shlex
@@ -23,6 +23,7 @@ from typing import Any
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
+from tangleark.auth import AuthError, SettingsAuth
 from tangleark.fetch import AcquisitionCancelled, AcquisitionError, acquire_collection
 from tangleark.library import (
     LibraryError,
@@ -89,6 +90,7 @@ class ManagerConfig:
     release_tag: str = "Unknown"
     release_commit: str = ""
     release_installed_at: str = "Unknown"
+    auth_path: Path | None = None
 
 
 def parse_reload_command(value: str) -> tuple[str, ...]:
@@ -141,6 +143,10 @@ class ManagerState:
         self.cancel_requested = threading.Event()
         self.available_updates: dict[str, UpdateCandidate] = {}
         self._check_generation = 0
+        try:
+            self.auth = SettingsAuth(config.auth_path, config.token)
+        except AuthError as error:
+            raise ManagerError(str(error)) from error
         self.software = SoftwareUpdateControl(
             status_root=config.status_path.parent,
             offline=config.offline_mode,
@@ -479,7 +485,7 @@ class ManagerState:
 def serve(config: ManagerConfig, host: str = "127.0.0.1", port: int = 8081) -> None:
     """Serve the authenticated operator UI until interrupted."""
     if len(config.token) < 32:
-        raise ManagerError("manager token must contain at least 32 characters")
+        raise ManagerError("internal Settings secret must contain at least 32 characters")
     if host not in {"127.0.0.1", "::1"}:
         raise ManagerError("manager listener must bind to loopback")
     if _normalized_endpoint(config.archive_origin) == _normalized_endpoint(config.manager_origin):
@@ -571,6 +577,12 @@ def _handler(state: ManagerState) -> type[BaseHTTPRequestHandler]:
             if path == "/manager.js":
                 self._send_asset(_MANAGER_JS, "text/javascript; charset=utf-8")
                 return
+            if path == "/api/auth/state":
+                try:
+                    self._json(HTTPStatus.OK, state.auth.public_state())
+                except AuthError as error:
+                    self._json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(error)})
+                return
             if not self._authenticated():
                 self._json(HTTPStatus.UNAUTHORIZED, {"error": "authentication required"})
                 return
@@ -609,12 +621,15 @@ def _handler(state: ManagerState) -> type[BaseHTTPRequestHandler]:
             if not self._host_valid():
                 self._json(HTTPStatus.MISDIRECTED_REQUEST, {"error": "host rejected"})
                 return
+            path = urlsplit(self.path).path
+            if path in {"/api/auth/login", "/api/auth/setup"}:
+                self._handle_auth(path)
+                return
             if not self._authenticated() or not self._csrf_valid():
                 self._json(HTTPStatus.FORBIDDEN, {"error": "authentication or origin rejected"})
                 return
             try:
                 payload = self._read_json()
-                path = urlsplit(self.path).path
                 if path == "/api/libraries/check-updates":
                     self._json(HTTPStatus.OK, {"updates": state.check_updates()})
                 elif path == "/api/software-updates/preference":
@@ -667,12 +682,21 @@ def _handler(state: ManagerState) -> type[BaseHTTPRequestHandler]:
                 LibraryError,
                 RegistryError,
                 ValueError,
+                AuthError,
             ) as error:
                 self._json(HTTPStatus.BAD_REQUEST, {"error": str(error)})
 
         def _authenticated(self) -> bool:
-            supplied = self.headers.get("Authorization", "").removeprefix("Bearer ")
-            return hmac.compare_digest(supplied, state.config.token)
+            try:
+                return state.auth.authenticate(self._bearer()) is not None
+            except AuthError:
+                return False
+
+        def _bearer(self) -> str:
+            values = self.headers.get_all("Authorization", failobj=[])
+            if len(values) != 1 or not values[0].startswith("Bearer "):
+                return ""
+            return values[0][len("Bearer ") :]
 
         def _host_valid(self) -> bool:
             """Accept exactly one normalized Host matching the configured manager origin."""
@@ -687,11 +711,66 @@ def _handler(state: ManagerState) -> type[BaseHTTPRequestHandler]:
             return supplied == expected
 
         def _csrf_valid(self) -> bool:
-            origin = self.headers.get("Origin", "")
-            csrf = self.headers.get("X-TangleArk-CSRF", "")
-            return origin == state.config.manager_origin and hmac.compare_digest(
-                csrf, state.config.token
-            )
+            csrf_values = self.headers.get_all("X-TangleArk-CSRF", failobj=[])
+            if len(csrf_values) != 1:
+                return False
+            try:
+                return self._origin_valid() and state.auth.csrf_valid(
+                    self._bearer(), csrf_values[0]
+                )
+            except AuthError:
+                return False
+
+        def _handle_auth(self, path: str) -> None:
+            if not self._origin_valid():
+                self._json(HTTPStatus.FORBIDDEN, {"error": "authentication origin rejected"})
+                return
+            try:
+                payload = self._read_json()
+                if path == "/api/auth/login":
+                    session = state.auth.login(_auth_required(payload, "password"))
+                    event = "settings_signed_in"
+                else:
+                    mode = state.auth.public_state()["mode"]
+                    if mode == "setup" and not self._local_setup_allowed():
+                        raise AuthError(
+                            "Create the first Settings password from a browser on this host"
+                        )
+                    access_code = payload.get("access_code")
+                    if access_code is not None and not isinstance(access_code, str):
+                        raise AuthError("Existing Settings access code must be text")
+                    session = state.auth.create_password(
+                        _auth_required(payload, "password"),
+                        _auth_required(payload, "confirmation"),
+                        legacy_access_code=access_code,
+                    )
+                    event = "settings_password_created"
+                state._audit(event)
+                self._json(
+                    HTTPStatus.OK,
+                    {"bearer": session.bearer, "csrf": session.csrf},
+                )
+            except (AuthError, ManagerError) as error:
+                state._audit("settings_authentication_rejected")
+                self._json(HTTPStatus.UNAUTHORIZED, {"error": str(error)})
+
+        def _origin_valid(self) -> bool:
+            values = self.headers.get_all("Origin", failobj=[])
+            return len(values) == 1 and values[0] == state.config.manager_origin
+
+        def _local_setup_allowed(self) -> bool:
+            try:
+                peer = ipaddress.ip_address(self.client_address[0])
+                origin_host = urlsplit(state.config.manager_origin).hostname
+                return (
+                    peer.is_loopback
+                    and origin_host is not None
+                    and ipaddress.ip_address(
+                        "127.0.0.1" if origin_host == "localhost" else origin_host
+                    ).is_loopback
+                )
+            except ValueError:
+                return False
 
         def _read_json(self) -> dict[str, Any]:
             try:
@@ -748,6 +827,14 @@ def _required(payload: dict[str, Any], field: str) -> str:
     if not isinstance(value, str) or not value.strip():
         raise ManagerError(f"{field} is required")
     return value.strip()
+
+
+def _auth_required(payload: dict[str, Any], field: str) -> str:
+    """Return credential text exactly as entered without normalization."""
+    value = payload.get(field)
+    if not isinstance(value, str) or not value:
+        raise ManagerError(f"{field} is required")
+    return value
 
 
 def _publish_browser_manager_config(config: ManagerConfig) -> None:
@@ -885,9 +972,15 @@ _MANAGER_HTML = """<!doctype html>
 <header><p class="eyebrow">TangleArk</p><h1>Library Manager</h1>
 <p>Install, activate, and roll back local knowledge packs.</p></header>
 <main>
-<section class="card connect"><label for="token">Manager token</label>
-<input id="token" type="password" autocomplete="current-password">
-<button id="connect" type="button">Connect</button></section>
+<section class="card" id="settings-auth"><h2>Settings access</h2>
+<p id="auth-status" class="notice">Checking Settings protection…</p>
+<div id="legacy-row" class="auth-field" hidden><label for="access-code">Existing Settings access code</label>
+<input id="access-code" type="password" autocomplete="current-password"></div>
+<div id="password-row" class="auth-field"><label id="password-label" for="settings-password">Settings password</label>
+<input id="settings-password" type="password" autocomplete="current-password"></div>
+<div id="confirm-row" class="auth-field" hidden><label for="settings-confirmation">Confirm password</label>
+<input id="settings-confirmation" type="password" autocomplete="new-password"></div>
+<button id="auth-submit" type="button">Sign in</button></section>
 <section class="card"><div class="section-title"><h2>Libraries</h2>
 <button id="check-updates" class="secondary" type="button">Check for updates</button>
 <button id="cancel" class="secondary" type="button" hidden>Cancel download</button></div>
@@ -913,8 +1006,9 @@ body{font:16px/1.45 system-ui,sans-serif;max-width:960px;margin:0 auto;padding:4
 background:var(--bg);color:var(--ink)}header{margin-bottom:28px}.eyebrow{color:var(--accent);
 font-weight:800;letter-spacing:.12em;text-transform:uppercase}h1{font-size:clamp(2rem,6vw,4rem);
 margin:.1em 0}h2,h3{margin-top:0}.card,.library{background:var(--panel);border:1px solid var(--line);
-padding:20px;border-radius:14px;margin:14px 0}.library{background:#111a16}.row,.connect,.section-title,
+padding:20px;border-radius:14px;margin:14px 0}.library{background:#111a16}.row,.section-title,
 .snapshot{display:flex;gap:10px;align-items:center;flex-wrap:wrap}.section-title{justify-content:space-between}
+.auth-field{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin:10px 0}
 label{color:var(--muted)}button,input{font:inherit;padding:10px 12px;border-radius:8px}
 button{background:var(--accent);color:#07110b;border:0;font-weight:750;cursor:pointer}
 button.secondary{background:transparent;color:var(--ink);border:1px solid var(--line)}button.danger{color:var(--danger)}
@@ -927,16 +1021,44 @@ background:#254231;color:var(--accent)}pre{white-space:pre-wrap;color:var(--mute
 _MANAGER_JS = r"""
 'use strict';
 const byId=(id)=>document.getElementById(id);
-const token=byId('token'),libraries=byId('libraries'),operation=byId('operation');
+const password=byId('settings-password'),confirmation=byId('settings-confirmation');
+const accessCode=byId('access-code'),authStatus=byId('auth-status'),authSubmit=byId('auth-submit');
+const libraries=byId('libraries'),operation=byId('operation');
 const cancel=byId('cancel'),checkUpdates=byId('check-updates');
 const softwareCheck=byId('software-check'),softwareAutomatic=byId('software-automatic');
 const softwareStatus=byId('software-status'),softwareInstall=byId('software-install');
 const softwareRollback=byId('software-rollback');
-let availableUpdates=new Map(),lastCheckMessage='',offlineMode=false;
-const headers=()=>({'Authorization':'Bearer '+token.value,
-  'X-TangleArk-CSRF':token.value,'Content-Type':'application/json'});
+let availableUpdates=new Map(),lastCheckMessage='',offlineMode=false,authMode='password';
+let sessionBearer='',sessionCsrf='';
+const headers=()=>({'Authorization':'Bearer '+sessionBearer,
+  'X-TangleArk-CSRF':sessionCsrf,'Content-Type':'application/json'});
 async function api(path,options={}){options.headers=headers();const response=await fetch(path,options);
   const body=await response.json();if(!response.ok)throw Error(body.error||response.status);return body}
+function clearAuthFields(){password.value='';confirmation.value='';accessCode.value=''}
+function renderAuth(mode){authMode=mode;clearAuthFields();
+  const setup=mode==='setup',legacy=mode==='legacy',signedIn=mode==='signed-in';
+  byId('password-row').hidden=signedIn;byId('legacy-row').hidden=signedIn||!legacy;
+  byId('confirm-row').hidden=signedIn||!(setup||legacy);authSubmit.hidden=signedIn;
+  if(signedIn){authStatus.textContent='Signed in to Settings for this browser session.';return}
+  byId('password-label').textContent=setup||legacy?'Create Settings password':'Settings password';
+  password.autocomplete=setup||legacy?'new-password':'current-password';
+  authSubmit.textContent=setup?'Create password':legacy?'Replace access code with password':'Sign in';
+  authStatus.textContent=setup
+    ?'Create a password to protect changes in Settings. Reading your library never needs it.'
+    :legacy?'Enter your existing Settings access code, then create a password. No credential is exposed or sent to the archive site.'
+    :'Enter your Settings password to make protected changes.'}
+async function initializeAuth(){try{const response=await fetch('/api/auth/state');const body=await response.json();
+  if(!response.ok)throw Error(body.error||response.status);renderAuth(body.mode)}
+  catch(error){authStatus.textContent=error.message;authSubmit.disabled=true}}
+authSubmit.addEventListener('click',async()=>{authSubmit.disabled=true;try{let result;
+  if(authMode==='password')result=await fetch('/api/auth/login',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({password:password.value})});
+  else{const payload={password:password.value,confirmation:confirmation.value};
+    if(authMode==='legacy')payload.access_code=accessCode.value;
+    result=await fetch('/api/auth/setup',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)})}
+  const body=await result.json();if(!result.ok)throw Error(body.error||result.status);
+  sessionBearer=body.bearer;sessionCsrf=body.csrf;renderAuth('signed-in');await refresh()}
+  catch(error){clearAuthFields();authStatus.textContent=error.message}finally{authSubmit.disabled=false}});
 const element=(tag,text,className)=>{const node=document.createElement(tag);if(text!==undefined)node.textContent=text;
   if(className)node.className=className;return node};
 function action(label,handler,className){const button=element('button',label,className);button.type='button';
@@ -996,7 +1118,6 @@ function renderSoftware(status){const update=status.software_update;softwareAuto
 async function refresh(){try{const [catalog,status]=await Promise.all([api('/api/libraries'),api('/api/status')]);
   offlineMode=status.offline_mode===true;checkUpdates.disabled=offlineMode;
   renderLibraries(catalog.libraries,status);renderStatus(status);renderSoftware(status)}catch(error){operation.textContent=error.message}}
-byId('connect').addEventListener('click',refresh);
 checkUpdates.addEventListener('click',async()=>{checkUpdates.disabled=true;availableUpdates.clear();
   lastCheckMessage='';operation.textContent='Checking the official Kiwix catalog…';
   try{if(offlineMode)throw Error('Online checks are disabled in offline mode.');
@@ -1023,5 +1144,6 @@ softwareRollback.addEventListener('click',async()=>{softwareRollback.disabled=tr
   softwareStatus.textContent='Authenticating and restoring the previous release…';
   try{await api('/api/software-updates/rollback',{method:'POST',body:'{}'});await refresh()}
   catch(error){softwareStatus.textContent=error.message}finally{softwareRollback.disabled=false}});
-window.setInterval(()=>{if(token.value)refresh()},2000);
+initializeAuth();
+window.setInterval(()=>{if(sessionBearer)refresh()},2000);
 """

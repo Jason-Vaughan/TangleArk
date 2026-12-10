@@ -138,6 +138,7 @@ def configure(plan: SetupPlan, *, hostname: str = "localhost") -> Path:
     plan.staging_root.mkdir(parents=True, exist_ok=True)
     plan.status_root.mkdir(parents=True, exist_ok=True)
     env_path = deploy_root / ".env"
+    fresh_install = not env_path.exists()
     default_runtime_mode = "offline" if env_path.exists() else "online"
     default_compose_project = (
         "tangleark" if env_path.exists() else f"tangleark-{secrets.token_hex(6)}"
@@ -189,6 +190,8 @@ def configure(plan: SetupPlan, *, hostname: str = "localhost") -> Path:
         "".join(f"{key}={_env_value(value)}\n" for key, value in sorted(values.items())).encode(),
         mode=0o600,
     )
+    if fresh_install:
+        _initialize_fresh_settings_auth(_settings_auth_path(plan))
     install_fixture(plan)
     return env_path
 
@@ -276,6 +279,11 @@ def install_manager_service(
     if _read_regular_optional(env_path) is None:
         raise SetupError("deploy/.env is missing; configure the deployment first")
     environment = _ensure_deployment_authorities(env_path)
+    auth_directory = _open_nofollow_directory(_settings_auth_path(plan).parent, create=True)
+    try:
+        os.fchmod(auth_directory, 0o700)
+    finally:
+        os.close(auth_directory)
     runtime_mode = environment.get("TANGLEARK_RUNTIME_MODE", "offline")
     if runtime_mode not in {"online", "offline"}:
         raise SetupError("deploy/.env must define TANGLEARK_RUNTIME_MODE as online or offline")
@@ -312,6 +320,8 @@ def install_manager_service(
         str(plan.status_root / "update.json"),
         "--audit-log",
         str(plan.status_root / "audit.jsonl"),
+        "--auth-state",
+        str(_settings_auth_path(plan)),
         "--archive-origin",
         f"http://127.0.0.1:{plan.port}",
         "--archive-host-header",
@@ -325,7 +335,12 @@ def install_manager_service(
     ]
     if runtime_mode == "offline":
         arguments.append("--offline")
-    writable_paths = [plan.archive_root, plan.staging_root, plan.status_root]
+    writable_paths = [
+        plan.archive_root,
+        plan.staging_root,
+        plan.status_root,
+        _settings_auth_path(plan).parent,
+    ]
     if uses_sudo:
         writable_paths.append(Path("/run/sudo"))
     writable = " ".join(_systemd_quote(str(path)) for path in writable_paths)
@@ -370,6 +385,23 @@ WantedBy=default.target
         current_installed_at=installed_at,
     )
     return service_path
+
+
+def _settings_auth_path(plan: SetupPlan) -> Path:
+    """Keep credentials outside release slots and the Caddy-mounted status tree."""
+    return plan.status_root.parent / "private" / "settings-auth.json"
+
+
+def _initialize_fresh_settings_auth(path: Path) -> None:
+    """Mark a fresh install without importing target-release code during A/B activation."""
+    # Import lazily: an older updater helper loads a target setup.py before it
+    # switches to the target virtual environment, but never calls configure().
+    from tangleark.auth import AuthError, initialize_fresh_auth
+
+    try:
+        initialize_fresh_auth(path)
+    except AuthError as error:
+        raise SetupError(str(error)) from error
 
 
 def _installed_release_tag() -> str:

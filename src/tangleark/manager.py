@@ -248,7 +248,9 @@ class ManagerState:
         part_path = self.config.staging_root / f".{filename}.upload.part"
         try:
             if part_path.exists() or part_path.is_symlink():
-                raise ManagerError("a prior local import is still staged; remove it before retrying")
+                raise ManagerError(
+                    "a prior local import is still staged; remove it before retrying"
+                )
             enforce_storage_budget(
                 self.config.archive_root,
                 self.config.staging_root,

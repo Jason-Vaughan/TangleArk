@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -11,6 +12,17 @@ import pytest
 
 import tangleark.setup as setup_impl
 from tangleark.setup import SetupError, configure, install_manager_service, preflight
+
+
+def _extracted_release_tree(tmp_path: Path) -> tuple[Path, Path]:
+    root = tmp_path / "release"
+    deploy = root / "deploy"
+    deploy.mkdir(parents=True)
+    reviewed = (Path(__file__).parents[1] / "deploy" / "compose.yaml").read_bytes()
+    assert hashlib.sha256(reviewed).hexdigest() == setup_impl._RELEASE_COMPOSE_SHA256
+    (deploy / "compose.yaml").write_bytes(reviewed)
+    (deploy / ".env").write_text("TANGLEARK_PORT=8080\n", encoding="utf-8")
+    return root, deploy
 
 
 def test_preflight_rejects_non_linux(tmp_path: Path, monkeypatch) -> None:
@@ -263,7 +275,7 @@ def test_manager_service_uses_loopback_and_only_required_write_paths(tmp_path: P
     assert f"ReadWritePaths={archive} {staging} {status}" in content
     assert "/run/sudo" not in content
     assert "NoNewPrivileges=true" in content
-    assert "CapabilityBoundingSet=\n" in content
+    assert "CapabilityBoundingSet=" not in content
     assert "RestrictSUIDSGID=true" in content
     assert "ProtectSystem=strict" in content
     assert service.stat().st_mode & 0o777 == 0o600
@@ -278,7 +290,9 @@ def test_manager_service_uses_loopback_and_only_required_write_paths(tmp_path: P
         user_config_root=tmp_path / "operator compose config",
         python_executable=tmp_path / "venv with spaces" / "python",
     )
-    assert "NoNewPrivileges=true" in operator_compose_service.read_text(encoding="utf-8")
+    operator_compose_content = operator_compose_service.read_text(encoding="utf-8")
+    assert "NoNewPrivileges=true" in operator_compose_content
+    assert "CapabilityBoundingSet=" not in operator_compose_content
 
     (deploy / ".env").write_text(
         "TANGLEARK_MANAGER_TOKEN=secret\n"
@@ -308,6 +322,130 @@ def test_manager_service_uses_loopback_and_only_required_write_paths(tmp_path: P
     )
     assert privileged_service.read_bytes() == privileged_before
     assert privileged_service.stat().st_mode & 0o777 == 0o600
+
+
+def test_manager_service_preserves_runnable_venv_interpreter(tmp_path: Path) -> None:
+    deploy = tmp_path / "checkout" / "deploy"
+    deploy.mkdir(parents=True)
+    (deploy / ".env").write_text("TANGLEARK_MANAGER_TOKEN=secret\n", encoding="utf-8")
+    plan = setup_impl.SetupPlan(
+        project_root=deploy.parent,
+        archive_root=tmp_path / "archive",
+        staging_root=tmp_path / "staging",
+        status_root=tmp_path / "status",
+        bind_address="127.0.0.1",
+        port=8080,
+        architecture="x86_64",
+        free_bytes=10_000,
+        docker="docker",
+        systemctl="systemctl",
+    )
+    venv_python = Path(sys.prefix) / "bin" / "python"
+    subprocess.run([venv_python, "-c", "import tangleark"], check=True)
+
+    service = install_manager_service(
+        plan,
+        user_config_root=tmp_path / "config",
+        python_executable=venv_python,
+    )
+
+    assert f"ExecStart={venv_python} -m tangleark" in service.read_text(encoding="utf-8")
+
+
+def test_manager_service_rejects_relative_python_interpreter(tmp_path: Path) -> None:
+    deploy = tmp_path / "checkout" / "deploy"
+    deploy.mkdir(parents=True)
+    (deploy / ".env").write_text("TANGLEARK_MANAGER_TOKEN=secret\n", encoding="utf-8")
+    plan = setup_impl.SetupPlan(
+        project_root=deploy.parent,
+        archive_root=tmp_path / "archive",
+        staging_root=tmp_path / "staging",
+        status_root=tmp_path / "status",
+        bind_address="127.0.0.1",
+        port=8080,
+        architecture="x86_64",
+        free_bytes=10_000,
+        docker="docker",
+        systemctl="systemctl",
+    )
+
+    with pytest.raises(SetupError, match="Python executable must be absolute"):
+        install_manager_service(
+            plan,
+            user_config_root=tmp_path / "config",
+            python_executable=Path(".venv/bin/python"),
+        )
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    (
+        ("/srv/%h/archive", "/srv/%%h/archive"),
+        ("/srv/%h archive", '"/srv/%%h archive"'),
+    ),
+)
+def test_systemd_quote_escapes_percent_specifiers(value: str, expected: str) -> None:
+    assert setup_impl._systemd_quote(value) == expected
+
+
+@pytest.mark.parametrize("control", ("\n", "\r", "\0", "\x1f", "\x7f", "\x85"))
+def test_systemd_quote_rejects_control_characters(control: str) -> None:
+    with pytest.raises(SetupError, match="control characters"):
+        setup_impl._systemd_quote(f"safe{control}ExecStart=/bin/false")
+
+
+@pytest.mark.parametrize("value", ("$HOME/bin/python", "${TANGLEARK_MANAGER_TOKEN}"))
+def test_systemd_quote_rejects_command_variables(value: str) -> None:
+    with pytest.raises(SetupError, match=r"U\+0024"):
+        setup_impl._systemd_quote(value)
+
+
+@pytest.mark.parametrize("path_role", ("interpreter", "project", "archive", "staging", "status"))
+@pytest.mark.parametrize("variable_text", ("$HOME", "${TANGLEARK_MANAGER_TOKEN}"))
+def test_manager_service_rejects_command_variables_before_install(
+    tmp_path: Path, path_role: str, variable_text: str
+) -> None:
+    project_root = tmp_path / "checkout"
+    archive_root = tmp_path / "archive"
+    staging_root = tmp_path / "staging"
+    status_root = tmp_path / "status"
+    python_executable = tmp_path / "venv" / "bin" / "python"
+    tainted = tmp_path / variable_text
+    if path_role == "interpreter":
+        python_executable = tainted / "python"
+    elif path_role == "project":
+        project_root = tainted / "checkout"
+    elif path_role == "archive":
+        archive_root = tainted / "archive"
+    elif path_role == "staging":
+        staging_root = tainted / "staging"
+    else:
+        status_root = tainted / "status"
+    deploy = project_root / "deploy"
+    deploy.mkdir(parents=True)
+    (deploy / ".env").write_text("TANGLEARK_MANAGER_TOKEN=secret\n", encoding="utf-8")
+    plan = setup_impl.SetupPlan(
+        project_root=project_root,
+        archive_root=archive_root,
+        staging_root=staging_root,
+        status_root=status_root,
+        bind_address="127.0.0.1",
+        port=8080,
+        architecture="x86_64",
+        free_bytes=10_000,
+        docker="docker",
+        systemctl="systemctl",
+    )
+    config_root = tmp_path / "config"
+
+    with pytest.raises(SetupError, match=r"U\+0024"):
+        install_manager_service(
+            plan,
+            user_config_root=config_root,
+            python_executable=python_executable,
+        )
+
+    assert not (config_root / "systemd/user/tangleark-manager.service").exists()
 
 
 @pytest.mark.parametrize(
@@ -414,6 +552,73 @@ def test_compose_prefix_cannot_inject_another_file(tmp_path: Path) -> None:
     ):
         with pytest.raises(SetupError):
             setup_impl.compose_invocation(tmp_path, injected)
+
+
+def test_extracted_release_uses_exact_digest_and_explicit_compose_paths(tmp_path: Path) -> None:
+    root, deploy = _extracted_release_tree(tmp_path)
+
+    command = setup_impl.compose_invocation(root, ("docker", "compose"))
+
+    assert command == (
+        "docker",
+        "compose",
+        "--env-file",
+        str((deploy / ".env").resolve()),
+        "--file",
+        str((deploy / "compose.yaml").resolve()),
+        "--project-directory",
+        str(deploy.resolve()),
+    )
+    with pytest.raises(SetupError, match="Compose command"):
+        setup_impl.compose_invocation(root, ("docker", "compose", "--file", "hostile.yml"))
+
+
+def test_extracted_release_rejects_compose_tamper_and_invalid_digest(
+    tmp_path: Path, monkeypatch
+) -> None:
+    root, deploy = _extracted_release_tree(tmp_path)
+    (deploy / "compose.yaml").write_bytes((deploy / "compose.yaml").read_bytes() + b"\n")
+
+    with pytest.raises(SetupError, match="does not match"):
+        setup_impl.compose_invocation(root, ("docker", "compose"))
+
+    (deploy / "compose.yaml").write_bytes(
+        (Path(__file__).parents[1] / "deploy" / "compose.yaml").read_bytes()
+    )
+    monkeypatch.setattr(setup_impl, "_RELEASE_COMPOSE_SHA256", "")
+    with pytest.raises(SetupError, match="missing or invalid"):
+        setup_impl.compose_invocation(root, ("docker", "compose"))
+    monkeypatch.setattr(setup_impl, "_RELEASE_COMPOSE_SHA256", "0" * 64)
+    with pytest.raises(SetupError, match="does not match"):
+        setup_impl.compose_invocation(root, ("docker", "compose"))
+
+
+def test_extracted_release_rejects_symlinked_compose_or_deploy(tmp_path: Path) -> None:
+    root, deploy = _extracted_release_tree(tmp_path)
+    reviewed = deploy / "reviewed.yaml"
+    (deploy / "compose.yaml").replace(reviewed)
+    (deploy / "compose.yaml").symlink_to(reviewed)
+    with pytest.raises(SetupError, match="regular file"):
+        setup_impl.compose_invocation(root, ("docker", "compose"))
+
+    root, deploy = _extracted_release_tree(tmp_path / "linked")
+    real_deploy = root / "real-deploy"
+    deploy.replace(real_deploy)
+    deploy.symlink_to(real_deploy, target_is_directory=True)
+    with pytest.raises(SetupError, match="deploy directory"):
+        setup_impl.compose_invocation(root, ("docker", "compose"))
+
+
+def test_extracted_release_rejects_parent_or_ambiguous_git_control(tmp_path: Path) -> None:
+    subprocess.run(["git", "init", "--initial-branch=main"], cwd=tmp_path, check=True)
+    nested, _deploy = _extracted_release_tree(tmp_path)
+    with pytest.raises(SetupError, match="must not be nested"):
+        setup_impl.compose_invocation(nested, ("docker", "compose"))
+
+    isolated, _deploy = _extracted_release_tree(tmp_path.parent / f"{tmp_path.name}-isolated")
+    (isolated / ".git").write_text("malformed\n", encoding="utf-8")
+    with pytest.raises(SetupError, match="ambiguous Git control"):
+        setup_impl.compose_invocation(isolated, ("docker", "compose"))
 
 
 def test_env_reader_rejects_symlink_and_relative_xdg(tmp_path: Path, monkeypatch) -> None:

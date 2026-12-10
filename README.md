@@ -17,10 +17,11 @@ searchable and AI-queryable on your own hardware, with no internet connection.
 
 ## Status
 
-**v0.1.0 — Wave 1 Archive MVP.** The collection registry, safe archive acquisition,
-hardened Kiwix/Caddy serving stack, persistent multi-library browser, backup tooling, local operator
-manager, and transactional upgrades are implemented. V1 is local/LAN-only and includes no built-in
-public tunnel; optional future remote sharing remains outside the v1 core in the
+**v0.1.1 — Wikipedia MVP.** The collection registry, safe archive acquisition,
+hardened Kiwix/Caddy serving stack, persistent offline Wikipedia browser, local Help and support
+report flow, backup tooling, authenticated local operator manager, and transactional upgrades are
+implemented. V1 is local/LAN-only and includes no built-in public tunnel; optional future remote
+sharing remains outside the v1 core in the
 [six-wave roadmap](docs/roadmap.md#6-roadmap). The stable release is validated by
 exact-head CI, independent review, extracted-package hygiene checks, a real `zim-tools` integration,
 and clean-host offline browse/search acceptance. See [`docs/roadmap.md`](docs/roadmap.md) for the
@@ -32,7 +33,7 @@ portable architecture, capacity model, technology choices and six-wave roadmap.
 |---|---|---|
 | **Implemented and tested** | English Wikipedia registry validation; resumable acquisition; SHA-256 and pinned `zimcheck` gates; atomic promotion/adoption; Kiwix/Caddy browsing and search; the local manager; backup verification; tagged upgrades | Covered by the repository test suite. The current registry and schema support English (`en`) only. |
 | **Optional external prerequisites** | Turnkey service installation, container serving, real ZIM validation, backup execution and fixture regeneration | Require the documented host tools: Linux/systemd for turnkey setup, Docker Compose, `zim-tools` 3.8.0, rsync/restic, or `zimwriterfs` 3.8.0 as applicable. These tools are not vendored. |
-| **Release validated** | The v0.1.0 source package, clean-host setup path and offline browse/search stack | Exact-head CI, independent review, extracted-package hygiene, real `zim-tools` validation and clean-host offline proof are required release gates. |
+| **Release validated** | The v0.1.1 source package, clean-host setup path and offline browse/search stack | Exact-head CI, independent review, extracted-package hygiene, real `zim-tools` validation and clean-host offline proof are required release gates. |
 | **Planned/configurable** | Spanish and additional collections; retrieval/MCP; grounded AI research UI; broader update and operations automation | Spanish is not offered by the current registry or schema. Future collection languages and all AI/RAG features require explicit registry/schema work, tests and security review. |
 
 ## Development setup
@@ -93,16 +94,18 @@ published release. The attached bundle is a reproducible source snapshot; in-pla
 the tagged Git checkout described above so they retain the release history and remote:
 
 ```bash
-./scripts/build-release-bundle.sh v0.1.0
+./scripts/build-release-bundle.sh v0.1.1
 ```
 
 The supported release artifact is this Git archive bundle, not a Python sdist or PyPI package. A
-push of the exact annotated, signed `v0.1.0` tag builds the same bundle, verifies authenticated
+push of the exact annotated, signed `v0.1.1` tag builds the same bundle, verifies authenticated
 provenance, and records GitHub artifact attestation for it; verify the downloaded bundle with
-`gh attestation verify tangleark-v0.1.0.tar.gz -R Jason-Vaughan/TangleArk`. The reviewed release
-public key has fingerprint `27BFDC73359D2D1BEB13AA074AF51AD48F6128A1` and is stored at
-`.github/release-signing-key.asc`. The checksum remains an integrity check and is not a substitute
-for that authenticated provenance.
+`gh attestation verify tangleark-v0.1.1.tar.gz -R Jason-Vaughan/TangleArk`. The reviewed release
+public key for v0.1.1 and later has fingerprint
+`FEA22F2ABAB00E7DB017556F139A02DEA33E9491` and is stored at
+`.github/release-signing-key.asc`. v0.1.0 was signed by the prior release identity; v0.1.1 rotates
+that identity because its private custody was lost. The checksum remains an integrity check and is
+not a substitute for authenticated provenance.
 
 `collections.yaml` is the product registry. Its bundled JSON Schema and semantic validator
 reject unknown fields, duplicate IDs, unsupported languages, unsafe source URL templates,
@@ -221,8 +224,11 @@ installed snapshots, invokes the existing verified acquisition path, can take a 
 roll back to an older installed snapshot, and moves removals to recoverable local trash. Mutations
 require both bearer authentication and a matching manager origin/CSRF header; the manager refuses
 non-loopback binding. The default unit grants writes only to the configured archive, staging, and
-status directories, has an empty capability bounding set, forbids set-ID transitions, and restarts
-after recoverable failures.
+status directories, runs as the unprivileged user with `NoNewPrivileges`, prevents creation of new
+set-ID files, and restarts after recoverable failures. It omits systemd capability directives
+because applying them in a user service depends on unprivileged user namespaces and can prevent
+the service from starting; `NoNewPrivileges` prevents the process from gaining capabilities or
+other privileges through `execve`.
 
 If the manager service account cannot access Docker directly, set the exact no-shell command
 `TANGLEARK_MANAGER_RELOAD_COMMAND="sudo -n /usr/bin/docker compose restart --no-deps kiwix"`.

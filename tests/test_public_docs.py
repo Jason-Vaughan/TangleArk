@@ -83,15 +83,15 @@ def test_capability_matrix_matches_current_registry_and_schema() -> None:
     assert "spanish remains planned" in changelog
     assert "english and spanish" not in registry_adr
     assert "registry for english and spanish" not in changelog
-    assert "## [0.1.0] - 2026-12-10" in changelog
+    assert "## [0.1.1] - 2026-12-10" in changelog
     assert "release candidate" not in readme
     assert "acceptance pending" not in readme
-    assert "./scripts/build-release-bundle.sh v0.1.0" in readme
+    assert "./scripts/build-release-bundle.sh v0.1.1" in readme
     assert "supported release artifact is this git archive bundle" in readme
     assert "not a python sdist or pypi package" in readme
-    assert "gh attestation verify tangleark-v0.1.0.tar.gz" in readme
+    assert "gh attestation verify tangleark-v0.1.1.tar.gz" in readme
     security = (ROOT / "SECURITY.md").read_text(encoding="utf-8").lower()
-    assert "| v0.1.0 | yes |" in security
+    assert "| v0.1.1 | yes |" in security
     assert "has not published a stable release" not in security
     assert "active release candidate" not in security
 

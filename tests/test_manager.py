@@ -57,27 +57,120 @@ def test_browser_manager_config_requires_an_explicit_matching_secure_origin(tmp_
     _publish_browser_manager_config(config)
 
     published = json.loads(config.status_path.with_name("manager.json").read_text(encoding="utf-8"))
-    assert published == {"schema": 1, "available": True}
-    assert "manager.example.com" not in config.status_path.with_name("manager.json").read_text()
-
-    with pytest.raises(ManagerError, match="credential-free HTTPS origin"):
-        _publish_browser_manager_config(
-            _manager_config(
-                tmp_path,
-                manager_origin="http://manager.example.com",
-                browser_manager_url="http://manager.example.com/",
-            )
-        )
+    assert published == {
+        "schema": 2,
+        "available": True,
+        "settings_url": "https://manager.example.com/",
+    }
+    serialized = config.status_path.with_name("manager.json").read_text()
+    assert TOKEN not in serialized
+    assert "csrf" not in serialized.lower()
 
 
-def test_public_manager_status_exposes_only_unavailable_boolean(tmp_path: Path) -> None:
+def test_browser_manager_config_allows_an_explicit_matching_loopback_http_origin(
+    tmp_path: Path,
+) -> None:
+    config = _manager_config(
+        tmp_path,
+        manager_origin="http://127.0.0.1:8081",
+        browser_manager_url="http://127.0.0.1:8081",
+    )
+
+    _publish_browser_manager_config(config)
+
+    assert json.loads(config.status_path.with_name("manager.json").read_text()) == {
+        "schema": 2,
+        "available": True,
+        "settings_url": "http://127.0.0.1:8081/",
+    }
+
+
+@pytest.mark.parametrize(
+    ("manager_origin", "browser_manager_url"),
+    [
+        ("http://manager.example.com", "http://manager.example.com/"),
+        ("https://manager.example.com", "https://user:secret@manager.example.com/"),
+        ("https://manager.example.com", "https://manager.example.com/settings"),
+        ("https://manager.example.com", "https://manager.example.com/?token=secret"),
+        ("https://manager.example.com", "https://manager.example.com/#private"),
+        ("https://manager.example.com", "https://different.example.com/"),
+        ("https://manager.example.com:bad", "https://manager.example.com:bad/"),
+        ("https://manager.example.com", "https://[::1"),
+    ],
+)
+def test_invalid_browser_manager_config_publishes_only_unavailable(
+    manager_origin: str,
+    browser_manager_url: str,
+    tmp_path: Path,
+) -> None:
+    config = _manager_config(
+        tmp_path,
+        manager_origin=manager_origin,
+        browser_manager_url=browser_manager_url,
+    )
+
+    _publish_browser_manager_config(config)
+
+    assert json.loads(config.status_path.with_name("manager.json").read_text()) == {
+        "schema": 2,
+        "available": False,
+        "settings_url": None,
+    }
+
+
+@pytest.mark.parametrize(
+    "browser_manager_url",
+    [
+        "",
+        " https://manager.example.com/",
+        "https://manager.example.com/ ",
+        "\thttps://manager.example.com/",
+        "https://manager.example.com/\n",
+        "https://manager.example.com/\r",
+        "https://manager.example.com/\x00",
+        "https://manager.example.com/\x01",
+        "https://manager.example.com/\x1f",
+        "https://manager.example.com/\x7f",
+    ],
+)
+def test_raw_invalid_browser_manager_url_fails_closed_before_parsing(
+    browser_manager_url: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = _manager_config(
+        tmp_path,
+        manager_origin="https://manager.example.com",
+        browser_manager_url=browser_manager_url,
+    )
+
+    def unexpected_urlsplit(value: str):
+        pytest.fail(f"raw invalid browser manager URL reached urlsplit: {value!r}")
+
+    monkeypatch.setattr(manager_module, "urlsplit", unexpected_urlsplit)
+
+    _publish_browser_manager_config(config)
+
+    serialized = config.status_path.with_name("manager.json").read_text()
+    assert json.loads(serialized) == {
+        "schema": 2,
+        "available": False,
+        "settings_url": None,
+    }
+    assert "manager.example.com" not in serialized
+
+
+def test_public_manager_status_exposes_unavailable_without_a_configured_origin(
+    tmp_path: Path,
+) -> None:
     config = _manager_config(tmp_path)
 
     _publish_browser_manager_config(config)
 
     assert json.loads(config.status_path.with_name("manager.json").read_text()) == {
-        "schema": 1,
+        "schema": 2,
         "available": False,
+        "settings_url": None,
     }
 
 
@@ -263,12 +356,50 @@ def test_manager_assets_use_strict_csp_and_no_html_injection_sink(manager_server
     assert "manager.js" in html
     assert "Temporary sharing" not in html
     assert 'id="check-updates"' in html
+    assert "/api/libraries/check-updates" in script
+    assert "checkUpdates.disabled=offlineMode" in script
+    assert "/api/libraries/import" not in script
     assert "innerHTML" not in script
     assert "textContent" in script
     assert "/api/share/" not in script
     assert "transfer.progress_percent" in script
     assert "transfer.downloaded_bytes" not in script
     assert "transfer.expected_bytes" not in script
+
+
+def test_authenticated_content_check_enforces_origin_and_csrf(
+    manager_server: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(manager_module, "discover_updates", lambda path: [])
+    headers = {
+        "Authorization": f"Bearer {TOKEN}",
+        "Content-Type": "application/json",
+        "Origin": manager_server,
+        "X-TangleArk-CSRF": TOKEN,
+    }
+    request = Request(
+        f"{manager_server}/api/libraries/check-updates",
+        data=b"{}",
+        method="POST",
+        headers=headers,
+    )
+    with urlopen(request) as response:
+        assert json.load(response) == {"updates": []}
+
+    for changed in (
+        {"Authorization": "Bearer wrong"},
+        {"Origin": "http://127.0.0.1:8080"},
+        {"X-TangleArk-CSRF": "wrong"},
+    ):
+        request = Request(
+            f"{manager_server}/api/libraries/check-updates",
+            data=b"{}",
+            method="POST",
+            headers={**headers, **changed},
+        )
+        with pytest.raises(HTTPError) as error:
+            urlopen(request)
+        assert error.value.code == 403
 
 
 def test_manager_rejects_dns_rebinding_host_before_bearer_use(manager_server: str) -> None:
@@ -621,6 +752,197 @@ def test_manager_install_promotes_and_activates_verified_result(
     audit = state.config.audit_path.read_text(encoding="utf-8")
     assert '"event": "library_install_requested"' in audit
     assert '"event": "library_install_succeeded"' in audit
+
+
+def test_manager_check_updates_caches_exact_candidate_and_clears_it_after_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state = _state(tmp_path, lambda: b"")
+    candidate = manager_module.UpdateCandidate(
+        collection_id="fixture",
+        version="2026-12",
+        size_bytes=123_456,
+        issued_at="2026-12-01",
+    )
+    responses = iter(
+        ([candidate], manager_module.UpdateDiscoveryError("catalog temporarily unavailable"))
+    )
+
+    def discover(path: Path):
+        response = next(responses)
+        if isinstance(response, Exception):
+            raise response
+        return response
+
+    monkeypatch.setattr(manager_module, "discover_updates", discover)
+
+    assert state.check_updates() == [
+        {
+            "collection_id": "fixture",
+            "version": "2026-12",
+            "size_bytes": 123_456,
+            "issued_at": "2026-12-01",
+        }
+    ]
+    assert state.available_updates == {"fixture": candidate}
+    assert '"event": "library_updates_checked"' in state.config.audit_path.read_text()
+
+    with pytest.raises(ManagerError, match="temporarily unavailable"):
+        state.check_updates()
+    assert state.available_updates == {}
+
+
+def test_newer_failed_check_prevents_older_success_from_repopulating_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state = _state(tmp_path, lambda: b"")
+    candidate = manager_module.UpdateCandidate(
+        collection_id="fixture",
+        version="2026-12",
+        size_bytes=123_456,
+        issued_at="2026-12-01",
+    )
+    older_started = threading.Event()
+    release_older = threading.Event()
+    calls_lock = threading.Lock()
+    calls = 0
+
+    def discover(path: Path):
+        nonlocal calls
+        with calls_lock:
+            calls += 1
+            call = calls
+        if call == 1:
+            older_started.set()
+            assert release_older.wait(timeout=3)
+            return [candidate]
+        raise manager_module.UpdateDiscoveryError("newer catalog check failed")
+
+    monkeypatch.setattr(manager_module, "discover_updates", discover)
+    older_result: list[list[dict[str, object]]] = []
+
+    def run_older_check() -> None:
+        older_result.append(state.check_updates())
+
+    older = threading.Thread(target=run_older_check)
+    older.start()
+    assert older_started.wait(timeout=3)
+
+    with pytest.raises(ManagerError, match="newer catalog check failed"):
+        state.check_updates()
+    release_older.set()
+    older.join(timeout=3)
+
+    assert not older.is_alive()
+    assert older_result == [
+        [
+            {
+                "collection_id": "fixture",
+                "version": "2026-12",
+                "size_bytes": 123_456,
+                "issued_at": "2026-12-01",
+            }
+        ]
+    ]
+    assert state.available_updates == {}
+
+
+@pytest.mark.parametrize(
+    ("cached", "version", "size"),
+    [
+        (False, "2026-12", 123_456),
+        (True, "2026-11", 123_456),
+        (True, "2026-12", 654_321),
+    ],
+)
+def test_manager_rejects_no_check_or_mismatched_update_identity(
+    cached: bool, version: str, size: int, tmp_path: Path
+) -> None:
+    state = _state(tmp_path, lambda: b"")
+    if cached:
+        state.available_updates["fixture"] = manager_module.UpdateCandidate(
+            collection_id="fixture",
+            version="2026-12",
+            size_bytes=123_456,
+            issued_at="2026-12-01",
+        )
+
+    with pytest.raises(ManagerError, match="check online again"):
+        state.start_fetch("fixture", target_version=version, target_size_bytes=size)
+    assert state.operation.state == "idle"
+
+
+def test_manager_forwards_discovered_target_to_verified_acquisition(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state = _state(tmp_path, lambda: b"")
+    archive = _snapshot(state.config.archive_root, "2026-12")
+    result = AcquisitionResult(
+        collection_id="fixture",
+        version="2026-12",
+        archive_path=archive,
+        manifest_path=archive.parent / "manifest.json",
+        sha256="0" * 64,
+        size_bytes=archive.stat().st_size,
+    )
+    captured: dict[str, object] = {}
+
+    def acquire(*args, **kwargs):
+        captured.update(kwargs)
+        return result
+
+    monkeypatch.setattr(manager_module, "acquire_collection", acquire)
+    monkeypatch.setattr(state, "_activate", lambda collection_id, version: None)
+    finished = threading.Event()
+    original_finish = state._finish
+
+    def finish(operation_state: str, detail: str) -> None:
+        original_finish(operation_state, detail)
+        finished.set()
+
+    monkeypatch.setattr(state, "_finish", finish)
+    state.available_updates["fixture"] = manager_module.UpdateCandidate(
+        collection_id="fixture",
+        version="2026-12",
+        size_bytes=123_456,
+        issued_at="2026-12-01",
+    )
+
+    state.start_fetch("fixture", target_version="2026-12", target_size_bytes=123_456)
+
+    assert finished.wait(timeout=3)
+    assert captured["target_version"] == "2026-12"
+    assert captured["target_size_bytes"] == 123_456
+    assert state.available_updates == {}
+    assert state.operation.state == "succeeded"
+
+
+def test_offline_content_check_and_install_fail_before_network_access(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state = _state(tmp_path, lambda: b"")
+    state.config = replace(state.config, offline_mode=True)
+    calls: list[str] = []
+    monkeypatch.setattr(
+        manager_module,
+        "discover_updates",
+        lambda path: calls.append("discover"),
+    )
+    monkeypatch.setattr(
+        manager_module,
+        "acquire_collection",
+        lambda *args, **kwargs: calls.append("acquire"),
+    )
+
+    with pytest.raises(ManagerError, match="disabled in offline mode"):
+        state.check_updates()
+    with pytest.raises(ManagerError, match="disabled in offline mode"):
+        state.start_fetch("fixture")
+    state._fetch("fixture")
+
+    assert calls == []
+    assert state.operation.state == "failed"
+    assert "disabled in offline mode" in (state.operation.detail or "")
 
 
 @pytest.mark.parametrize(

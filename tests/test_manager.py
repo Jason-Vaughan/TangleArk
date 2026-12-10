@@ -269,6 +269,8 @@ def test_manager_assets_use_strict_csp_and_no_html_injection_sink(manager_server
     assert "manager.js" in html
     assert "Temporary sharing" not in html
     assert 'id="check-updates"' in html
+    assert "/api/libraries/check-updates" in script
+    assert "byId('check-updates').addEventListener('click',refresh)" not in script
     assert "innerHTML" not in script
     assert "textContent" in script
     assert "/api/share/" not in script
@@ -627,6 +629,62 @@ def test_manager_install_promotes_and_activates_verified_result(
     audit = state.config.audit_path.read_text(encoding="utf-8")
     assert '"event": "library_install_requested"' in audit
     assert '"event": "library_install_succeeded"' in audit
+
+
+def test_manager_check_updates_caches_exact_official_candidate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state = _state(tmp_path, lambda: b"")
+    candidate = manager_module.UpdateCandidate(
+        collection_id="fixture",
+        version="2026-12",
+        size_bytes=123_456,
+        issued_at="2026-12-01",
+    )
+    monkeypatch.setattr(manager_module, "discover_updates", lambda path: [candidate])
+
+    assert state.check_updates() == [
+        {
+            "collection_id": "fixture",
+            "version": "2026-12",
+            "size_bytes": 123_456,
+            "issued_at": "2026-12-01",
+        }
+    ]
+    assert state.available_updates == {"fixture": candidate}
+    assert '"event": "library_updates_checked"' in state.config.audit_path.read_text()
+
+    with pytest.raises(ManagerError, match="check online again"):
+        state.start_fetch("fixture", target_version="2026-11", target_size_bytes=123_456)
+
+
+def test_manager_discovered_update_is_forwarded_to_verified_acquisition(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state = _state(tmp_path, lambda: b"")
+    archive = _snapshot(state.config.archive_root, "2026-12")
+    result = AcquisitionResult(
+        collection_id="fixture",
+        version="2026-12",
+        archive_path=archive,
+        manifest_path=archive.parent / "manifest.json",
+        sha256="0" * 64,
+        size_bytes=archive.stat().st_size,
+    )
+    captured: dict[str, object] = {}
+
+    def acquire(*args, **kwargs):
+        captured.update(kwargs)
+        return result
+
+    monkeypatch.setattr(manager_module, "acquire_collection", acquire)
+    monkeypatch.setattr(state, "_activate", lambda collection_id, version: None)
+
+    state._fetch("fixture", "2026-12", 123_456)
+
+    assert captured["target_version"] == "2026-12"
+    assert captured["target_size_bytes"] == 123_456
+    assert state.operation.state == "succeeded"
 
 
 def test_manager_import_streams_validates_promotes_and_activates_local_zim(

@@ -4,19 +4,12 @@ All notable changes to this project are documented here. Format: [Keep a Changel
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-10
+
 ### Added
 - Let a fresh operator create and confirm a Settings password in the local UI, migrate an existing
   Settings access code without exposing it, and perform an audited host-local password reset
   without recovery codes.
-
-### Security
-- Store only a private salted scrypt verifier outside release slots and public status data; issue
-  bounded in-memory browser sessions with an independent CSRF value and no cookie, browser-storage,
-  or query-string credentials.
-
-## [0.1.2] - 2026-12-10
-
-### Added
 - Add authenticated automatic software updates with a default-On preference, explicit On/Off and
   Check now controls, atomic activation, automatic failure rollback, and zero-egress Offline/ARK
   import and rollback.
@@ -26,6 +19,9 @@ All notable changes to this project are documented here. Format: [Keep a Changel
   ARK mode guidance, and arm64 offline-update bundles clearly labeled as coming soon.
 
 ### Security
+- Store only a private salted scrypt verifier outside release slots and public status data; issue
+  bounded in-memory browser sessions with an independent CSRF value and no cookie, browser-storage,
+  or query-string credentials.
 - Bind software-update discovery, download, import, activation, and rollback to authenticated
   release evidence while keeping library acquisition a separate administrator action.
 

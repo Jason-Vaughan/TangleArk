@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import importlib.util
 import json
 import os
@@ -11,6 +12,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts" / "release_hygiene.py"
 BUNDLE = ROOT / "scripts" / "build-release-bundle.sh"
@@ -18,6 +21,9 @@ CI = ROOT / ".github" / "workflows" / "ci.yml"
 RELEASE_ATTESTATION = ROOT / ".github" / "workflows" / "release-attestation.yml"
 RELEASE_KEY = ROOT / ".github" / "release-signing-key.asc"
 RELEASE_FINGERPRINT = "27BFDC73359D2D1BEB13AA074AF51AD48F6128A1"
+EVIDENCE_TAG = "v0.1.1"
+EVIDENCE_COMMIT = "b" * 40
+RESTORED_COMMIT = "a" * 40
 _SPEC = importlib.util.spec_from_file_location("release_hygiene", SCRIPT)
 assert _SPEC is not None and _SPEC.loader is not None
 hygiene = importlib.util.module_from_spec(_SPEC)
@@ -35,6 +41,23 @@ def _git(repo: Path, *args: str) -> str:
         text=True,
     )
     return completed.stdout.strip()
+
+
+def _internal_origin_fixture_scripts() -> tuple[str, ...]:
+    """Return the shell bodies of the guarded internal-origin CI steps."""
+    marker = "      - name: Configure internal-origin test fixture"
+    workflow = CI.read_text(encoding="utf-8")
+    scripts = []
+    for section in workflow.split(marker)[1:]:
+        lines = section.splitlines()
+        run_index = lines.index("        run: |")
+        body = []
+        for line in lines[run_index + 1 :]:
+            if not line.startswith("          "):
+                break
+            body.append(line[10:])
+        scripts.append("\n".join(body))
+    return tuple(scripts)
 
 
 def _repo(tmp_path: Path) -> Path:
@@ -62,6 +85,76 @@ def _run(*args: str) -> subprocess.CompletedProcess[str]:
     )
 
 
+def _release_evidence(bundle_sha256: str) -> dict[str, object]:
+    """Return one complete exact-head evidence envelope."""
+    return {
+        "schema": "tangleark.release-evidence/1",
+        "repository": "Jason-Vaughan/TangleArk",
+        "tag": EVIDENCE_TAG,
+        "commit": EVIDENCE_COMMIT,
+        "author_identity": "candidate-author",
+        "producer": {
+            "identity": "release-producer",
+            "run_id": "producer-100",
+            "commit": EVIDENCE_COMMIT,
+            "evidence_url": "https://github.com/Jason-Vaughan/TangleArk/actions/runs/100/attempts/1",
+        },
+        "artifact": {
+            "name": f"tangleark-{EVIDENCE_TAG}.tar.gz",
+            "commit": EVIDENCE_COMMIT,
+            "sha256": bundle_sha256,
+            "attestation": {
+                "identity": "github-attestations-200",
+                "repository": "Jason-Vaughan/TangleArk",
+                "commit": EVIDENCE_COMMIT,
+                "status": "verified",
+                "subject_sha256": bundle_sha256,
+                "url": "https://github.com/Jason-Vaughan/TangleArk/attestations/200",
+            },
+        },
+        "ci": {
+            "identity": "github-actions-101",
+            "commit": EVIDENCE_COMMIT,
+            "conclusion": "success",
+            "url": "https://github.com/Jason-Vaughan/TangleArk/actions/runs/101/attempts/1",
+        },
+        "reviews": [
+            {
+                "identity": "reviewer-one",
+                "commit": EVIDENCE_COMMIT,
+                "decision": "approved",
+                "url": "https://github.com/Jason-Vaughan/TangleArk/actions/runs/104/attempts/1",
+            },
+            {
+                "identity": "reviewer-two",
+                "commit": EVIDENCE_COMMIT,
+                "decision": "approved",
+                "url": "https://github.com/Jason-Vaughan/TangleArk/actions/runs/105/attempts/1",
+            },
+        ],
+        "clean_host": {
+            "host_id": "clean-host-01",
+            "run_id": "clean-host-102",
+            "commit": EVIDENCE_COMMIT,
+            "status": "passed",
+            "install_source": "release-artifact",
+            "wan_disconnected": True,
+            "rebooted": True,
+            "second_lan_client": {"browse": True, "search": True},
+            "evidence_url": "https://github.com/Jason-Vaughan/TangleArk/actions/runs/102/attempts/1",
+        },
+        "rollback": {
+            "run_id": "rollback-103",
+            "target_commit": EVIDENCE_COMMIT,
+            "restored_commit": RESTORED_COMMIT,
+            "forced_failure": True,
+            "status": "passed",
+            "health": "healthy",
+            "evidence_url": "https://github.com/Jason-Vaughan/TangleArk/actions/runs/103/attempts/1",
+        },
+    }
+
+
 def test_origin_accepts_only_the_canonical_repository_forms() -> None:
     """Accept the three canonical origin spellings and fail closed otherwise."""
     accepted = (
@@ -83,6 +176,7 @@ def test_origin_accepts_only_the_canonical_repository_forms() -> None:
         "ssh://git@github.com/Jason-Vaughan/TangleArk.git.attacker",
         "https://example.com/Jason-Vaughan/TangleArk",
         "HTTPS://github.com/Jason-Vaughan/TangleArk",
+        "git@github.com:Jason-Vaughan/TangleArk-internal.git",
     )
     for url in accepted:
         assert hygiene.canonical_origin(url) == "Jason-Vaughan/TangleArk"
@@ -107,6 +201,468 @@ def test_local_origin_matches_the_canonical_ssh_form() -> None:
         check=True,
     )
     assert hygiene.canonical_origin(completed.stdout.strip()) == "Jason-Vaughan/TangleArk"
+
+
+@pytest.mark.parametrize(
+    ("private", "public"),
+    [
+        (
+            "git@github.com:Jason-Vaughan/TangleArk-internal.git",
+            "git@github.com:Jason-Vaughan/TangleArk.git",
+        ),
+        (
+            "https://github.com/Jason-Vaughan/TangleArk-internal",
+            "https://github.com/Jason-Vaughan/TangleArk",
+        ),
+    ],
+)
+@pytest.mark.parametrize("script_index", [0, 1])
+def test_internal_origin_fixture_is_exact_and_process_local(
+    tmp_path: Path, private: str, public: str, script_index: int
+) -> None:
+    """Both exact private CI remotes receive one process-local public mapping."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    raw_environment = os.environ.copy()
+    for variable in ("GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0"):
+        raw_environment.pop(variable, None)
+    subprocess.run(
+        ["git", "init", "-b", "main"],
+        cwd=repo,
+        env=raw_environment,
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "remote", "add", "origin", private],
+        cwd=repo,
+        env=raw_environment,
+        check=True,
+    )
+    github_environment = tmp_path / "github-environment"
+    fixture_environment = raw_environment | {"GITHUB_ENV": str(github_environment)}
+    completed = subprocess.run(
+        ["bash", "-e", "-c", _internal_origin_fixture_scripts()[script_index]],
+        cwd=repo,
+        env=fixture_environment,
+        capture_output=True,
+        text=True,
+    )
+    assert completed.returncode == 0, completed.stderr
+    exported = dict(
+        line.split("=", 1) for line in github_environment.read_text(encoding="utf-8").splitlines()
+    )
+    assert exported == {
+        "GIT_CONFIG_COUNT": "1",
+        "GIT_CONFIG_KEY_0": f"url.{public}.insteadOf",
+        "GIT_CONFIG_VALUE_0": private,
+    }
+    environment = raw_environment.copy()
+    environment.update(exported)
+
+    rewritten = subprocess.run(
+        ["git", "remote", "get-url", "origin"],
+        cwd=repo,
+        env=environment,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert rewritten.stdout.strip() == public
+    unchanged = subprocess.run(
+        ["git", "remote", "get-url", "origin"],
+        cwd=repo,
+        env=raw_environment,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert unchanged.stdout.strip() == private
+
+
+@pytest.mark.parametrize(
+    "rejected_origin",
+    [
+        "git@github.com:Jason-Vaughan/TangleArk-internal.git.attacker",
+        "git@github.com:Jason-Vaughan/TangleArk-internal",
+        "git@gitlab.com:Jason-Vaughan/TangleArk-internal.git",
+        "Git@github.com:Jason-Vaughan/TangleArk-internal.git",
+        "https://user:token@github.com/Jason-Vaughan/TangleArk-internal",
+        "https://github.com/Jason-Vaughan/TangleArk-internal.git",
+        "https://github.com/Jason-Vaughan/TangleArk-internal/extra",
+        "http://github.com/Jason-Vaughan/TangleArk-internal",
+        "https://gitlab.com/Jason-Vaughan/TangleArk-internal",
+        "https://github.com/jason-vaughan/TangleArk-internal",
+        "https://github.com/Jason-Vaughan/TangleArk-Internal",
+    ],
+)
+@pytest.mark.parametrize("script_index", [0, 1])
+def test_internal_origin_fixture_rejects_before_export(
+    tmp_path: Path, rejected_origin: str, script_index: int
+) -> None:
+    """Credentials, suffixes, and alternate spellings fail before any export."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    raw_environment = os.environ.copy()
+    for variable in ("GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0"):
+        raw_environment.pop(variable, None)
+    subprocess.run(
+        ["git", "init", "-b", "main"],
+        cwd=repo,
+        env=raw_environment,
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "remote", "add", "origin", rejected_origin],
+        cwd=repo,
+        env=raw_environment,
+        check=True,
+    )
+    github_environment = tmp_path / "github-environment"
+    refused = subprocess.run(
+        ["bash", "-e", "-c", _internal_origin_fixture_scripts()[script_index]],
+        cwd=repo,
+        env=raw_environment | {"GITHUB_ENV": str(github_environment)},
+        capture_output=True,
+        text=True,
+    )
+    assert refused.returncode != 0
+    assert not github_environment.exists()
+
+
+@pytest.mark.parametrize(
+    ("tag", "accepted"),
+    [
+        ("v0.1.1", True),
+        ("v10.20.30", True),
+        ("v01.2.3", False),
+        ("v1.02.3", False),
+        ("v1.2.03", False),
+        ("v1.2.3-rc.1", False),
+        ("1.2.3", False),
+        ("v1.2", False),
+        ("v1.2.3.4", False),
+        ("v1.2.3\u0661", False),
+    ],
+)
+def test_stable_release_tag_is_strict_semver(tag: str, accepted: bool) -> None:
+    assert hygiene.stable_release_tag(tag) is accepted
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://github.com/Jason-Vaughan/TangleArk/actions/runs/100/attempts/1",
+        "https://github.com/Jason-Vaughan/TangleArk/attestations/200",
+        f"https://github.com/Jason-Vaughan/TangleArk/raw/{EVIDENCE_COMMIT}/evidence/release.json",
+    ],
+)
+def test_evidence_url_validator_accepts_only_immutable_public_locations(url: str) -> None:
+    assert hygiene.normalize_evidence_url(url) == url
+    completed = _run("evidence-url-check", "--url", url)
+    assert completed.returncode == 0
+    assert completed.stdout.strip() == url
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://github.com/Jason-Vaughan/TangleArk/../OtherRepo/actions/runs/100",
+        "https://github.com/Jason-Vaughan/TangleArk/%2e%2e/OtherRepo/actions/runs/100",
+        "https://github.com/Jason-Vaughan/TangleArk/%2E%2E/OtherRepo/actions/runs/100",
+        "https://github.com/Jason-Vaughan/TangleArk/%252e%252e/OtherRepo/actions/runs/100",
+        "https://github.com/Jason-Vaughan/TangleArk/actions%2fruns/100",
+        "https://github.com/Jason-Vaughan/TangleArk/actions%5Cruns/100",
+        "https://github.com/Jason-Vaughan/TangleArk//actions/runs/100",
+        "https://github.com/Jason-Vaughan/TangleArk/actions/./runs/100",
+        "https://github.com/Jason-Vaughan/TangleArk/actions/runs/100/..",
+        "https://github.com/Jason-Vaughan/TangleArk.evil/actions/runs/100",
+        "https://github.com/Jason-Vaughan/TangleArkish/actions/runs/100",
+        "https://github.com/Jason-Vaughan/OtherRepo/actions/runs/100",
+        "https://github.com.evil/Jason-Vaughan/TangleArk/actions/runs/100",
+        "https://user@github.com/Jason-Vaughan/TangleArk/actions/runs/100",
+        "https://user:token@github.com/Jason-Vaughan/TangleArk/actions/runs/100",
+        "https://github.com:443/Jason-Vaughan/TangleArk/actions/runs/100",
+        "https://GITHUB.com/Jason-Vaughan/TangleArk/actions/runs/100",
+        "http://github.com/Jason-Vaughan/TangleArk/actions/runs/100",
+        "https://github.com/Jason-Vaughan/TangleArk/actions/runs/100?download=1",
+        "https://github.com/Jason-Vaughan/TangleArk/actions/runs/100#receipt",
+        "https://github.com/Jason-Vaughan/TangleArk/pull/1/reviews/2",
+        "https://github.com/Jason-Vaughan/TangleArk/actions/runs/0/attempts/1",
+        "https://github.com/Jason-Vaughan/TangleArk/actions/runs/0100/attempts/1",
+        "https://github.com/Jason-Vaughan/TangleArk/actions/runs/100",
+        "https://github.com/Jason-Vaughan/TangleArk/actions/runs/100/attempts/0",
+        "https://github.com/Jason-Vaughan/TangleArk/actions/runs/100/attempts/01",
+        "https://github.com/Jason-Vaughan/TangleArk/actions/runs/100/attempts/1/extra",
+        f"https://github.com/Jason-Vaughan/TangleArk/raw/{EVIDENCE_COMMIT}/release.txt",
+        f"https://github.com/Jason-Vaughan/TangleArk/raw/{EVIDENCE_COMMIT.upper()}/release.json",
+    ],
+)
+def test_evidence_url_validator_rejects_ambiguous_and_near_match_locations(url: str) -> None:
+    assert hygiene.normalize_evidence_url(url) is None
+    completed = _run("evidence-url-check", "--url", url)
+    assert completed.returncode == 1
+    assert completed.stdout.strip() == "evidence URL rejected"
+
+
+def test_release_evidence_accepts_one_exact_complete_envelope(tmp_path: Path) -> None:
+    bundle = tmp_path / "tangleark-v0.1.1.tar.gz"
+    bundle.write_bytes(b"exact release bundle")
+    digest = hygiene.sha256_file(bundle)
+
+    result = hygiene.validate_release_evidence(
+        _release_evidence(digest),
+        expected_tag=EVIDENCE_TAG,
+        expected_commit=EVIDENCE_COMMIT,
+        bundle_sha256=digest,
+    )
+
+    assert result.accepted is True
+    assert result.errors == ()
+    assert result.as_json(tag=EVIDENCE_TAG, commit=EVIDENCE_COMMIT)["accepted"] is True
+
+
+def test_release_evidence_rejects_missing_and_unexpected_fields(tmp_path: Path) -> None:
+    bundle = tmp_path / "bundle.tar.gz"
+    bundle.write_bytes(b"bundle")
+    digest = hygiene.sha256_file(bundle)
+    cases: list[dict[str, object]] = []
+
+    missing_root = copy.deepcopy(_release_evidence(digest))
+    del missing_root["clean_host"]
+    cases.append(missing_root)
+    missing_nested = copy.deepcopy(_release_evidence(digest))
+    del missing_nested["artifact"]["attestation"]["subject_sha256"]
+    cases.append(missing_nested)
+    unexpected = copy.deepcopy(_release_evidence(digest))
+    unexpected["ci"]["unreviewed_override"] = True
+    cases.append(unexpected)
+
+    for document in cases:
+        result = hygiene.validate_release_evidence(
+            document,
+            expected_tag=EVIDENCE_TAG,
+            expected_commit=EVIDENCE_COMMIT,
+            bundle_sha256=digest,
+        )
+        assert result.accepted is False
+        assert any("missing" in error or "unexpected" in error for error in result.errors)
+
+
+@pytest.mark.parametrize(
+    ("path", "value"),
+    [
+        (("commit",), "c" * 40),
+        (("producer", "commit"), "c" * 40),
+        (("artifact", "commit"), "c" * 40),
+        (("artifact", "attestation", "commit"), "c" * 40),
+        (("ci", "commit"), "c" * 40),
+        (("reviews", 0, "commit"), "c" * 40),
+        (("clean_host", "commit"), "c" * 40),
+        (("rollback", "target_commit"), "c" * 40),
+    ],
+)
+def test_release_evidence_rejects_mismatched_phase_shas(
+    tmp_path: Path, path: tuple[str | int, ...], value: str
+) -> None:
+    bundle = tmp_path / "bundle.tar.gz"
+    bundle.write_bytes(b"bundle")
+    digest = hygiene.sha256_file(bundle)
+    document = _release_evidence(digest)
+    target: object = document
+    for part in path[:-1]:
+        target = target[part]
+    target[path[-1]] = value
+
+    result = hygiene.validate_release_evidence(
+        document,
+        expected_tag=EVIDENCE_TAG,
+        expected_commit=EVIDENCE_COMMIT,
+        bundle_sha256=digest,
+    )
+
+    assert result.accepted is False
+    assert any("mismatch" in error for error in result.errors)
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("ci.conclusion", "failure"),
+        ("artifact.attestation.status", "unverified"),
+        ("clean_host.status", "failed"),
+        ("clean_host.wan_disconnected", False),
+        ("clean_host.rebooted", False),
+        ("clean_host.second_lan_client.browse", False),
+        ("clean_host.second_lan_client.search", False),
+        ("rollback.forced_failure", False),
+        ("rollback.status", "failed"),
+        ("rollback.health", "unhealthy"),
+    ],
+)
+def test_release_evidence_rejects_failed_results(tmp_path: Path, field: str, value: object) -> None:
+    bundle = tmp_path / "bundle.tar.gz"
+    bundle.write_bytes(b"bundle")
+    digest = hygiene.sha256_file(bundle)
+    document = _release_evidence(digest)
+    target: object = document
+    parts = field.split(".")
+    for part in parts[:-1]:
+        target = target[part]
+    target[parts[-1]] = value
+
+    result = hygiene.validate_release_evidence(
+        document,
+        expected_tag=EVIDENCE_TAG,
+        expected_commit=EVIDENCE_COMMIT,
+        bundle_sha256=digest,
+    )
+
+    assert result.accepted is False
+
+
+def test_release_evidence_requires_two_independent_reviews(tmp_path: Path) -> None:
+    bundle = tmp_path / "bundle.tar.gz"
+    bundle.write_bytes(b"bundle")
+    digest = hygiene.sha256_file(bundle)
+    duplicate = _release_evidence(digest)
+    duplicate["reviews"][1]["identity"] = "REVIEWER-ONE"
+    self_review = _release_evidence(digest)
+    self_review["reviews"][0]["identity"] = "candidate-author"
+    single = _release_evidence(digest)
+    single["reviews"] = single["reviews"][:1]
+
+    for document, expected in (
+        (duplicate, "duplicate reviewer"),
+        (self_review, "self-review"),
+        (single, "exactly two"),
+    ):
+        result = hygiene.validate_release_evidence(
+            document,
+            expected_tag=EVIDENCE_TAG,
+            expected_commit=EVIDENCE_COMMIT,
+            bundle_sha256=digest,
+        )
+        assert result.accepted is False
+        assert any(expected in error for error in result.errors)
+
+
+def test_release_evidence_requires_distinct_review_receipts(tmp_path: Path) -> None:
+    """Two identities cannot present the same or an ambiguous receipt URL."""
+    bundle = tmp_path / "bundle.tar.gz"
+    bundle.write_bytes(b"bundle")
+    digest = hygiene.sha256_file(bundle)
+    duplicate = _release_evidence(digest)
+    duplicate["reviews"][1]["url"] = duplicate["reviews"][0]["url"]
+    normalized_equivalent = _release_evidence(digest)
+    normalized_equivalent["reviews"][1]["url"] = (
+        "https://github.com/Jason-Vaughan/TangleArk/actions/runs/104/attempts/2/../1"
+    )
+
+    duplicate_result = hygiene.validate_release_evidence(
+        duplicate,
+        expected_tag=EVIDENCE_TAG,
+        expected_commit=EVIDENCE_COMMIT,
+        bundle_sha256=digest,
+    )
+    assert duplicate_result.accepted is False
+    assert "evidence.reviews: duplicate review receipt URL" in duplicate_result.errors
+
+    equivalent_result = hygiene.validate_release_evidence(
+        normalized_equivalent,
+        expected_tag=EVIDENCE_TAG,
+        expected_commit=EVIDENCE_COMMIT,
+        bundle_sha256=digest,
+    )
+    assert equivalent_result.accepted is False
+    assert any("invalid canonical evidence URL" in error for error in equivalent_result.errors)
+
+
+def test_release_evidence_rejects_repository_path_escape(tmp_path: Path) -> None:
+    """Share's traversal probe cannot escape the canonical repository path."""
+    bundle = tmp_path / "bundle.tar.gz"
+    bundle.write_bytes(b"bundle")
+    digest = hygiene.sha256_file(bundle)
+    document = _release_evidence(digest)
+    document["producer"]["evidence_url"] = (
+        "https://github.com/Jason-Vaughan/TangleArk/../OtherRepo/actions/runs/100"
+    )
+
+    result = hygiene.validate_release_evidence(
+        document,
+        expected_tag=EVIDENCE_TAG,
+        expected_commit=EVIDENCE_COMMIT,
+        bundle_sha256=digest,
+    )
+    assert result.accepted is False
+    assert "evidence.producer.evidence_url: invalid canonical evidence URL" in result.errors
+
+
+def test_release_evidence_binds_bundle_attestation_and_rollback(tmp_path: Path) -> None:
+    bundle = tmp_path / "bundle.tar.gz"
+    bundle.write_bytes(b"bundle")
+    digest = hygiene.sha256_file(bundle)
+    wrong_bundle = _release_evidence("c" * 64)
+    wrong_attestation = _release_evidence(digest)
+    wrong_attestation["artifact"]["attestation"]["subject_sha256"] = "d" * 64
+    same_rollback = _release_evidence(digest)
+    same_rollback["rollback"]["restored_commit"] = EVIDENCE_COMMIT
+
+    for document in (wrong_bundle, wrong_attestation, same_rollback):
+        result = hygiene.validate_release_evidence(
+            document,
+            expected_tag=EVIDENCE_TAG,
+            expected_commit=EVIDENCE_COMMIT,
+            bundle_sha256=digest,
+        )
+        assert result.accepted is False
+
+
+def test_evidence_verify_cli_rejects_a_forged_digest(tmp_path: Path) -> None:
+    bundle = tmp_path / "bundle.tar.gz"
+    bundle.write_bytes(b"bundle")
+    evidence = tmp_path / "evidence.json"
+    evidence.write_text(
+        json.dumps(_release_evidence(hygiene.sha256_file(bundle))), encoding="utf-8"
+    )
+    pinned_digest = hygiene.sha256_file(evidence)
+    accepted = _run(
+        "evidence-verify",
+        "--evidence",
+        str(evidence),
+        "--evidence-sha256",
+        pinned_digest,
+        "--bundle",
+        str(bundle),
+        "--tag",
+        EVIDENCE_TAG,
+        "--expected-commit",
+        EVIDENCE_COMMIT,
+    )
+    assert accepted.returncode == 0, accepted.stdout
+    assert json.loads(accepted.stdout)["accepted"] is True
+
+    forged = _release_evidence(hygiene.sha256_file(bundle))
+    forged["reviews"][0]["identity"] = "candidate-author"
+    evidence.write_text(json.dumps(forged), encoding="utf-8")
+    rejected = _run(
+        "evidence-verify",
+        "--evidence",
+        str(evidence),
+        "--evidence-sha256",
+        pinned_digest,
+        "--bundle",
+        str(bundle),
+        "--tag",
+        EVIDENCE_TAG,
+        "--expected-commit",
+        EVIDENCE_COMMIT,
+    )
+    result = json.loads(rejected.stdout)
+    assert rejected.returncode == 1
+    assert result["accepted"] is False
+    assert "evidence: digest mismatch" in result["errors"]
 
 
 def test_signature_checks_stay_on_the_pinned_tag_object() -> None:
@@ -892,6 +1448,32 @@ def test_strict_scan_has_no_baseline_and_is_the_later_gate() -> None:
     assert "--baseline" not in workflow
 
 
+def test_internal_origin_fixture_is_ci_only_and_public_ci_is_untouched() -> None:
+    """Only internal CI gets an exact process-local URL presentation rule."""
+    workflow = CI.read_text(encoding="utf-8")
+    marker = "- name: Configure internal-origin test fixture"
+    condition = "if: github.repository == 'Jason-Vaughan/TangleArk-internal'"
+    assert workflow.count(marker) == 2
+    assert workflow.count(condition) == 2
+    assert workflow.count("GIT_CONFIG_COUNT=1") == 2
+    assert workflow.count("GIT_CONFIG_KEY_0=url.$public_origin.insteadOf") == 2
+    assert workflow.count("GIT_CONFIG_VALUE_0=$actual_origin") == 2
+    assert workflow.count("actual_origin=$(git remote get-url origin)") == 2
+    assert workflow.count("'git@github.com:Jason-Vaughan/TangleArk-internal.git')") == 2
+    assert workflow.count("'https://github.com/Jason-Vaughan/TangleArk-internal')") == 2
+    assert workflow.count("public_origin='git@github.com:Jason-Vaughan/TangleArk.git'") == 2
+    assert workflow.count("public_origin='https://github.com/Jason-Vaughan/TangleArk'") == 2
+    assert workflow.index(marker) < workflow.index("- name: Test")
+    assert workflow.rindex(marker) < workflow.index("- name: Check canonical origin")
+    scripts = _internal_origin_fixture_scripts()
+    assert len(scripts) == 2
+    assert scripts[0] == scripts[1]
+    for block in workflow.split(marker)[1:]:
+        fixture = block.split("\n      - name:", 1)[0]
+        assert '>> "$GITHUB_ENV"' in fixture
+        assert "git config" not in fixture
+
+
 def test_ci_pins_uv_and_keeps_authentication_distinct_from_integrity() -> None:
     """CI pins tool inputs and refuses to treat a checksum as a signature."""
     workflow = CI.read_text(encoding="utf-8")
@@ -928,7 +1510,9 @@ def test_ci_pins_uv_and_keeps_authentication_distinct_from_integrity() -> None:
 def test_stable_tag_build_authenticates_and_attests_the_final_git_archive() -> None:
     """The stable bundle is authenticated before build, provenance, and attestation."""
     workflow = RELEASE_ATTESTATION.read_text(encoding="utf-8")
-    assert "tags: [v0.1.0]" in workflow
+    assert 'tags: ["v*"]' in workflow
+    assert "tags: [v0.1.0]" not in workflow
+    assert "^v(0|[1-9][0-9]*)" in workflow
     assert "permissions:\n  contents: read" in workflow
     for permission in (
         "contents: read",
@@ -956,6 +1540,17 @@ def test_stable_tag_build_authenticates_and_attests_the_final_git_archive() -> N
     assert "scripts/release_hygiene.py provenance-emit" in workflow
     assert "scripts/release_hygiene.py provenance-verify" in workflow
     assert workflow.count("--require-authentication") == 2
+    assert "TANGLEARK_RELEASE_EVIDENCE_URL" in workflow
+    assert "TANGLEARK_RELEASE_EVIDENCE_SHA256" in workflow
+    assert "scripts/release_hygiene.py evidence-url-check" in workflow
+    assert '[[ "$RELEASE_EVIDENCE_URL" == https://github.com/' not in workflow
+    assert "gh attestation verify" in workflow
+    assert "scripts/release_hygiene.py evidence-verify" in workflow
+    evidence_gate = workflow.index("- name: Require exact release evidence")
+    url_check = workflow.index("scripts/release_hygiene.py evidence-url-check")
+    download = workflow.index("curl --fail --location")
+    final_attestation = workflow.index("- name: Attest final release bundle")
+    assert evidence_gate < url_check < download < final_attestation
     assert "actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2" in workflow
     assert (
         "subject-path: ${{ github.workspace }}/dist/tangleark-${{ github.ref_name }}.tar.gz"

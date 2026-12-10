@@ -27,6 +27,7 @@ class SetupError(RuntimeError):
 _HOSTNAME = re.compile(r"^(?:localhost|[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?)$")
 _ZIMCHECK_VERSION = re.compile(r"(?<!\S)zim-tools\s+3\.8\.0(?=\s|$)")
 _FIXTURE_SHA256 = "a36bd6cbca9227b8f2428aa542b0c3f5e5c919d797d0bdcd346287a4bbe70b4c"
+_RELEASE_COMPOSE_SHA256 = "916f09fd8b0b08499f3017903a3653e2a83add9139ca64f8313b06c9d9f39c90"
 
 
 @dataclass(frozen=True)
@@ -355,7 +356,7 @@ def compose_invocation(project_root: Path, prefix: tuple[str, ...]) -> tuple[str
     _require_regular_file(compose_file, "deploy/compose.yaml")
     if deploy.is_symlink():
         raise SetupError("deploy directory must not be a symlink")
-    _require_tracked_compose(root)
+    _require_reviewed_compose(root, compose_file)
     _reject_compose_injection(prefix)
     return (
         *prefix,
@@ -400,6 +401,47 @@ def _require_regular_file(path: Path, description: str) -> None:
         raise SetupError(f"{description} must be a regular file") from error
     if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
         raise SetupError(f"{description} must be a regular file")
+
+
+def _require_reviewed_compose(root: Path, compose_file: Path) -> None:
+    """Accept only tracked-clean or release-digest-bound Compose bytes."""
+    git = shutil.which("git")
+    if git:
+        try:
+            top = subprocess.run(
+                [git, "rev-parse", "--show-toplevel"],
+                cwd=root,
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+        except OSError as error:
+            raise SetupError("could not determine Compose provenance") from error
+        if top.returncode == 0:
+            if Path(top.stdout.strip()).resolve() != root:
+                raise SetupError("release project root must not be nested in another Git checkout")
+            _require_tracked_compose(root)
+            return
+    if _has_git_control_path(root):
+        raise SetupError("release project root has ambiguous Git control metadata")
+    if not re.fullmatch(r"[0-9a-f]{64}", _RELEASE_COMPOSE_SHA256):
+        raise SetupError("release Compose digest is missing or invalid")
+    digest = hashlib.sha256(_read_regular_bytes(compose_file)).hexdigest()
+    if not secrets.compare_digest(digest, _RELEASE_COMPOSE_SHA256):
+        raise SetupError("release deploy/compose.yaml does not match the authenticated release")
+
+
+def _has_git_control_path(root: Path) -> bool:
+    """Detect checkout metadata at the project root or any parent without following it."""
+    for directory in (root, *root.parents):
+        try:
+            (directory / ".git").lstat()
+        except FileNotFoundError:
+            continue
+        except OSError as error:
+            raise SetupError("could not inspect Git control metadata") from error
+        return True
+    return False
 
 
 def _require_tracked_compose(root: Path) -> None:

@@ -34,6 +34,7 @@ from tangleark.library import (
     mutation_lease,
 )
 from tangleark.registry import RegistryError
+from tangleark.updates import UpdateCandidate, UpdateDiscoveryError, discover_updates
 
 _MAX_KIWIX_CATALOG_BYTES = 1_048_576
 _MAX_KIWIX_CATALOG_ENTRIES = 2_048
@@ -133,6 +134,8 @@ class ManagerState:
         self.lock = threading.Lock()
         self.audit_lock = threading.Lock()
         self.cancel_requested = threading.Event()
+        self.available_updates: dict[str, UpdateCandidate] = {}
+        self._check_generation = 0
         if recovered_interruption:
             self._publish_operation()
             self._audit(
@@ -141,11 +144,43 @@ class ManagerState:
                 detail=self.operation.detail,
             )
 
-    def start_fetch(self, collection_id: str) -> None:
+    def check_updates(self) -> list[dict[str, Any]]:
+        """Query the official catalog and cache exact installable update identities."""
+        self._require_online()
+        with self.lock:
+            self._check_generation += 1
+            check_generation = self._check_generation
+            self.available_updates.clear()
+        try:
+            candidates = discover_updates(self.config.registry_path)
+        except UpdateDiscoveryError as error:
+            raise ManagerError(str(error)) from error
+        self._audit("library_updates_checked", updates=len(candidates))
+        with self.lock:
+            if check_generation == self._check_generation:
+                self.available_updates = {item.collection_id: item for item in candidates}
+        return [asdict(item) for item in candidates]
+
+    def start_fetch(
+        self,
+        collection_id: str,
+        *,
+        target_version: str | None = None,
+        target_size_bytes: int | None = None,
+    ) -> None:
         """Start one verified acquisition in a background thread."""
+        self._require_online()
         with self.lock:
             if self.operation.state == "running":
                 raise ManagerError("another library mutation is already running")
+            if (target_version is None) != (target_size_bytes is None):
+                raise ManagerError("update target version and size must be provided together")
+            if target_version is not None and target_size_bytes is not None:
+                candidate = self.available_updates.get(collection_id)
+                if candidate is None or (
+                    candidate.version != target_version or candidate.size_bytes != target_size_bytes
+                ):
+                    raise ManagerError("check online again before installing this update")
             self._audit("library_install_requested", collection_id=collection_id)
             self.cancel_requested.clear()
             previous_operation = self.operation
@@ -162,11 +197,23 @@ class ManagerState:
                 self.operation = previous_operation
                 self._publish_operation()
                 raise
-        thread = threading.Thread(target=self._fetch, args=(collection_id,), daemon=True)
+            if target_version is not None:
+                self.available_updates.pop(collection_id, None)
+        thread = threading.Thread(
+            target=self._fetch,
+            args=(collection_id, target_version, target_size_bytes),
+            daemon=True,
+        )
         thread.start()
 
-    def _fetch(self, collection_id: str) -> None:
+    def _fetch(
+        self,
+        collection_id: str,
+        target_version: str | None = None,
+        target_size_bytes: int | None = None,
+    ) -> None:
         try:
+            self._require_online()
             result = acquire_collection(
                 self.config.registry_path,
                 collection_id,
@@ -176,10 +223,12 @@ class ManagerState:
                 status_path=self.config.status_path,
                 cancel_requested=self.cancel_requested.is_set,
                 zimcheck_executable=self.config.zimcheck_executable,
+                target_version=target_version,
+                target_size_bytes=target_size_bytes,
             )
         except AcquisitionCancelled as error:
             self._finish("cancelled", str(error))
-        except (AcquisitionError, RegistryError, OSError) as error:
+        except (AcquisitionError, ManagerError, RegistryError, OSError) as error:
             self._finish("failed", str(error))
         except Exception as error:
             self._finish("failed", f"unexpected acquisition failure: {error}")
@@ -190,6 +239,11 @@ class ManagerState:
                 self._finish("failed", f"promoted but activation failed: {error}")
             else:
                 self._finish("succeeded", "verified, promoted, and activated")
+
+    def _require_online(self) -> None:
+        """Fail closed before any content-discovery or acquisition network path."""
+        if self.config.offline_mode:
+            raise ManagerError("online content checks and installs are disabled in offline mode")
 
     def set_active(self, collection_id: str, version: str, *, active: bool) -> None:
         """Activate/roll back or take one collection offline under the shared mutation lease."""
@@ -544,8 +598,14 @@ def _handler(state: ManagerState) -> type[BaseHTTPRequestHandler]:
             try:
                 payload = self._read_json()
                 path = urlsplit(self.path).path
-                if path == "/api/libraries/install":
-                    state.start_fetch(_required(payload, "collection_id"))
+                if path == "/api/libraries/check-updates":
+                    self._json(HTTPStatus.OK, {"updates": state.check_updates()})
+                elif path == "/api/libraries/install":
+                    state.start_fetch(
+                        _required(payload, "collection_id"),
+                        target_version=payload.get("target_version"),
+                        target_size_bytes=payload.get("target_size_bytes"),
+                    )
                     self._json(HTTPStatus.ACCEPTED, {"operation": asdict(state.operation)})
                 elif path in {"/api/libraries/active", "/api/libraries/online"}:
                     state.set_active(
@@ -803,7 +863,8 @@ _MANAGER_JS = r"""
 'use strict';
 const byId=(id)=>document.getElementById(id);
 const token=byId('token'),libraries=byId('libraries'),operation=byId('operation');
-const cancel=byId('cancel');
+const cancel=byId('cancel'),checkUpdates=byId('check-updates');
+let availableUpdates=new Map(),lastCheckMessage='',offlineMode=false;
 const headers=()=>({'Authorization':'Bearer '+token.value,
   'X-TangleArk-CSRF':token.value,'Content-Type':'application/json'});
 async function api(path,options={}){options.headers=headers();const response=await fetch(path,options);
@@ -811,24 +872,29 @@ async function api(path,options={}){options.headers=headers();const response=awa
 const element=(tag,text,className)=>{const node=document.createElement(tag);if(text!==undefined)node.textContent=text;
   if(className)node.className=className;return node};
 function action(label,handler,className){const button=element('button',label,className);button.type='button';
-  button.addEventListener('click',async()=>{button.disabled=true;try{await handler();await refresh()}
+  button.addEventListener('click',async()=>{button.disabled=true;lastCheckMessage='';try{await handler();await refresh()}
   catch(error){operation.textContent=error.message}finally{button.disabled=false}});return button}
 function duration(hours){if(hours<1)return `${Math.max(1,Math.ceil(hours*60))} minutes`;
   return `${hours.toFixed(hours<10?1:0)} hours`}
 function renderLibraries(items,status){libraries.replaceChildren();for(const library of items){
+  const update=availableUpdates.get(library.id);
   const card=element('article',undefined,'library');card.append(element('h3',library.name));
   card.append(element('p',library.description,'meta'));
   card.append(element('p',`Available ${library.version} · ${(library.size_bytes/1e9).toFixed(1)} GB · ${library.update_frequency}`,'meta'));
-  if(library.update_available)card.append(element('p','Update available','pill'));
+  if(update)card.append(element('p',`Online update ${update.version} available`,'pill'));
+  else if(library.update_available)card.append(element('p','Update available in reviewed registry','pill'));
   card.append(element('p',`License: ${library.license.name} (${library.license.spdx})`,'license'));
-  card.append(action(library.installed.length?'Install latest / update':'Install',async()=>{
-    const size=(library.size_bytes/1e9).toFixed(1),free=(status.capacity.free_bytes/1e9).toFixed(1);
-    const fastest=library.size_bytes*8/100e6/3600,slowest=library.size_bytes*8/25e6/3600;
+  const install=action(update?`Download ${update.version}`:(library.installed.length?'Reinstall current':'Install'),async()=>{
+    const installSize=update?update.size_bytes:library.size_bytes;
+    const size=(installSize/1e9).toFixed(1),free=(status.capacity.free_bytes/1e9).toFixed(1);
+    const fastest=installSize*8/100e6/3600,slowest=installSize*8/25e6/3600;
     const message=`Download ${size} GB of ${library.name}. ${free} GB is currently free. `+
       `Transfer alone is roughly ${duration(slowest)} at 25 Mbps or ${duration(fastest)} at 100 Mbps; `+
       `verification takes additional time. License: ${library.license.spdx}. Continue?`;
-    if(!window.confirm(message))return;await api('/api/libraries/install',
-      {method:'POST',body:JSON.stringify({collection_id:library.id})})}));
+    if(!window.confirm(message))return;const payload={collection_id:library.id};
+    if(update){payload.target_version=update.version;payload.target_size_bytes=update.size_bytes}
+    await api('/api/libraries/install',{method:'POST',body:JSON.stringify(payload)})});
+  install.disabled=status.offline_mode===true;card.append(install);
   for(const snapshot of library.installed){const row=element('div',undefined,'snapshot');
     row.append(element('span',`${snapshot.version} · ${(snapshot.size_bytes/1e9).toFixed(1)} GB`));
     if(snapshot.active){row.append(element('span','Active','pill'));
@@ -843,11 +909,23 @@ function renderStatus(status){const running=status.operation.state==='running';c
   const transfer=status.transfer||{};let text=`${status.operation.action||'Library'}: ${status.operation.state}`;
   if(status.operation.detail)text+=` — ${status.operation.detail}`;
   if(typeof transfer.progress_percent==='number')text+=` — ${transfer.progress_percent}%`;
+  if(!running&&status.offline_mode)text='Offline mode — online checks and installs are disabled.';
+  else if(!running&&lastCheckMessage)text=lastCheckMessage;
   operation.textContent=text}
 async function refresh(){try{const [catalog,status]=await Promise.all([api('/api/libraries'),api('/api/status')]);
+  offlineMode=status.offline_mode===true;checkUpdates.disabled=offlineMode;
   renderLibraries(catalog.libraries,status);renderStatus(status)}catch(error){operation.textContent=error.message}}
 byId('connect').addEventListener('click',refresh);
-byId('check-updates').addEventListener('click',refresh);
+checkUpdates.addEventListener('click',async()=>{checkUpdates.disabled=true;availableUpdates.clear();
+  lastCheckMessage='';operation.textContent='Checking the official Kiwix catalog…';
+  try{if(offlineMode)throw Error('Online checks are disabled in offline mode.');
+    const result=await api('/api/libraries/check-updates',{method:'POST',body:'{}'});
+    availableUpdates=new Map(result.updates.map(item=>[item.collection_id,item]));
+    lastCheckMessage=result.updates.length
+      ?`${result.updates.length} online update${result.updates.length===1?'':'s'} available.`
+      :'You are up to date. No newer snapshot was found.';await refresh()}
+  catch(error){availableUpdates.clear();lastCheckMessage='';operation.textContent=`Online check failed: ${error.message}`}
+  finally{checkUpdates.disabled=offlineMode}});
 cancel.addEventListener('click',async()=>{try{await api('/api/libraries/cancel',{method:'POST',body:'{}'});await refresh()}
   catch(error){operation.textContent=error.message}});
 window.setInterval(()=>{if(token.value)refresh()},2000);

@@ -148,7 +148,7 @@ def test_custom_index_supports_offline_multi_library_browser() -> None:
     assert 'aria-live="polite"' in index
     assert 'fetch("/catalog/v2/entries?count=-1"' in index
     assert "libraryFromEntry" in index
-    assert "archiveStatus.textContent = `Ready · ${snapshot}`" in index
+    assert "archiveStatus.textContent = `Offline · ${library.title} · ${snapshot}`" in index
     assert 'fetch("/status/manager.json"' in index
     assert "managerURL.port" not in index
     assert "TANGLEARK_MANAGER_TOKEN" not in index

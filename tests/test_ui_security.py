@@ -74,6 +74,156 @@ def test_reader_is_an_opaque_hostile_content_boundary() -> None:
     assert "integrity checks do not authenticate the publisher" in INDEX
 
 
+def test_header_and_offline_help_keep_the_mvp_contract_local() -> None:
+    """Keep Help available offline and preserve the hardened schema-1 boundary."""
+    assert '<span class="brand-library" id="brand-library">Wikipedia</span>' in INDEX
+    assert "Offline · ${library.title} · ${snapshot}" in INDEX
+    assert "libraryMenu.hidden = libraries.length < 2" in INDEX
+    assert "const realLibraries = libraries.filter" in INDEX
+    assert 'aria-haspopup="dialog"' in INDEX
+    assert 'aria-controls="help-dialog"' in INDEX
+    assert '<dialog class="help-dialog" id="help-dialog"' in INDEX
+    assert "Available without internet" in INDEX
+    assert "Offline snapshots may be incomplete, outdated, or inaccurate." in INDEX
+    for risk in ("medical", "navigation", "emergency", "legal", "safety-critical"):
+        assert risk in INDEX
+
+    assert 'exactObject(value, ["schema", "available"])' in INDEX
+    assert "value.schema !== 1" in INDEX
+    assert "managerLink.href" not in INDEX
+    assert 'fetch("/status/manager.json"' in INDEX
+    for remote_asset in ('src="http://', 'src="https://', 'href="http://', 'href="https://'):
+        assert remote_asset not in INDEX
+
+
+def test_help_keyboard_focus_and_responsive_header_contracts() -> None:
+    """Keep dialog keyboard behavior and narrow header placement explicit."""
+    assert "helpDialog.showModal()" in _function_source("openHelp")
+    assert "helpTitle.focus()" in _function_source("openHelp")
+    assert "helpDialog.close()" in _function_source("closeHelp")
+    assert "helpButton.focus()" in _function_source("closeHelp")
+    navigation = _function_source("navigateHelp")
+    assert "event.preventDefault()" in navigation
+    assert "target.scrollIntoView" in navigation
+    assert "target.focus({ preventScroll: true })" in navigation
+    assert 'helpNav.addEventListener("click", navigateHelp)' in INDEX
+    assert 'if (event.key !== "Escape") return;' in INDEX
+    assert 'helpDialog.addEventListener("close", () => helpButton.focus())' in INDEX
+    assert '"library help theme"' in INDEX
+    assert '"archive archive archive"' in INDEX
+    assert '"manager manager manager"' in INDEX
+    assert "grid-template-columns: minmax(0, 1fr) auto auto" in INDEX
+
+
+def test_support_redaction_is_deterministic() -> None:
+    """Redact obvious secrets, local paths, IPs and named network identifiers."""
+    lan_address = "".join(("192.", "168.4.22"))
+    private_key_label = "".join(("PRIVATE", " KEY"))
+    vectors = [
+        (
+            "Authorization: Basic dXNlcjpwYXNz trailing\n"
+            "proxy-authorization = Bearer bearer-value trailing"
+        ),
+        (
+            "Cookie: session=abc123; theme=dark\n"
+            "Set-Cookie = sessionid=def456; Secure\n"
+            "session_id=xyz suffix\n"
+            '"client_secret": "topsecret" suffix\n'
+            "apiKey=key suffix\n"
+            "refresh-token: refresh-value suffix\n"
+            "passphrase=words suffix"
+        ),
+        "AWS_SECRET_ACCESS_KEY=AKIA_HOSTILE_VALUE trailing",
+        (
+            "Read /root/.ssh/id_rsa then upload\n"
+            "Inspect /opt/tangleark/private/config.json suffix\n"
+            "Remove /tmp/tangleark-secret suffix\n"
+            "Open /Users/alice/Library/Application Support/TangleArk/config.json suffix\n"
+            "C:\\Users\\Alice\\AppData\\Roaming\\TangleArk\\config.json suffix\n"
+            "C:\\Temp\\tangleark-secret.txt suffix\n"
+            "D:\\data\\report.txt suffix\n"
+            "file:///home/alice/.config/tangleark/config.json suffix\n"
+            "file:///root/.config/tangleark/config.json suffix\n"
+            "file:///tmp/tangleark-secret.txt suffix\n"
+            "file:///opt/tangleark/private.json suffix\n"
+            "Keep /content/book/article"
+        ),
+        (f"Host {lan_address}, 2001:0db8:0000:0000:0000:ff00:0042:8329, fe80::1, or fe80::1%en0"),
+        ("MAC aa:bb:cc:dd:ee:ff or 11-22-33-44-55-66; SSID=CabinNet; hostname: arkbox"),
+        (
+            f"Before key\n-----BEGIN RSA {private_key_label}-----\n"
+            f"super-secret-material\n-----END RSA {private_key_label}-----\nAfter key"
+        ),
+        f"Before dangling key\n-----BEGIN OPENSSH {private_key_label}-----\ntruncated-material",
+        (
+            "The cookie recipe and session resumed; ordinary offline prose stays readable. "
+            "Private key concepts and AWS secret access key rotation are documentation topics."
+        ),
+        "Basic troubleshooting remains useful for offline search.",
+        "Keep /optional, /variable, /optimum, and /privateer unchanged.",
+    ]
+    source = f"""
+      {_function_source("redactSupportText")}
+      const vectors = {json.dumps(vectors)};
+      console.log(JSON.stringify(vectors.map(redactSupportText)));
+    """
+    assert _run_node(source) == [
+        "Authorization: [REDACTED SECRET]\nproxy-authorization: [REDACTED SECRET]",
+        (
+            "Cookie: [REDACTED SECRET]\n"
+            "Set-Cookie= [REDACTED SECRET]\n"
+            "session_id= [REDACTED SECRET]\n"
+            '"client_secret": [REDACTED SECRET]\n'
+            "apiKey= [REDACTED SECRET]\n"
+            "refresh-token: [REDACTED SECRET]\n"
+            "passphrase= [REDACTED SECRET]"
+        ),
+        "AWS_SECRET_ACCESS_KEY= [REDACTED SECRET]",
+        (
+            "Read [REDACTED PATH]\nInspect [REDACTED PATH]\nRemove [REDACTED PATH]\n"
+            "Open [REDACTED PATH]\n[REDACTED PATH]\n[REDACTED PATH]\n"
+            "[REDACTED PATH]\n[REDACTED PATH]\n[REDACTED PATH]\n"
+            "[REDACTED PATH]\n[REDACTED PATH]\nKeep /content/book/article"
+        ),
+        "Host [REDACTED IP], [REDACTED IP], [REDACTED IP], or [REDACTED IP]",
+        (
+            "MAC [REDACTED NETWORK ID] or [REDACTED NETWORK ID]; "
+            "SSID= [REDACTED NETWORK ID]; hostname: [REDACTED NETWORK ID]"
+        ),
+        "Before key\n[REDACTED PRIVATE KEY]\nAfter key",
+        "Before dangling key\n[REDACTED PRIVATE KEY]",
+        (
+            "The cookie recipe and session resumed; ordinary offline prose stays readable. "
+            "Private key concepts and AWS secret access key rotation are documentation topics."
+        ),
+        "Basic troubleshooting remains useful for offline search.",
+        "Keep /optional, /variable, /optimum, and /privateer unchanged.",
+    ]
+
+
+def test_support_report_requires_preview_before_local_download() -> None:
+    """Prove the support path has an explicit gate and no send mechanism."""
+    preview = _function_source("previewSupportReport")
+    download = _function_source("downloadSupportReport")
+    builder = _function_source("buildSupportReport")
+    assert "event.preventDefault()" in preview
+    assert "pendingSupportReport = buildSupportReport" in preview
+    assert "supportPreview.textContent = pendingSupportReport" in preview
+    assert "if (!pendingSupportReport) return" in download
+    assert "new Blob([pendingSupportReport]" in download
+    assert 'download.download = "tangleark-support-report.txt"' in download
+    assert "document.body.append(download)" in download
+    assert "download.click()" in download
+    assert "No diagnostics were collected or sent." in builder
+    for forbidden in ("fetch(", "XMLHttpRequest", "sendBeacon", "WebSocket"):
+        assert forbidden not in preview
+        assert forbidden not in download
+        assert forbidden not in builder
+    assert '<form class="support-form" id="support-form">' in INDEX
+    assert 'id="support-download" type="button" hidden' in INDEX
+    assert 'supportForm.addEventListener("submit", previewSupportReport)' in INDEX
+
+
 def test_every_shell_archive_destination_uses_the_canonical_validator() -> None:
     """Cover catalog, search, deep-link, reader and history destinations."""
     validator = _function_source("canonicalContentURL")
@@ -245,6 +395,145 @@ def _send(handler: BaseHTTPRequestHandler, body: bytes, content_type: str, csp: 
     handler.send_header("Cache-Control", "no-store")
     handler.end_headers()
     handler.wfile.write(body)
+
+
+@pytest.mark.skipif(
+    _chrome() is None,
+    reason="Chrome/Chromium unavailable for Help interaction proof",
+)
+def test_help_dialog_keyboard_focus_and_narrow_header_in_a_real_browser() -> None:
+    """Exercise open/focus/Escape restoration and 320px header fit in Chromium."""
+    probe = """<script>
+      const topbar = document.querySelector(".topbar");
+      document.body.dataset.headerFits = String(topbar.scrollWidth <= topbar.clientWidth);
+      document.querySelector("#help-button").click();
+      document.body.dataset.helpOpen = String(document.querySelector("#help-dialog").open);
+      document.body.dataset.focusOpen = document.activeElement.id;
+      const supportForm = document.querySelector("#support-form");
+      const supportDownload = document.querySelector("#support-download");
+      const supportPreview = document.querySelector("#support-preview");
+      document.body.dataset.downloadGated = String(supportDownload.hidden);
+      supportForm.elements.summary.value = "Search problem";
+      supportForm.elements.actual.value = "No results appeared";
+      supportForm.elements.expected.value = "One result";
+      supportForm.elements.reproduction.value = "Search for an installed topic";
+      supportForm.requestSubmit();
+      document.body.dataset.previewVisible = String(!supportPreview.hidden);
+      document.body.dataset.downloadConfirmed = String(!supportDownload.hidden);
+      document.querySelector("#help-dialog").dispatchEvent(
+        new KeyboardEvent("keydown", {key: "Escape", bubbles: true})
+      );
+      setTimeout(() => {
+        document.body.dataset.helpClosed = String(!document.querySelector("#help-dialog").open);
+        document.body.dataset.focusClosed = document.activeElement.id;
+        const result = document.createElement("a");
+        result.className = "result";
+        result.href = "/content/wikipedia_en_all_maxi_2026-11/History_test";
+        result.dataset.title = "History test";
+        document.querySelector("#search-results").append(result);
+        result.click();
+        document.body.dataset.readerEntered = String(document.body.dataset.view === "reader");
+        const readerHistoryLength = history.length;
+        document.querySelector("#help-button").click();
+        document.querySelector('.help-nav a[href="#help-safety"]').click();
+        document.body.dataset.helpHistoryStable = String(
+          history.length === readerHistoryLength && window.location.hash === ""
+        );
+        document.body.dataset.helpTargetFocused = String(
+          document.activeElement.id === "help-safety"
+        );
+        document.querySelector("#help-close").click();
+        document.querySelector("#reader-back").click();
+        setTimeout(() => {
+          const url = new URL(window.location.href);
+          document.body.dataset.oneBackShell = String(
+            document.body.dataset.view !== "reader" && !url.searchParams.has("article")
+          );
+        }, 50);
+      }, 0);
+    </script>"""
+    instrumented = INDEX.replace("</body>", f"{probe}</body>").encode()
+
+    class HelpHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            path = urlsplit(self.path).path
+            csp = (
+                "default-src 'self'; script-src 'self' 'unsafe-inline'; "
+                "style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
+                "connect-src 'self'; frame-src 'self'; object-src 'none'; base-uri 'none'"
+            )
+            if path == "/":
+                _send(self, instrumented, "text/html; charset=utf-8", csp)
+            elif path == "/catalog/v2/entries":
+                catalog = b"""<?xml version='1.0'?>
+                  <feed xmlns='http://www.w3.org/2005/Atom'>
+                    <entry><title>Wikipedia</title><language>eng</language><articleCount>1</articleCount>
+                    <link type='text/html' href='/content/wikipedia_en_all_maxi_2026-11/'/></entry>
+                  </feed>"""
+                _send(self, catalog, "application/atom+xml", "default-src 'none'")
+            elif path == "/status/manager.json":
+                _send(
+                    self,
+                    b'{"schema":1,"available":false}',
+                    "application/json",
+                    "default-src 'none'",
+                )
+            elif path == "/status/update.json":
+                _send(
+                    self,
+                    b'{"schema":1,"state":"ready","progress_percent":100}',
+                    "application/json",
+                    "default-src 'none'",
+                )
+            elif path.startswith("/content/"):
+                _send(
+                    self,
+                    b"<!doctype html><title>History test</title><p>Offline article</p>",
+                    "text/html; charset=utf-8",
+                    "default-src 'none'",
+                )
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+        def log_message(self, _format: str, *_args: object) -> None:
+            return
+
+    with _server(HelpHandler) as server, tempfile.TemporaryDirectory() as profile:
+        completed = subprocess.run(
+            [
+                _chrome() or "",
+                "--headless=new",
+                "--disable-background-networking",
+                "--disable-component-update",
+                "--disable-default-apps",
+                "--disable-extensions",
+                "--disable-sync",
+                "--no-first-run",
+                f"--user-data-dir={profile}",
+                "--window-size=320,900",
+                "--virtual-time-budget=2000",
+                "--dump-dom",
+                f"http://127.0.0.1:{server.server_port}/",
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+
+    assert 'data-header-fits="true"' in completed.stdout
+    assert 'data-help-open="true"' in completed.stdout
+    assert 'data-focus-open="help-title"' in completed.stdout
+    assert 'data-download-gated="true"' in completed.stdout
+    assert 'data-preview-visible="true"' in completed.stdout
+    assert 'data-download-confirmed="true"' in completed.stdout
+    assert 'data-help-closed="true"' in completed.stdout
+    assert 'data-focus-closed="help-button"' in completed.stdout
+    assert 'data-reader-entered="true"' in completed.stdout
+    assert 'data-help-history-stable="true"' in completed.stdout
+    assert 'data-help-target-focused="true"' in completed.stdout
+    assert 'data-one-back-shell="true"' in completed.stdout
 
 
 @pytest.mark.skipif(

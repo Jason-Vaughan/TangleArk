@@ -2,7 +2,7 @@ name: Release bundle attestation
 
 on:
   push:
-    tags: [v0.1.0]
+    tags: ["v*"]
 
 permissions:
   contents: read
@@ -30,7 +30,8 @@ jobs:
       - name: Authenticate exact signed release tag
         run: |
           set -euo pipefail
-          test "$GITHUB_REF" = "refs/tags/v0.1.0"
+          [[ "$GITHUB_REF_NAME" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          test "$GITHUB_REF" = "refs/tags/$GITHUB_REF_NAME"
           export GNUPGHOME="$RUNNER_TEMP/tangleark-release-gnupg"
           mkdir -m 700 "$GNUPGHOME"
           gpg --batch --import .github/release-signing-key.asc
@@ -77,6 +78,29 @@ jobs:
             --expected-commit "$RELEASE_COMMIT" \
             --trust "$TRUSTED_RELEASE_FINGERPRINT" \
             --require-authentication
+
+      - name: Require exact release evidence
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_EVIDENCE_URL: ${{ vars.TANGLEARK_RELEASE_EVIDENCE_URL }}
+          RELEASE_EVIDENCE_SHA256: ${{ vars.TANGLEARK_RELEASE_EVIDENCE_SHA256 }}
+        run: |
+          set -euo pipefail
+          python3 scripts/release_hygiene.py evidence-url-check \
+            --url "$RELEASE_EVIDENCE_URL"
+          [[ "$RELEASE_EVIDENCE_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          evidence="$RUNNER_TEMP/tangleark-release-evidence.json"
+          bundle="dist/tangleark-$GITHUB_REF_NAME.tar.gz"
+          curl --fail --location --proto '=https' --tlsv1.2 \
+            --output "$evidence" "$RELEASE_EVIDENCE_URL"
+          printf '%s  %s\n' "$RELEASE_EVIDENCE_SHA256" "$evidence" | sha256sum -c -
+          gh attestation verify "$bundle" --repo Jason-Vaughan/TangleArk
+          python3 scripts/release_hygiene.py evidence-verify \
+            --evidence "$evidence" \
+            --evidence-sha256 "$RELEASE_EVIDENCE_SHA256" \
+            --bundle "$bundle" \
+            --tag "$GITHUB_REF_NAME" \
+            --expected-commit "$RELEASE_COMMIT"
 
       - name: Attest final release bundle
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2

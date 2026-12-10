@@ -25,6 +25,28 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - name: Configure internal-origin test fixture
+        if: github.repository == 'Jason-Vaughan/TangleArk-internal'
+        run: |
+          actual_origin=$(git remote get-url origin)
+          case "$actual_origin" in
+            'git@github.com:Jason-Vaughan/TangleArk-internal.git')
+              public_origin='git@github.com:Jason-Vaughan/TangleArk.git'
+              ;;
+            'https://github.com/Jason-Vaughan/TangleArk-internal')
+              public_origin='https://github.com/Jason-Vaughan/TangleArk'
+              ;;
+            *)
+              echo 'Refusing unapproved internal CI origin' >&2
+              exit 1
+              ;;
+          esac
+          {
+            echo 'GIT_CONFIG_COUNT=1'
+            echo "GIT_CONFIG_KEY_0=url.$public_origin.insteadOf"
+            echo "GIT_CONFIG_VALUE_0=$actual_origin"
+          } >> "$GITHUB_ENV"
+
       - name: Install uv
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
@@ -153,6 +175,28 @@ jobs:
         with:
           # scan-changed compares the PR base, which a depth-1 checkout does not contain.
           fetch-depth: 0
+
+      - name: Configure internal-origin test fixture
+        if: github.repository == 'Jason-Vaughan/TangleArk-internal'
+        run: |
+          actual_origin=$(git remote get-url origin)
+          case "$actual_origin" in
+            'git@github.com:Jason-Vaughan/TangleArk-internal.git')
+              public_origin='git@github.com:Jason-Vaughan/TangleArk.git'
+              ;;
+            'https://github.com/Jason-Vaughan/TangleArk-internal')
+              public_origin='https://github.com/Jason-Vaughan/TangleArk'
+              ;;
+            *)
+              echo 'Refusing unapproved internal CI origin' >&2
+              exit 1
+              ;;
+          esac
+          {
+            echo 'GIT_CONFIG_COUNT=1'
+            echo "GIT_CONFIG_KEY_0=url.$public_origin.insteadOf"
+            echo "GIT_CONFIG_VALUE_0=$actual_origin"
+          } >> "$GITHUB_ENV"
 
       - name: Prove a release-named branch cannot satisfy the tag
         run: |

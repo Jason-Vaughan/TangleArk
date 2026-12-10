@@ -13,6 +13,17 @@ import tangleark.setup as setup_impl
 from tangleark.setup import SetupError, configure, install_manager_service, preflight
 
 
+def _extracted_release_tree(tmp_path: Path) -> tuple[Path, Path]:
+    root = tmp_path / "release"
+    deploy = root / "deploy"
+    deploy.mkdir(parents=True)
+    reviewed = (Path(__file__).parents[1] / "deploy" / "compose.yaml").read_bytes()
+    assert hashlib.sha256(reviewed).hexdigest() == setup_impl._RELEASE_COMPOSE_SHA256
+    (deploy / "compose.yaml").write_bytes(reviewed)
+    (deploy / ".env").write_text("TANGLEARK_PORT=8080\n", encoding="utf-8")
+    return root, deploy
+
+
 def test_preflight_rejects_non_linux(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setattr(setup_impl.platform, "system", lambda: "Darwin")
     with pytest.raises(SetupError, match="Linux"):
@@ -414,6 +425,73 @@ def test_compose_prefix_cannot_inject_another_file(tmp_path: Path) -> None:
     ):
         with pytest.raises(SetupError):
             setup_impl.compose_invocation(tmp_path, injected)
+
+
+def test_extracted_release_uses_exact_digest_and_explicit_compose_paths(tmp_path: Path) -> None:
+    root, deploy = _extracted_release_tree(tmp_path)
+
+    command = setup_impl.compose_invocation(root, ("docker", "compose"))
+
+    assert command == (
+        "docker",
+        "compose",
+        "--env-file",
+        str((deploy / ".env").resolve()),
+        "--file",
+        str((deploy / "compose.yaml").resolve()),
+        "--project-directory",
+        str(deploy.resolve()),
+    )
+    with pytest.raises(SetupError, match="Compose command"):
+        setup_impl.compose_invocation(root, ("docker", "compose", "--file", "hostile.yml"))
+
+
+def test_extracted_release_rejects_compose_tamper_and_invalid_digest(
+    tmp_path: Path, monkeypatch
+) -> None:
+    root, deploy = _extracted_release_tree(tmp_path)
+    (deploy / "compose.yaml").write_bytes((deploy / "compose.yaml").read_bytes() + b"\n")
+
+    with pytest.raises(SetupError, match="does not match"):
+        setup_impl.compose_invocation(root, ("docker", "compose"))
+
+    (deploy / "compose.yaml").write_bytes(
+        (Path(__file__).parents[1] / "deploy" / "compose.yaml").read_bytes()
+    )
+    monkeypatch.setattr(setup_impl, "_RELEASE_COMPOSE_SHA256", "")
+    with pytest.raises(SetupError, match="missing or invalid"):
+        setup_impl.compose_invocation(root, ("docker", "compose"))
+    monkeypatch.setattr(setup_impl, "_RELEASE_COMPOSE_SHA256", "0" * 64)
+    with pytest.raises(SetupError, match="does not match"):
+        setup_impl.compose_invocation(root, ("docker", "compose"))
+
+
+def test_extracted_release_rejects_symlinked_compose_or_deploy(tmp_path: Path) -> None:
+    root, deploy = _extracted_release_tree(tmp_path)
+    reviewed = deploy / "reviewed.yaml"
+    (deploy / "compose.yaml").replace(reviewed)
+    (deploy / "compose.yaml").symlink_to(reviewed)
+    with pytest.raises(SetupError, match="regular file"):
+        setup_impl.compose_invocation(root, ("docker", "compose"))
+
+    root, deploy = _extracted_release_tree(tmp_path / "linked")
+    real_deploy = root / "real-deploy"
+    deploy.replace(real_deploy)
+    deploy.symlink_to(real_deploy, target_is_directory=True)
+    with pytest.raises(SetupError, match="deploy directory"):
+        setup_impl.compose_invocation(root, ("docker", "compose"))
+
+
+def test_extracted_release_rejects_parent_or_ambiguous_git_control(tmp_path: Path) -> None:
+    subprocess.run(["git", "init", "--initial-branch=main"], cwd=tmp_path, check=True)
+    nested, _deploy = _extracted_release_tree(tmp_path)
+    with pytest.raises(SetupError, match="must not be nested"):
+        setup_impl.compose_invocation(nested, ("docker", "compose"))
+
+    isolated, _deploy = _extracted_release_tree(tmp_path.parent / f"{tmp_path.name}-isolated")
+    (isolated / ".git").write_text("malformed\n", encoding="utf-8")
+    with pytest.raises(SetupError, match="ambiguous Git control"):
+        setup_impl.compose_invocation(isolated, ("docker", "compose"))
 
 
 def test_env_reader_rejects_symlink_and_relative_xdg(tmp_path: Path, monkeypatch) -> None:

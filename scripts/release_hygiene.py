@@ -26,6 +26,7 @@ import argparse
 import hashlib
 import json
 import math
+import posixpath
 import re
 import subprocess
 import sys
@@ -36,11 +37,24 @@ from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import urlsplit
 
 CANONICAL_REPOSITORY = "Jason-Vaughan/TangleArk"
 PROVENANCE_SCHEMA = "tangleark.release-provenance/1"
+RELEASE_EVIDENCE_SCHEMA = "tangleark.release-evidence/1"
 OSV_URL = "https://api.osv.dev/v1/querybatch"
 _FULL_SHA = re.compile(r"^[0-9a-f]{40}$")
+_SHA256 = re.compile(r"^[0-9a-f]{64}$")
+_STABLE_RELEASE_TAG = re.compile(r"^v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)$")
+_IDENTITY = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+_IMMUTABLE_EVIDENCE_PATHS = (
+    re.compile(r"^/Jason-Vaughan/TangleArk/actions/runs/[1-9][0-9]*/attempts/[1-9][0-9]*$"),
+    re.compile(r"^/Jason-Vaughan/TangleArk/attestations/[1-9][0-9]*$"),
+    re.compile(
+        r"^/Jason-Vaughan/TangleArk/raw/[0-9a-f]{40}/"
+        r"(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+\.json$"
+    ),
+)
 _MISSING_BASE = "base is missing or is not a commit; fetch the exact base before scanning"
 _ORIGIN_PATTERNS = (
     re.compile(r"^https://github\.com/Jason-Vaughan/TangleArk(?:\.git)?$"),
@@ -102,6 +116,24 @@ class AuthResult:
     ok: bool
     reason: str
     fingerprint: str | None = None
+
+
+@dataclass(frozen=True)
+class EvidenceResult:
+    """Machine-readable verdict for one exact release evidence envelope."""
+
+    accepted: bool
+    errors: tuple[str, ...]
+
+    def as_json(self, *, tag: str, commit: str) -> dict[str, object]:
+        """Return a stable result without echoing untrusted evidence values."""
+        return {
+            "schema": RELEASE_EVIDENCE_SCHEMA,
+            "accepted": self.accepted,
+            "tag": tag,
+            "commit": commit,
+            "errors": list(self.errors),
+        }
 
 
 def canonical_origin(url: str) -> str | None:
@@ -315,6 +347,301 @@ def verify_provenance(
     if release_sha256 != bundle_sha:
         return True, False, "bundle is not the release archive of the authenticated tag"
     return True, True, "integrity matches the release archive of the signed tag"
+
+
+def stable_release_tag(tag: str) -> bool:
+    """Return whether tag is a canonical stable semver release tag."""
+    return bool(_STABLE_RELEASE_TAG.fullmatch(tag))
+
+
+def _object(value: object, path: str, expected: set[str], errors: list[str]) -> dict[str, object]:
+    """Require one JSON object with an exact, ambiguity-free field set."""
+    if not isinstance(value, dict):
+        errors.append(f"{path}: must be an object")
+        return {}
+    document = {str(key): item for key, item in value.items()}
+    missing = sorted(expected - document.keys())
+    unexpected = sorted(document.keys() - expected)
+    errors.extend(f"{path}.{key}: missing" for key in missing)
+    errors.extend(f"{path}.{key}: unexpected" for key in unexpected)
+    return document
+
+
+def _exact(value: object, expected: object, path: str, errors: list[str]) -> None:
+    """Require an exact scalar value."""
+    if value != expected or type(value) is not type(expected):
+        errors.append(f"{path}: mismatch")
+
+
+def _full_sha(value: object, path: str, errors: list[str]) -> str | None:
+    """Require one lowercase full Git object id."""
+    if not isinstance(value, str) or not _FULL_SHA.fullmatch(value):
+        errors.append(f"{path}: must be a full lowercase SHA")
+        return None
+    return value
+
+
+def _sha256(value: object, path: str, errors: list[str]) -> str | None:
+    """Require one lowercase SHA-256 digest."""
+    if not isinstance(value, str) or not _SHA256.fullmatch(value):
+        errors.append(f"{path}: must be a lowercase SHA-256")
+        return None
+    return value
+
+
+def _identity(value: object, path: str, errors: list[str]) -> str | None:
+    """Require a bounded machine or human identity without display-name ambiguity."""
+    if not isinstance(value, str) or not _IDENTITY.fullmatch(value):
+        errors.append(f"{path}: invalid identity")
+        return None
+    return value
+
+
+def normalize_evidence_url(value: object) -> str | None:
+    """Return one strict immutable public evidence URL, or ``None``.
+
+    Reject all URL syntax that could be interpreted differently by the
+    validator and the downloader. Accepted paths identify immutable GitHub
+    run attempts, attestations, or JSON pinned to a full commit.
+    """
+    if (
+        not isinstance(value, str)
+        or not value.isascii()
+        or any(ord(character) <= 32 or ord(character) == 127 for character in value)
+        or "%" in value
+        or "\\" in value
+    ):
+        return None
+    try:
+        parsed = urlsplit(value)
+    except ValueError:
+        return None
+    if (
+        parsed.scheme != "https"
+        or parsed.netloc != "github.com"
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.query
+        or parsed.fragment
+        or posixpath.normpath(parsed.path) != parsed.path
+        or not any(pattern.fullmatch(parsed.path) for pattern in _IMMUTABLE_EVIDENCE_PATHS)
+    ):
+        return None
+    return f"https://github.com{parsed.path}"
+
+
+def _evidence_url(value: object, path: str, errors: list[str]) -> str | None:
+    """Require an unambiguous immutable public TangleArk evidence URL."""
+    normalized = normalize_evidence_url(value)
+    if normalized is None:
+        errors.append(f"{path}: invalid canonical evidence URL")
+        return None
+    return normalized
+
+
+def validate_release_evidence(
+    metadata: object,
+    *,
+    expected_tag: str,
+    expected_commit: str,
+    bundle_sha256: str,
+) -> EvidenceResult:
+    """Validate one fail-closed exact-release evidence envelope.
+
+    The envelope is deliberately redundant: every phase repeats the exact
+    candidate commit, so a receipt from another candidate cannot be spliced
+    into an otherwise valid release. The caller independently pins the JSON
+    file digest and computes ``bundle_sha256`` from the final bundle.
+    """
+    errors: list[str] = []
+    if not stable_release_tag(expected_tag):
+        errors.append("expected_tag: must be stable semver")
+    _full_sha(expected_commit, "expected_commit", errors)
+    _sha256(bundle_sha256, "bundle_sha256", errors)
+    root = _object(
+        metadata,
+        "evidence",
+        {
+            "schema",
+            "repository",
+            "tag",
+            "commit",
+            "author_identity",
+            "producer",
+            "artifact",
+            "ci",
+            "reviews",
+            "clean_host",
+            "rollback",
+        },
+        errors,
+    )
+    _exact(root.get("schema"), RELEASE_EVIDENCE_SCHEMA, "evidence.schema", errors)
+    _exact(root.get("repository"), CANONICAL_REPOSITORY, "evidence.repository", errors)
+    _exact(root.get("tag"), expected_tag, "evidence.tag", errors)
+    _exact(root.get("commit"), expected_commit, "evidence.commit", errors)
+    author = _identity(root.get("author_identity"), "evidence.author_identity", errors)
+
+    producer = _object(
+        root.get("producer"),
+        "evidence.producer",
+        {"identity", "run_id", "commit", "evidence_url"},
+        errors,
+    )
+    _identity(producer.get("identity"), "evidence.producer.identity", errors)
+    _identity(producer.get("run_id"), "evidence.producer.run_id", errors)
+    _exact(producer.get("commit"), expected_commit, "evidence.producer.commit", errors)
+    _evidence_url(producer.get("evidence_url"), "evidence.producer.evidence_url", errors)
+
+    artifact = _object(
+        root.get("artifact"),
+        "evidence.artifact",
+        {"name", "commit", "sha256", "attestation"},
+        errors,
+    )
+    _exact(
+        artifact.get("name"),
+        f"tangleark-{expected_tag}.tar.gz",
+        "evidence.artifact.name",
+        errors,
+    )
+    _exact(artifact.get("commit"), expected_commit, "evidence.artifact.commit", errors)
+    artifact_sha = _sha256(artifact.get("sha256"), "evidence.artifact.sha256", errors)
+    if artifact_sha is not None and artifact_sha != bundle_sha256:
+        errors.append("evidence.artifact.sha256: does not match bundle")
+    attestation = _object(
+        artifact.get("attestation"),
+        "evidence.artifact.attestation",
+        {"identity", "repository", "commit", "status", "subject_sha256", "url"},
+        errors,
+    )
+    _identity(attestation.get("identity"), "evidence.artifact.attestation.identity", errors)
+    _exact(
+        attestation.get("repository"),
+        CANONICAL_REPOSITORY,
+        "evidence.artifact.attestation.repository",
+        errors,
+    )
+    _exact(
+        attestation.get("commit"),
+        expected_commit,
+        "evidence.artifact.attestation.commit",
+        errors,
+    )
+    _exact(attestation.get("status"), "verified", "evidence.artifact.attestation.status", errors)
+    attested_sha = _sha256(
+        attestation.get("subject_sha256"),
+        "evidence.artifact.attestation.subject_sha256",
+        errors,
+    )
+    if artifact_sha is not None and attested_sha is not None and artifact_sha != attested_sha:
+        errors.append("evidence.artifact.attestation.subject_sha256: does not match artifact")
+    _evidence_url(attestation.get("url"), "evidence.artifact.attestation.url", errors)
+
+    ci = _object(
+        root.get("ci"),
+        "evidence.ci",
+        {"identity", "commit", "conclusion", "url"},
+        errors,
+    )
+    _identity(ci.get("identity"), "evidence.ci.identity", errors)
+    _exact(ci.get("commit"), expected_commit, "evidence.ci.commit", errors)
+    _exact(ci.get("conclusion"), "success", "evidence.ci.conclusion", errors)
+    _evidence_url(ci.get("url"), "evidence.ci.url", errors)
+
+    reviews_value = root.get("reviews")
+    reviews = reviews_value if isinstance(reviews_value, list) else []
+    if not isinstance(reviews_value, list):
+        errors.append("evidence.reviews: must be an array")
+    elif len(reviews) != 2:
+        errors.append("evidence.reviews: exactly two reviews required")
+    reviewer_identities: list[str] = []
+    review_urls: list[str] = []
+    for index, value in enumerate(reviews):
+        path = f"evidence.reviews[{index}]"
+        review = _object(value, path, {"identity", "commit", "decision", "url"}, errors)
+        identity = _identity(review.get("identity"), f"{path}.identity", errors)
+        if identity is not None:
+            reviewer_identities.append(identity.casefold())
+            if author is not None and identity.casefold() == author.casefold():
+                errors.append(f"{path}.identity: self-review is not independent")
+        _exact(review.get("commit"), expected_commit, f"{path}.commit", errors)
+        _exact(review.get("decision"), "approved", f"{path}.decision", errors)
+        review_url = _evidence_url(review.get("url"), f"{path}.url", errors)
+        if review_url is not None:
+            review_urls.append(review_url)
+    if len(reviewer_identities) != len(set(reviewer_identities)):
+        errors.append("evidence.reviews: duplicate reviewer identity")
+    if len(review_urls) != len(set(review_urls)):
+        errors.append("evidence.reviews: duplicate review receipt URL")
+
+    clean_host = _object(
+        root.get("clean_host"),
+        "evidence.clean_host",
+        {
+            "host_id",
+            "run_id",
+            "commit",
+            "status",
+            "install_source",
+            "wan_disconnected",
+            "rebooted",
+            "second_lan_client",
+            "evidence_url",
+        },
+        errors,
+    )
+    _identity(clean_host.get("host_id"), "evidence.clean_host.host_id", errors)
+    _identity(clean_host.get("run_id"), "evidence.clean_host.run_id", errors)
+    _exact(clean_host.get("commit"), expected_commit, "evidence.clean_host.commit", errors)
+    _exact(clean_host.get("status"), "passed", "evidence.clean_host.status", errors)
+    _exact(
+        clean_host.get("install_source"),
+        "release-artifact",
+        "evidence.clean_host.install_source",
+        errors,
+    )
+    _exact(clean_host.get("wan_disconnected"), True, "evidence.clean_host.wan_disconnected", errors)
+    _exact(clean_host.get("rebooted"), True, "evidence.clean_host.rebooted", errors)
+    lan = _object(
+        clean_host.get("second_lan_client"),
+        "evidence.clean_host.second_lan_client",
+        {"browse", "search"},
+        errors,
+    )
+    _exact(lan.get("browse"), True, "evidence.clean_host.second_lan_client.browse", errors)
+    _exact(lan.get("search"), True, "evidence.clean_host.second_lan_client.search", errors)
+    _evidence_url(clean_host.get("evidence_url"), "evidence.clean_host.evidence_url", errors)
+
+    rollback = _object(
+        root.get("rollback"),
+        "evidence.rollback",
+        {
+            "run_id",
+            "target_commit",
+            "restored_commit",
+            "forced_failure",
+            "status",
+            "health",
+            "evidence_url",
+        },
+        errors,
+    )
+    _identity(rollback.get("run_id"), "evidence.rollback.run_id", errors)
+    _exact(
+        rollback.get("target_commit"), expected_commit, "evidence.rollback.target_commit", errors
+    )
+    restored = _full_sha(
+        rollback.get("restored_commit"), "evidence.rollback.restored_commit", errors
+    )
+    if restored is not None and restored == expected_commit:
+        errors.append("evidence.rollback.restored_commit: must differ from target")
+    _exact(rollback.get("forced_failure"), True, "evidence.rollback.forced_failure", errors)
+    _exact(rollback.get("status"), "passed", "evidence.rollback.status", errors)
+    _exact(rollback.get("health"), "healthy", "evidence.rollback.health", errors)
+    _evidence_url(rollback.get("evidence_url"), "evidence.rollback.evidence_url", errors)
+
+    return EvidenceResult(not errors, tuple(sorted(set(errors))))
 
 
 def _shannon(value: str) -> float:
@@ -763,6 +1090,51 @@ def _command_provenance_verify(args: argparse.Namespace) -> int:
     return 0
 
 
+def _command_evidence_verify(args: argparse.Namespace) -> int:
+    """Validate a digest-pinned evidence envelope against the exact bundle."""
+    errors: list[str] = []
+    metadata: object = None
+    if not _SHA256.fullmatch(args.evidence_sha256):
+        errors.append("evidence_sha256: must be a lowercase SHA-256")
+    try:
+        actual_evidence_sha = sha256_file(args.evidence)
+    except OSError:
+        errors.append("evidence: unreadable")
+    else:
+        if actual_evidence_sha != args.evidence_sha256:
+            errors.append("evidence: digest mismatch")
+        try:
+            metadata = json.loads(args.evidence.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            errors.append("evidence: invalid JSON")
+    try:
+        bundle_sha = sha256_file(args.bundle)
+    except OSError:
+        bundle_sha = ""
+        errors.append("bundle: unreadable")
+    result = validate_release_evidence(
+        metadata,
+        expected_tag=args.tag,
+        expected_commit=args.expected_commit,
+        bundle_sha256=bundle_sha,
+    )
+    combined = EvidenceResult(False, tuple(sorted(set([*errors, *result.errors]))))
+    if not errors and result.accepted:
+        combined = result
+    print(json.dumps(combined.as_json(tag=args.tag, commit=args.expected_commit), sort_keys=True))
+    return 0 if combined.accepted else 1
+
+
+def _command_evidence_url_check(args: argparse.Namespace) -> int:
+    """Fail unless a URL is one strict immutable public evidence location."""
+    normalized = normalize_evidence_url(args.url)
+    if normalized is None:
+        print("evidence URL rejected")
+        return 1
+    print(normalized)
+    return 0
+
+
 def _command_scan(args: argparse.Namespace) -> int:
     """Scan a whole tree with no baseline and print rule locations only."""
     return _print_findings(scan_tree(args.root))
@@ -836,6 +1208,18 @@ def build_parser() -> argparse.ArgumentParser:
     verify.add_argument("--trust", action="append")
     verify.add_argument("--require-authentication", action="store_true")
     verify.set_defaults(func=_command_provenance_verify)
+
+    evidence = subparsers.add_parser("evidence-verify")
+    evidence.add_argument("--evidence", type=Path, required=True)
+    evidence.add_argument("--evidence-sha256", required=True)
+    evidence.add_argument("--bundle", type=Path, required=True)
+    evidence.add_argument("--tag", required=True)
+    evidence.add_argument("--expected-commit", required=True)
+    evidence.set_defaults(func=_command_evidence_verify)
+
+    evidence_url = subparsers.add_parser("evidence-url-check")
+    evidence_url.add_argument("--url", required=True)
+    evidence_url.set_defaults(func=_command_evidence_url_check)
 
     scan = subparsers.add_parser("scan-tree")
     scan.add_argument("--root", type=Path, required=True)

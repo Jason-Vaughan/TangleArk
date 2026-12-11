@@ -24,6 +24,7 @@ from tangleark.manager import (
     ManagerError,
     ManagerState,
     _handler,
+    _initial_setup_allowed,
     _manager_html,
     _normalize_host_header,
     _publish_browser_manager_config,
@@ -91,6 +92,58 @@ def test_settings_links_back_to_the_local_archive_origin(tmp_path: Path) -> None
     )
 
     assert 'href="http://127.0.0.1:8080/"' in _manager_html(config)
+
+
+def test_settings_preview_watermark_is_explicit_and_escaped(tmp_path: Path) -> None:
+    config = _manager_config(tmp_path, preview_label="MVP Preview <candidate>")
+
+    html = _manager_html(config)
+
+    assert 'class="preview-watermark"' in html
+    assert "MVP Preview &lt;candidate&gt;" in html
+    assert "MVP Preview <candidate>" not in html
+    assert manager_module._PREVIEW_MARKER not in html
+    assert 'class="preview-watermark"' not in _manager_html(
+        _manager_config(tmp_path, preview_label=None)
+    )
+
+
+def test_first_setup_allows_local_or_exact_configured_https_browser(tmp_path: Path) -> None:
+    local = _manager_config(tmp_path, manager_origin="http://127.0.0.1:8081")
+    remote = _manager_config(
+        tmp_path,
+        manager_origin="https://manager.example.test:8443",
+        browser_manager_url="https://manager.example.test:8443/",
+    )
+
+    assert _initial_setup_allowed(local, "127.0.0.1") is True
+    assert _initial_setup_allowed(remote, "127.0.0.1") is True
+    assert _initial_setup_allowed(remote, "192.0.2.10") is True
+
+
+@pytest.mark.parametrize(
+    ("manager_origin", "browser_manager_url"),
+    [
+        ("https://manager.example.test", None),
+        ("https://manager.example.test", "http://manager.example.test/"),
+        ("https://manager.example.test", "https://other.example.test/"),
+        ("https://manager.example.test", "https://manager.example.test/path"),
+        ("https://manager.example.test", "https://user:secret@manager.example.test/"),
+        ("https://manager.example.test", " https://manager.example.test/"),
+    ],
+)
+def test_first_setup_rejects_untrusted_remote_browser_configuration(
+    manager_origin: str,
+    browser_manager_url: str | None,
+    tmp_path: Path,
+) -> None:
+    config = _manager_config(
+        tmp_path,
+        manager_origin=manager_origin,
+        browser_manager_url=browser_manager_url,
+    )
+
+    assert _initial_setup_allowed(config, "192.0.2.10") is False
 
 
 def test_browser_manager_config_requires_an_explicit_matching_secure_origin(tmp_path: Path) -> None:
@@ -419,6 +472,9 @@ def test_manager_assets_use_strict_csp_and_no_html_injection_sink(manager_server
     assert "clearAuthFields()" in script
     assert "authSubmit.hidden=signedIn" in script
     assert 'id="password-row"' in html
+    assert 'id="protected-settings" hidden' in html
+    assert "[hidden]{display:none!important}" in manager_module._MANAGER_CSS
+    assert "protectedSettings.hidden=!signedIn" in script
 
 
 def test_fresh_settings_password_onboarding_issues_ephemeral_session(tmp_path: Path) -> None:

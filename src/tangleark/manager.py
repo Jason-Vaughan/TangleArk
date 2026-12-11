@@ -92,6 +92,7 @@ class ManagerConfig:
     release_commit: str = ""
     release_installed_at: str = "Unknown"
     auth_path: Path | None = None
+    preview_label: str | None = None
 
 
 def parse_reload_command(value: str) -> tuple[str, ...]:
@@ -733,10 +734,10 @@ def _handler(state: ManagerState) -> type[BaseHTTPRequestHandler]:
                     event = "settings_signed_in"
                 else:
                     mode = state.auth.public_state()["mode"]
-                    if mode == "setup" and not self._local_setup_allowed():
-                        raise AuthError(
-                            "Create the first Settings password from a browser on this host"
-                        )
+                    if mode == "setup" and not _initial_setup_allowed(
+                        state.config, self.client_address[0]
+                    ):
+                        raise AuthError("First-time Settings setup is not enabled for this address")
                     access_code = payload.get("access_code")
                     if access_code is not None and not isinstance(access_code, str):
                         raise AuthError("Existing Settings access code must be text")
@@ -758,20 +759,6 @@ def _handler(state: ManagerState) -> type[BaseHTTPRequestHandler]:
         def _origin_valid(self) -> bool:
             values = self.headers.get_all("Origin", failobj=[])
             return len(values) == 1 and values[0] == state.config.manager_origin
-
-        def _local_setup_allowed(self) -> bool:
-            try:
-                peer = ipaddress.ip_address(self.client_address[0])
-                origin_host = urlsplit(state.config.manager_origin).hostname
-                return (
-                    peer.is_loopback
-                    and origin_host is not None
-                    and ipaddress.ip_address(
-                        "127.0.0.1" if origin_host == "localhost" else origin_host
-                    ).is_loopback
-                )
-            except ValueError:
-                return False
 
         def _read_json(self) -> dict[str, Any]:
             try:
@@ -821,6 +808,47 @@ def _handler(state: ManagerState) -> type[BaseHTTPRequestHandler]:
             return
 
     return Handler
+
+
+def _initial_setup_allowed(config: ManagerConfig, peer_address: str) -> bool:
+    """Allow first setup locally or through an explicitly configured HTTPS UI."""
+    peer = None
+    try:
+        peer = ipaddress.ip_address(peer_address)
+        origin = urlsplit(config.manager_origin)
+        origin_host = origin.hostname
+        local_origin = (
+            origin_host is not None
+            and ipaddress.ip_address(
+                "127.0.0.1" if origin_host == "localhost" else origin_host
+            ).is_loopback
+        )
+    except ValueError:
+        local_origin = False
+    if peer is not None and peer.is_loopback and local_origin:
+        return True
+
+    browser_url = config.browser_manager_url
+    if not isinstance(browser_url, str) or not browser_url or browser_url != browser_url.strip():
+        return False
+    if any(ord(character) <= 0x1F or ord(character) == 0x7F for character in browser_url):
+        return False
+    try:
+        browser = urlsplit(browser_url)
+        _validated_port = browser.port
+    except (TypeError, ValueError):
+        return False
+    browser_origin = f"{browser.scheme}://{browser.netloc}"
+    return (
+        browser.scheme == "https"
+        and bool(browser.hostname)
+        and browser.username is None
+        and browser.password is None
+        and browser.path in {"", "/"}
+        and not browser.query
+        and not browser.fragment
+        and browser_origin == config.manager_origin.rstrip("/")
+    )
 
 
 def _required(payload: dict[str, Any], field: str) -> str:
@@ -966,6 +994,7 @@ def _fsync_directory(path: Path) -> None:
 
 
 _LIBRARY_URL_MARKER = "__TANGLEARK_LIBRARY_URL__"
+_PREVIEW_MARKER = "__TANGLEARK_PREVIEW_MARKER__"
 
 
 _MANAGER_HTML = """<!doctype html>
@@ -973,7 +1002,7 @@ _MANAGER_HTML = """<!doctype html>
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>TangleArk Manager</title><link rel="stylesheet" href="/manager.css">
 <script src="/manager.js" defer></script></head><body>
-<header><a class="back-link" href="__TANGLEARK_LIBRARY_URL__">← Back to TangleArk</a>
+<header>__TANGLEARK_PREVIEW_MARKER__<a class="back-link" href="__TANGLEARK_LIBRARY_URL__">← Back to TangleArk</a>
 <p class="eyebrow">TangleArk</p><h1>Library Manager</h1>
 <p>Install, activate, and roll back local knowledge packs.</p></header>
 <main>
@@ -986,6 +1015,7 @@ _MANAGER_HTML = """<!doctype html>
 <div id="confirm-row" class="auth-field" hidden><label for="settings-confirmation">Confirm password</label>
 <input id="settings-confirmation" type="password" autocomplete="new-password"></div>
 <button id="auth-submit" type="button">Sign in</button></section>
+<div id="protected-settings" hidden>
 <section class="card"><div class="section-title"><h2>Libraries</h2>
 <button id="check-updates" class="secondary" type="button">Check for updates</button>
 <button id="cancel" class="secondary" type="button" hidden>Cancel download</button></div>
@@ -1002,6 +1032,7 @@ continues to support amd64 and arm64; authenticated arm64 offline bundles are co
 (tracked in GitHub issue #18). Offline import requires the unchanged attested payload plus its
 separately published signed-tag evidence.</p>
 </section>
+</div>
 </main></body></html>"""
 
 _MANAGER_CSS = """
@@ -1016,6 +1047,9 @@ padding:20px;border-radius:14px;margin:14px 0}.library{background:#111a16}.row,.
 .back-link{display:inline-block;margin-bottom:14px;color:var(--accent);font-weight:750;
 text-decoration:none}.back-link:hover{text-decoration:underline}.back-link:focus-visible{outline:3px solid var(--accent);
 outline-offset:4px;border-radius:3px}
+[hidden]{display:none!important}.preview-watermark{position:fixed;z-index:10;top:18px;right:18px;
+padding:7px 12px;border:1px solid var(--accent);border-radius:999px;background:#17211cee;
+color:var(--accent);font-size:.78rem;font-weight:850;letter-spacing:.08em;text-transform:uppercase}
 .auth-field{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin:10px 0}
 label{color:var(--muted)}button,input{font:inherit;padding:10px 12px;border-radius:8px}
 button{background:var(--accent);color:#07110b;border:0;font-weight:750;cursor:pointer}
@@ -1029,9 +1063,12 @@ background:#254231;color:var(--accent)}pre{white-space:pre-wrap;color:var(--mute
 
 def _manager_html(config: ManagerConfig) -> str:
     """Render a safe, explicit route from Settings back to the public library."""
+    preview = ""
+    if config.preview_label:
+        preview = f'<div class="preview-watermark">{escape(config.preview_label)}</div>'
     return _MANAGER_HTML.replace(
         _LIBRARY_URL_MARKER, escape(_browser_library_url(config), quote=True)
-    )
+    ).replace(_PREVIEW_MARKER, preview)
 
 
 def _browser_library_url(config: ManagerConfig) -> str:
@@ -1083,6 +1120,7 @@ const cancel=byId('cancel'),checkUpdates=byId('check-updates');
 const softwareCheck=byId('software-check'),softwareAutomatic=byId('software-automatic');
 const softwareStatus=byId('software-status'),softwareInstall=byId('software-install');
 const softwareRollback=byId('software-rollback');
+const protectedSettings=byId('protected-settings');
 let availableUpdates=new Map(),lastCheckMessage='',offlineMode=false,authMode='password';
 let sessionBearer='',sessionCsrf='';
 const headers=()=>({'Authorization':'Bearer '+sessionBearer,
@@ -1094,12 +1132,13 @@ function renderAuth(mode){authMode=mode;clearAuthFields();
   const setup=mode==='setup',legacy=mode==='legacy',signedIn=mode==='signed-in';
   byId('password-row').hidden=signedIn;byId('legacy-row').hidden=signedIn||!legacy;
   byId('confirm-row').hidden=signedIn||!(setup||legacy);authSubmit.hidden=signedIn;
+  protectedSettings.hidden=!signedIn;
   if(signedIn){authStatus.textContent='Signed in to Settings for this browser session.';return}
   byId('password-label').textContent=setup||legacy?'Create Settings password':'Settings password';
   password.autocomplete=setup||legacy?'new-password':'current-password';
   authSubmit.textContent=setup?'Create password':legacy?'Replace access code with password':'Sign in';
   authStatus.textContent=setup
-    ?'Create a password to protect changes in Settings. Reading your library never needs it.'
+    ?'Create your Settings password. This is the only credential you will use here; reading your library never needs it.'
     :legacy?'Enter your existing Settings access code, then create a password. No credential is exposed or sent to the archive site.'
     :'Enter your Settings password to make protected changes.'}
 async function initializeAuth(){try{const response=await fetch('/api/auth/state');const body=await response.json();

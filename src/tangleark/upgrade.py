@@ -726,6 +726,13 @@ def _recover_archive_transaction(
     )
     if target.exists() and (previous_current is None or target != Path(previous_current)):
         shutil.rmtree(target)
+    target_artifact = journal.parent / "artifacts" / target.name
+    if os.path.lexists(target_artifact):
+        info = target_artifact.lstat()
+        if not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode):
+            raise UpgradeError("interrupted target evidence path is unsafe")
+        shutil.rmtree(target_artifact)
+        _fsync_directory(target_artifact.parent)
     slots = journal.parent / "releases"
     if slots.is_dir():
         for staged in slots.glob(".staged-*"):
@@ -877,54 +884,144 @@ def _store_release_evidence(
 ) -> None:
     if evidence_bundle is None or not evidence_bundle.is_file():
         raise UpgradeError("authenticated release tag evidence was not retained")
-    artifact = root / "artifacts" / commit
-    artifact.mkdir(parents=True, exist_ok=True, mode=0o700)
-    archive_copy = artifact / "release.tar.gz"
-    bundle_copy = artifact / "signed-tag.bundle"
-    shutil.copyfile(archive, archive_copy)
-    shutil.copyfile(evidence_bundle, bundle_copy)
-    record: dict[str, str] = {
-        "schema": "tangleark.authenticated-release/1",
-        "tag": tag,
-        "commit": commit,
-        "archive_sha256": _file_sha256(archive_copy),
-        "installed_at": installed_at,
-    }
-    if offline_manifest is not None:
-        retained = artifact / "offline"
-        retained.mkdir(mode=0o700, exist_ok=True)
-        manifest_path = retained / "offline-bundle.manifest.json"
-        _write_regular(manifest_path, offline_manifest)
-        entries = _offline_manifest_images(offline_manifest, tag=tag)
-        supplied = {path.name: path for path in offline_image_archives}
-        expected = {entry.path.name for entry in entries}
-        if set(supplied) != expected or len(supplied) != len(offline_image_archives):
-            raise UpgradeError("offline OCI evidence set changed before retention")
-        images = retained / "images"
-        images.mkdir(mode=0o700, exist_ok=True)
-        for entry in entries:
-            source = supplied[entry.path.name]
-            if source.is_symlink() or not source.is_file():
-                raise UpgradeError("offline OCI evidence path became unsafe")
-            destination = images / entry.path.name
-            shutil.copyfile(source, destination)
-            if (
-                destination.stat().st_size != entry.size
-                or _file_sha256(destination) != entry.sha256
-            ):
-                raise UpgradeError("offline OCI evidence changed before retention")
-        record = {
-            **record,
-            "schema": "tangleark.authenticated-release/2",
-            "offline_manifest_sha256": hashlib.sha256(offline_manifest).hexdigest(),
+    artifacts = root / "artifacts"
+    artifacts.mkdir(parents=True, exist_ok=True, mode=0o700)
+    artifact = artifacts / commit
+    if os.path.lexists(artifact):
+        raise UpgradeError("authenticated release evidence already exists")
+    _clean_artifact_stages(artifacts, commit)
+    staging = Path(tempfile.mkdtemp(prefix=f".staged-{commit}-", dir=artifacts))
+    os.chmod(staging, 0o700)
+    _fsync_directory(artifacts)
+    published = False
+    try:
+        archive_digest, _archive_size = _durable_copy_regular(archive, staging / "release.tar.gz")
+        _durable_copy_regular(evidence_bundle, staging / "signed-tag.bundle")
+        record: dict[str, str] = {
+            "schema": "tangleark.authenticated-release/1",
+            "tag": tag,
+            "commit": commit,
+            "archive_sha256": archive_digest,
+            "installed_at": installed_at,
         }
-    elif offline_image_archives:
-        raise UpgradeError("offline OCI archives require an authenticated manifest")
-    _write_regular(
-        artifact / "release.json",
-        (json.dumps(record, sort_keys=True) + "\n").encode(),
-    )
-    _fsync_directory(artifact)
+        if offline_manifest is not None:
+            retained = staging / "offline"
+            retained.mkdir(mode=0o700)
+            manifest_path = retained / "offline-bundle.manifest.json"
+            _write_regular(manifest_path, offline_manifest)
+            entries = _offline_manifest_images(offline_manifest, tag=tag)
+            supplied = {path.name: path for path in offline_image_archives}
+            expected = {entry.path.name for entry in entries}
+            if set(supplied) != expected or len(supplied) != len(offline_image_archives):
+                raise UpgradeError("offline OCI evidence set changed before retention")
+            images = retained / "images"
+            images.mkdir(mode=0o700)
+            for entry in entries:
+                copied_digest, copied_size = _durable_copy_regular(
+                    supplied[entry.path.name],
+                    images / entry.path.name,
+                    expected_size=entry.size,
+                    expected_sha256=entry.sha256,
+                )
+                if copied_size != entry.size or copied_digest != entry.sha256:
+                    raise UpgradeError("offline OCI evidence changed before retention")
+            _fsync_directory(images)
+            _fsync_directory(retained)
+            record = {
+                **record,
+                "schema": "tangleark.authenticated-release/2",
+                "offline_manifest_sha256": hashlib.sha256(offline_manifest).hexdigest(),
+            }
+        elif offline_image_archives:
+            raise UpgradeError("offline OCI archives require an authenticated manifest")
+        # The record is the commit marker and must be persisted only after all
+        # evidence bytes and nested directory entries are durable.
+        _write_regular(
+            staging / "release.json",
+            (json.dumps(record, sort_keys=True) + "\n").encode(),
+        )
+        _fsync_directory(staging)
+        os.rename(staging, artifact)
+        published = True
+        _fsync_directory(artifacts)
+    finally:
+        if not published:
+            _remove_artifact_stage(staging, artifacts, commit)
+            _fsync_directory(artifacts)
+
+
+def _durable_copy_regular(
+    source: Path,
+    destination: Path,
+    *,
+    expected_size: int | None = None,
+    expected_sha256: str | None = None,
+) -> tuple[str, int]:
+    """Boundedly copy and fsync a nofollow regular evidence file."""
+    source_descriptor: int | None = None
+    destination_descriptor: int | None = None
+    try:
+        source_descriptor = os.open(source, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        source_info = os.fstat(source_descriptor)
+        limit = source_info.st_size if expected_size is None else expected_size
+        if not stat.S_ISREG(source_info.st_mode) or limit < 1 or source_info.st_size != limit:
+            raise UpgradeError("authenticated release evidence source changed")
+        destination_descriptor = os.open(
+            destination,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+            0o600,
+        )
+        os.fchmod(destination_descriptor, 0o600)
+        digest = hashlib.sha256()
+        copied = 0
+        while chunk := os.read(source_descriptor, min(1024 * 1024, limit + 1 - copied)):
+            copied += len(chunk)
+            if copied > limit:
+                raise UpgradeError("authenticated release evidence source changed")
+            digest.update(chunk)
+            view = memoryview(chunk)
+            written = 0
+            while written < len(view):
+                count = os.write(destination_descriptor, view[written:])
+                if count <= 0:
+                    raise OSError("durable evidence write did not complete")
+                written += count
+        value = digest.hexdigest()
+        if copied != limit or (expected_sha256 is not None and value != expected_sha256):
+            raise UpgradeError("authenticated release evidence source changed")
+        os.fsync(destination_descriptor)
+        return value, copied
+    except OSError as error:
+        raise UpgradeError("authenticated release evidence could not be copied safely") from error
+    finally:
+        if source_descriptor is not None:
+            os.close(source_descriptor)
+        if destination_descriptor is not None:
+            os.close(destination_descriptor)
+
+
+def _clean_artifact_stages(artifacts: Path, commit: str) -> None:
+    prefix = f".staged-{commit}-"
+    changed = False
+    for candidate in artifacts.iterdir():
+        if candidate.name.startswith(prefix):
+            _remove_artifact_stage(candidate, artifacts, commit)
+            changed = True
+    if changed:
+        _fsync_directory(artifacts)
+
+
+def _remove_artifact_stage(stage: Path, artifacts: Path, commit: str) -> None:
+    if stage.parent != artifacts or not stage.name.startswith(f".staged-{commit}-"):
+        raise UpgradeError("refusing unsafe authenticated evidence staging cleanup")
+    try:
+        info = stage.lstat()
+    except FileNotFoundError:
+        return
+    if stat.S_ISDIR(info.st_mode) and not stat.S_ISLNK(info.st_mode):
+        shutil.rmtree(stage)
+    else:
+        stage.unlink()
 
 
 def _offline_manifest_images(

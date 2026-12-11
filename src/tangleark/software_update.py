@@ -9,6 +9,7 @@ import os
 import platform
 import re
 import shutil
+import stat
 import subprocess
 import tarfile
 import tempfile
@@ -804,27 +805,28 @@ def _import_local_release_locked(
             expected_fingerprint=fingerprint,
             allow_manifest_bound_candidate=True,
         )
-        # Docker receives bytes only after the signed tag, exact archive, and
-        # provenance have authenticated the Compose digest requirements.
-        image_plan = _load_offline_images(offline.images)
-        upgrade_archive(
-            project_root,
-            archive,
-            tag,
-            commit,
-            release_root=release_root,
-            offline=True,
-            previous_version=current_version,
-            previous_commit=current_commit,
-            previous_installed_at=current_installed_at,
-            evidence_bundle=retained_bundle,
-            offline_wheelhouse=offline.wheelhouse,
-            offline_requirements=offline.requirements,
-            offline_manifest=offline.manifest_bytes,
-            offline_image_archives=tuple(image.path for image in offline.images),
-            offline_image_plan=image_plan,
-            installed_at=installed_at,
-        )
+        # Only private copies made and reverified after all release
+        # authentication may cross the Docker or durable-retention boundary.
+        with _staged_authenticated_images(status_root, offline.images) as staged_images:
+            image_plan = _load_offline_images(staged_images)
+            upgrade_archive(
+                project_root,
+                archive,
+                tag,
+                commit,
+                release_root=release_root,
+                offline=True,
+                previous_version=current_version,
+                previous_commit=current_commit,
+                previous_installed_at=current_installed_at,
+                evidence_bundle=retained_bundle,
+                offline_wheelhouse=offline.wheelhouse,
+                offline_requirements=offline.requirements,
+                offline_manifest=offline.manifest_bytes,
+                offline_image_archives=tuple(image.path for image in staged_images),
+                offline_image_plan=image_plan,
+                installed_at=installed_at,
+            )
     except (OSError, json.JSONDecodeError, UpgradeError) as error:
         raise SoftwareUpdateError(str(error)) from error
     status = SoftwareUpdateStatus(
@@ -1093,6 +1095,94 @@ def _load_offline_images(images: tuple[_OfflineImage, ...]) -> dict[str, str]:
             "offline bundle does not contain every required OCI image"
         ) from error
     return {image.service: image.image_id for image in images}
+
+
+@contextmanager
+def _staged_authenticated_images(status_root: Path, images: tuple[_OfflineImage, ...]):
+    """Yield private, fsynced image copies made after release authentication."""
+    status_root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    staging = Path(tempfile.mkdtemp(prefix=".authenticated-oci-", dir=status_root))
+    os.chmod(staging, 0o700)
+    try:
+        staged: list[_OfflineImage] = []
+        for image in images:
+            destination = staging / image.path.name
+            _copy_verified_regular(
+                image.path,
+                destination,
+                expected_size=image.size,
+                expected_sha256=image.sha256,
+            )
+            staged.append(
+                _OfflineImage(
+                    destination,
+                    image.service,
+                    image.identity,
+                    image.image_id,
+                    image.sha256,
+                    image.size,
+                )
+            )
+        _fsync_directory(staging)
+        yield tuple(staged)
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
+
+
+def _copy_verified_regular(
+    source: Path,
+    destination: Path,
+    *,
+    expected_size: int,
+    expected_sha256: str,
+) -> None:
+    """Copy one nofollow regular file, verifying bounded bytes before publication."""
+    source_descriptor: int | None = None
+    destination_descriptor: int | None = None
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        source_descriptor = os.open(source, flags)
+        source_info = os.fstat(source_descriptor)
+        if not stat.S_ISREG(source_info.st_mode) or source_info.st_size != expected_size:
+            raise SoftwareUpdateError("offline OCI archive changed after authentication")
+        destination_descriptor = os.open(
+            destination,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+            0o600,
+        )
+        os.fchmod(destination_descriptor, 0o600)
+        digest = hashlib.sha256()
+        copied = 0
+        while chunk := os.read(source_descriptor, min(1024 * 1024, expected_size + 1 - copied)):
+            copied += len(chunk)
+            if copied > expected_size:
+                raise SoftwareUpdateError("offline OCI archive changed after authentication")
+            digest.update(chunk)
+            view = memoryview(chunk)
+            written = 0
+            while written < len(view):
+                count = os.write(destination_descriptor, view[written:])
+                if count <= 0:
+                    raise OSError("authenticated OCI staging write did not complete")
+                written += count
+        if copied != expected_size or digest.hexdigest() != expected_sha256:
+            raise SoftwareUpdateError("offline OCI archive changed after authentication")
+        os.fsync(destination_descriptor)
+    except OSError as error:
+        raise SoftwareUpdateError("offline OCI archive could not be staged safely") from error
+    finally:
+        if source_descriptor is not None:
+            os.close(source_descriptor)
+        if destination_descriptor is not None:
+            os.close(destination_descriptor)
+
+
+def _fsync_directory(path: Path) -> None:
+    descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
 
 
 def rollback_local_release(

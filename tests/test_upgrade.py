@@ -143,6 +143,100 @@ def test_v2_release_retains_hash_bound_oci_and_reloads_a_pruned_id(
     assert upgrade_impl._read_release_record(root, str(slot)) is None
 
 
+def test_release_evidence_fault_is_unpublished_and_retry_cleans_stale_stage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "software"
+    commit = "a" * 40
+    archive = tmp_path / "release.tar.gz"
+    archive.write_bytes(b"authenticated release")
+    evidence = tmp_path / "signed-tag.bundle"
+    evidence.write_bytes(b"signed tag")
+    image_archive = tmp_path / "image-1.tar"
+    image_archive.write_bytes(b"authenticated OCI image")
+    image_id = "sha256:" + "7" * 64
+    manifest = json.dumps(
+        {
+            "schema": "tangleark.offline-update-bundle/2",
+            "tag": "v0.1.2",
+            "architecture": "amd64",
+            "files": [
+                {
+                    "path": "images/image-1.tar",
+                    "role": "image",
+                    "service": "app",
+                    "identity": "example.invalid/app@sha256:" + "6" * 64,
+                    "image_id": image_id,
+                    "sha256": hashlib.sha256(image_archive.read_bytes()).hexdigest(),
+                    "size": image_archive.stat().st_size,
+                }
+            ],
+        },
+        sort_keys=True,
+    ).encode()
+    artifacts = root / "artifacts"
+    stale = artifacts / f".staged-{commit}-interrupted"
+    stale.mkdir(parents=True)
+    (stale / "partial").write_bytes(b"partial")
+    external = tmp_path / "must-survive"
+    external.mkdir()
+    (external / "sentinel").write_bytes(b"keep")
+    (artifacts / f".staged-{commit}-symlink").symlink_to(external, target_is_directory=True)
+    original_copy = upgrade_impl._durable_copy_regular
+
+    def fail_on_image(source: Path, destination: Path, **kwargs):
+        if source == image_archive:
+            raise UpgradeError("simulated retention interruption")
+        return original_copy(source, destination, **kwargs)
+
+    monkeypatch.setattr(upgrade_impl, "_durable_copy_regular", fail_on_image)
+    with pytest.raises(UpgradeError, match="simulated retention interruption"):
+        upgrade_impl._store_release_evidence(
+            root,
+            "v0.1.2",
+            commit,
+            archive,
+            evidence,
+            "2026-12-01T00:00:00+00:00",
+            offline_manifest=manifest,
+            offline_image_archives=(image_archive,),
+        )
+
+    assert not (artifacts / commit).exists()
+    assert not list(artifacts.glob(f".staged-{commit}-*"))
+    assert (external / "sentinel").read_bytes() == b"keep"
+
+    monkeypatch.setattr(upgrade_impl, "_durable_copy_regular", original_copy)
+    original_write = upgrade_impl._write_regular
+    marker_observed: list[Path] = []
+
+    def observe_marker(path: Path, data: bytes) -> None:
+        if path.name == "release.json":
+            marker_observed.append(path)
+            assert not (artifacts / commit).exists()
+            assert (path.parent / "release.tar.gz").is_file()
+            assert (path.parent / "signed-tag.bundle").is_file()
+            assert (path.parent / "offline/offline-bundle.manifest.json").is_file()
+            assert (path.parent / "offline/images/image-1.tar").is_file()
+        original_write(path, data)
+
+    monkeypatch.setattr(upgrade_impl, "_write_regular", observe_marker)
+    upgrade_impl._store_release_evidence(
+        root,
+        "v0.1.2",
+        commit,
+        archive,
+        evidence,
+        "2026-12-01T00:00:00+00:00",
+        offline_manifest=manifest,
+        offline_image_archives=(image_archive,),
+    )
+
+    assert len(marker_observed) == 1
+    assert (artifacts / commit / "release.json").is_file()
+    assert not list(artifacts.glob(f".staged-{commit}-*"))
+
+
 def test_archive_upgrade_forced_health_failure_restores_previous_release(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

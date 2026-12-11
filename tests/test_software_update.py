@@ -448,8 +448,12 @@ def test_authenticated_local_import_needs_no_network(tmp_path: Path, monkeypatch
         software_module, "_verify_provenance", lambda *_args, **_kwargs: events.append("provenance")
     )
     activated: list[tuple[str, Path, Path, dict[str, str]]] = []
+    loaded_paths: tuple[Path, ...] = ()
+    retained_paths: tuple[Path, ...] = ()
 
     def activate(_root, _archive, _tag, authenticated_commit, **kwargs) -> None:
+        nonlocal retained_paths
+        retained_paths = kwargs["offline_image_archives"]
         activated.append(
             (
                 authenticated_commit,
@@ -500,11 +504,14 @@ def test_authenticated_local_import_needs_no_network(tmp_path: Path, monkeypatch
         ),
         encoding="utf-8",
     )
-    monkeypatch.setattr(
-        software_module,
-        "_load_offline_images",
-        lambda *_args: events.append("images-loaded") or {"app": image_id},
-    )
+
+    def load(images):
+        nonlocal loaded_paths
+        loaded_paths = tuple(image.path for image in images)
+        events.append("images-loaded")
+        return {"app": image_id}
+
+    monkeypatch.setattr(software_module, "_load_offline_images", load)
 
     import_local_release(
         project_root=tmp_path,
@@ -521,8 +528,39 @@ def test_authenticated_local_import_needs_no_network(tmp_path: Path, monkeypatch
 
     assert activated == [(commit, bundle_root / "wheels", requirements, {"app": image_id})]
     assert events == ["authenticated", "provenance", "images-loaded"]
+    assert retained_paths == loaded_paths
+    assert loaded_paths
+    assert all(path.parent.name.startswith(".authenticated-oci-") for path in loaded_paths)
+    assert all(not path.exists() for path in loaded_paths)
     status = json.loads((tmp_path / "status/software-update-status.json").read_text())
     assert status["state"] == "installed"
+
+    def authenticate_then_mutate(*args, **kwargs):
+        result = authenticate(*args, **kwargs)
+        (bundle_root / "images/runtime.tar").write_bytes(b"bad")
+        return result
+
+    monkeypatch.setattr(upgrade_module, "authenticate_release_archive", authenticate_then_mutate)
+    monkeypatch.setattr(
+        software_module,
+        "_load_offline_images",
+        lambda _images: pytest.fail("changed external bytes must never reach Docker"),
+    )
+    with pytest.raises(SoftwareUpdateError, match="changed after authentication"):
+        import_local_release(
+            project_root=tmp_path,
+            status_root=tmp_path / "status",
+            release_root=tmp_path / "software",
+            archive=archive,
+            checksum=checksum,
+            provenance=provenance,
+            source_repo=source_repo,
+            trust_key=tmp_path / "trust/release-signing-key.asc",
+            tag=tag,
+            bundle_root=bundle_root,
+        )
+    (bundle_root / "images/runtime.tar").write_bytes(b"oci")
+
     manifest_path = bundle_root / "offline-bundle.manifest.json"
     manifest_bytes = manifest_path.read_bytes()
 
@@ -716,6 +754,39 @@ def test_oci_loader_rejects_a_loaded_id_or_architecture_mismatch(
 
     with pytest.raises(SoftwareUpdateError, match="ID or architecture"):
         software_module._load_offline_images((image,))
+
+
+def test_post_auth_image_mutation_fails_before_docker_receives_a_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    external = tmp_path / "bundle/images/runtime.tar"
+    external.parent.mkdir(parents=True)
+    authenticated = b"authenticated OCI bytes"
+    external.write_bytes(authenticated)
+    image = software_module._OfflineImage(
+        external,
+        "app",
+        "example.invalid/runtime@sha256:" + "a" * 64,
+        "sha256:" + "b" * 64,
+        hashlib.sha256(authenticated).hexdigest(),
+        len(authenticated),
+    )
+    external.write_bytes(b"x" * len(authenticated))
+    docker_calls: list[list[str]] = []
+    monkeypatch.setattr(
+        software_module.subprocess,
+        "run",
+        lambda arguments, **_kwargs: docker_calls.append(arguments),
+    )
+
+    with (
+        pytest.raises(SoftwareUpdateError, match="changed after authentication"),
+        software_module._staged_authenticated_images(tmp_path / "status", (image,)),
+    ):
+        pytest.fail("mutated external bytes must not reach the Docker-loading phase")
+
+    assert docker_calls == []
+    assert not list((tmp_path / "status").glob(".authenticated-oci-*"))
 
 
 @pytest.mark.parametrize("current", ["v0.1.2", "v0.2.0"])

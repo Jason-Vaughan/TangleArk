@@ -810,9 +810,7 @@ def test_legacy_compose_is_accepted_only_for_exact_authenticated_rollback_commit
         "916f09fd8b0b08499f3017903a3653e2a83add9139ca64f8313b06c9d9f39c90"
     )
     (deploy / "compose.yaml").write_bytes(legacy.read_bytes())
-    (deploy / ".env").write_text(
-        "TANGLEARK_COMPOSE_PROJECT=tangleark-legacy\n", encoding="utf-8"
-    )
+    (deploy / ".env").write_text("TANGLEARK_COMPOSE_PROJECT=tangleark-legacy\n", encoding="utf-8")
     commit = "2e6a3d02e6a6eccee27697989ae1c762647b3060"
 
     command = setup_impl.compose_invocation(

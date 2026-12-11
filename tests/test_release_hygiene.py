@@ -1609,7 +1609,7 @@ def test_final_release_promotes_exact_attested_candidate_without_rebuilding() ->
     builder = (ROOT / "scripts/build-offline-update-bundle.sh").read_text(encoding="utf-8")
     assert "tangleark.offline-update-bundle/2" in builder
     assert "{{json .RepoDigests}}" in builder
-    assert "python3 scripts/verify-docker-image-identity.py \"$image\"" in builder
+    assert 'python3 scripts/verify-docker-image-identity.py "$image"' in builder
     assert "image_id=$(docker image inspect --format '{{.Id}}'" in builder
     assert 'docker image save --output "$bundle/$relative" "$image_id"' in builder
     assert 'entry["service"], entry["identity"], entry["image_id"]' in builder

@@ -49,6 +49,7 @@ def verify(expected: str, values: object) -> bool:
 
 
 def main() -> int:
+    """Read Docker inspect output from stdin and verify the requested identity."""
     if len(sys.argv) != 2:
         print(f"usage: {sys.argv[0]} REVIEWED_TAG_AT_DIGEST", file=sys.stderr)
         return 2

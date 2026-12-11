@@ -24,6 +24,7 @@ from tangleark.manager import (
     ManagerError,
     ManagerState,
     _handler,
+    _manager_html,
     _normalize_host_header,
     _publish_browser_manager_config,
     _verify_catalog_snapshot,
@@ -63,6 +64,33 @@ def test_settings_explains_complete_software_update_and_rollback_status() -> Non
     assert "/api/software-updates/rollback" in manager_module._MANAGER_JS
     assert "softwareAutomatic.disabled=false" in manager_module._MANAGER_JS
     assert "Offline mode overrides the saved Automatic" in manager_module._MANAGER_JS
+
+
+def test_settings_links_back_to_the_public_https_library(tmp_path: Path) -> None:
+    config = _manager_config(
+        tmp_path,
+        manager_origin="https://ark.example.test:8443",
+        browser_manager_url="https://ark.example.test:8443/",
+        archive_origin="http://127.0.0.1:8080",
+        archive_host_header="ark.example.test",
+    )
+
+    html = _manager_html(config)
+
+    assert 'class="back-link"' in html
+    assert 'href="https://ark.example.test/"' in html
+    assert "← Back to TangleArk" in html
+    assert manager_module._LIBRARY_URL_MARKER not in html
+
+
+def test_settings_links_back_to_the_local_archive_origin(tmp_path: Path) -> None:
+    config = _manager_config(
+        tmp_path,
+        archive_origin="http://127.0.0.1:8080",
+        archive_host_header="localhost",
+    )
+
+    assert 'href="http://127.0.0.1:8080/"' in _manager_html(config)
 
 
 def test_browser_manager_config_requires_an_explicit_matching_secure_origin(tmp_path: Path) -> None:

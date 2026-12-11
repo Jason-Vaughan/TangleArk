@@ -16,6 +16,7 @@ import xml.etree.ElementTree as ET
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
+from html import escape
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -569,7 +570,7 @@ def _handler(state: ManagerState) -> type[BaseHTTPRequestHandler]:
                 return
             path = urlsplit(self.path).path
             if path == "/":
-                self._send_asset(_MANAGER_HTML, "text/html; charset=utf-8", html=True)
+                self._send_asset(_manager_html(state.config), "text/html; charset=utf-8", html=True)
                 return
             if path == "/manager.css":
                 self._send_asset(_MANAGER_CSS, "text/css; charset=utf-8")
@@ -964,12 +965,16 @@ def _fsync_directory(path: Path) -> None:
         os.close(descriptor)
 
 
+_LIBRARY_URL_MARKER = "__TANGLEARK_LIBRARY_URL__"
+
+
 _MANAGER_HTML = """<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>TangleArk Manager</title><link rel="stylesheet" href="/manager.css">
 <script src="/manager.js" defer></script></head><body>
-<header><p class="eyebrow">TangleArk</p><h1>Library Manager</h1>
+<header><a class="back-link" href="__TANGLEARK_LIBRARY_URL__">← Back to TangleArk</a>
+<p class="eyebrow">TangleArk</p><h1>Library Manager</h1>
 <p>Install, activate, and roll back local knowledge packs.</p></header>
 <main>
 <section class="card" id="settings-auth"><h2>Settings access</h2>
@@ -1008,6 +1013,9 @@ font-weight:800;letter-spacing:.12em;text-transform:uppercase}h1{font-size:clamp
 margin:.1em 0}h2,h3{margin-top:0}.card,.library{background:var(--panel);border:1px solid var(--line);
 padding:20px;border-radius:14px;margin:14px 0}.library{background:#111a16}.row,.section-title,
 .snapshot{display:flex;gap:10px;align-items:center;flex-wrap:wrap}.section-title{justify-content:space-between}
+.back-link{display:inline-block;margin-bottom:14px;color:var(--accent);font-weight:750;
+text-decoration:none}.back-link:hover{text-decoration:underline}.back-link:focus-visible{outline:3px solid var(--accent);
+outline-offset:4px;border-radius:3px}
 .auth-field{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin:10px 0}
 label{color:var(--muted)}button,input{font:inherit;padding:10px 12px;border-radius:8px}
 button{background:var(--accent);color:#07110b;border:0;font-weight:750;cursor:pointer}
@@ -1017,6 +1025,53 @@ button:disabled{opacity:.5;cursor:not-allowed}input{background:#0a100d;color:var
 .snapshot span:first-child{flex:1}.pill{font-size:.78rem;padding:3px 8px;border-radius:999px;
 background:#254231;color:var(--accent)}pre{white-space:pre-wrap;color:var(--muted)}
 """
+
+
+def _manager_html(config: ManagerConfig) -> str:
+    """Render a safe, explicit route from Settings back to the public library."""
+    return _MANAGER_HTML.replace(
+        _LIBRARY_URL_MARKER, escape(_browser_library_url(config), quote=True)
+    )
+
+
+def _browser_library_url(config: ManagerConfig) -> str:
+    """Return the browser-visible reader URL for local or HTTPS deployments."""
+    manager_url = config.browser_manager_url
+    if manager_url:
+        parsed_manager = urlsplit(manager_url)
+        if parsed_manager.scheme == "https":
+            parsed_host = urlsplit(f"//{config.archive_host_header}")
+            try:
+                port = parsed_host.port
+            except ValueError as error:
+                raise ManagerError("archive Host header contains an invalid port") from error
+            if (
+                not parsed_host.hostname
+                or parsed_host.username is not None
+                or parsed_host.password is not None
+                or parsed_host.path
+                or parsed_host.query
+                or parsed_host.fragment
+            ):
+                raise ManagerError("archive Host header is invalid")
+            host = parsed_host.hostname
+            authority = f"[{host}]" if ":" in host else host
+            if port is not None:
+                authority += f":{port}"
+            return f"https://{authority}/"
+    parsed_archive = urlsplit(config.archive_origin)
+    if (
+        parsed_archive.scheme not in {"http", "https"}
+        or not parsed_archive.hostname
+        or parsed_archive.username is not None
+        or parsed_archive.password is not None
+        or parsed_archive.path not in {"", "/"}
+        or parsed_archive.query
+        or parsed_archive.fragment
+    ):
+        raise ManagerError("archive origin must be a credential-free HTTP(S) origin")
+    return config.archive_origin.rstrip("/") + "/"
+
 
 _MANAGER_JS = r"""
 'use strict';

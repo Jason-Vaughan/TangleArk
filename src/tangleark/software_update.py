@@ -77,6 +77,7 @@ class _OfflineImage:
 class _OfflineBundle:
     """Validated offline payload metadata; validation itself never invokes Docker."""
 
+    root: Path
     wheelhouse: Path
     requirements: Path
     images: tuple[_OfflineImage, ...]
@@ -805,13 +806,15 @@ def _import_local_release_locked(
             expected_fingerprint=fingerprint,
             allow_manifest_bound_candidate=True,
         )
-        # Only private copies made and reverified after all release
-        # authentication may cross the Docker or durable-retention boundary.
-        with _staged_authenticated_images(status_root, offline.images) as staged_images:
-            image_plan = _load_offline_images(staged_images)
+        # Only a complete private copy, reverified after all release
+        # authentication, may cross any extraction, install, Docker, or
+        # durable-retention boundary.
+        with _staged_authenticated_bundle(status_root, offline, archive_sha) as staged:
+            staged_archive = staged.root / archive.name
+            image_plan = _load_offline_images(staged.images)
             upgrade_archive(
                 project_root,
-                archive,
+                staged_archive,
                 tag,
                 commit,
                 release_root=release_root,
@@ -820,10 +823,10 @@ def _import_local_release_locked(
                 previous_commit=current_commit,
                 previous_installed_at=current_installed_at,
                 evidence_bundle=retained_bundle,
-                offline_wheelhouse=offline.wheelhouse,
-                offline_requirements=offline.requirements,
-                offline_manifest=offline.manifest_bytes,
-                offline_image_archives=tuple(image.path for image in staged_images),
+                offline_wheelhouse=staged.wheelhouse,
+                offline_requirements=staged.requirements,
+                offline_manifest=staged.manifest_bytes,
+                offline_image_archives=tuple(image.path for image in staged.images),
                 offline_image_plan=image_plan,
                 installed_at=installed_at,
             )
@@ -996,6 +999,7 @@ def _validate_offline_bundle(
         for entry in sorted(image_entries, key=lambda value: str(value["service"]))
     )
     return _OfflineBundle(
+        root,
         wheelhouse,
         requirements,
         offline_images,
@@ -1098,33 +1102,54 @@ def _load_offline_images(images: tuple[_OfflineImage, ...]) -> dict[str, str]:
 
 
 @contextmanager
-def _staged_authenticated_images(status_root: Path, images: tuple[_OfflineImage, ...]):
-    """Yield private, fsynced image copies made after release authentication."""
+def _staged_authenticated_bundle(status_root: Path, bundle: _OfflineBundle, archive_sha: str):
+    """Yield one complete private payload copy made after authentication."""
     status_root.mkdir(parents=True, exist_ok=True, mode=0o700)
-    staging = Path(tempfile.mkdtemp(prefix=".authenticated-oci-", dir=status_root))
+    staging = Path(tempfile.mkdtemp(prefix=".authenticated-bundle-", dir=status_root))
     os.chmod(staging, 0o700)
     try:
-        staged: list[_OfflineImage] = []
-        for image in images:
-            destination = staging / image.path.name
-            _copy_verified_regular(
-                image.path,
+        manifest = json.loads(bundle.manifest_bytes)
+        directories = {staging}
+        copied: dict[str, tuple[int, str]] = {}
+        for entry in sorted(manifest["files"], key=lambda value: str(value["path"])):
+            relative = str(entry["path"])
+            destination = staging / relative
+            destination.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            os.chmod(destination.parent, 0o700)
+            directories.add(destination.parent)
+            copied[relative] = _copy_verified_regular(
+                bundle.root / relative,
                 destination,
-                expected_size=image.size,
-                expected_sha256=image.sha256,
+                expected_size=int(entry["size"]),
+                expected_sha256=str(entry["sha256"]),
             )
-            staged.append(
-                _OfflineImage(
-                    destination,
-                    image.service,
-                    image.identity,
-                    image.image_id,
-                    image.sha256,
-                    image.size,
-                )
+        archive_entries = [entry for entry in manifest["files"] if entry.get("role") == "archive"]
+        if len(archive_entries) != 1 or copied[str(archive_entries[0]["path"])][1] != archive_sha:
+            raise SoftwareUpdateError(
+                "staged release archive does not match authenticated release evidence"
             )
-        _fsync_directory(staging)
-        yield tuple(staged)
+        _atomic_write(staging / "offline-bundle.manifest.json", bundle.manifest_bytes, mode=0o600)
+        for directory in sorted(directories, key=lambda path: len(path.parts), reverse=True):
+            _fsync_directory(directory)
+        staged_images = tuple(
+            _OfflineImage(
+                staging / image.path.relative_to(bundle.root),
+                image.service,
+                image.identity,
+                image.image_id,
+                image.sha256,
+                image.size,
+            )
+            for image in bundle.images
+        )
+        yield _OfflineBundle(
+            staging,
+            staging / bundle.wheelhouse.relative_to(bundle.root),
+            staging / bundle.requirements.relative_to(bundle.root),
+            staged_images,
+            bundle.manifest_bytes,
+            bundle.manifest_sha256,
+        )
     finally:
         shutil.rmtree(staging, ignore_errors=True)
 
@@ -1135,7 +1160,7 @@ def _copy_verified_regular(
     *,
     expected_size: int,
     expected_sha256: str,
-) -> None:
+) -> tuple[int, str]:
     """Copy one nofollow regular file, verifying bounded bytes before publication."""
     source_descriptor: int | None = None
     destination_descriptor: int | None = None
@@ -1144,7 +1169,7 @@ def _copy_verified_regular(
         source_descriptor = os.open(source, flags)
         source_info = os.fstat(source_descriptor)
         if not stat.S_ISREG(source_info.st_mode) or source_info.st_size != expected_size:
-            raise SoftwareUpdateError("offline OCI archive changed after authentication")
+            raise SoftwareUpdateError("offline payload changed after authentication")
         destination_descriptor = os.open(
             destination,
             os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
@@ -1156,20 +1181,21 @@ def _copy_verified_regular(
         while chunk := os.read(source_descriptor, min(1024 * 1024, expected_size + 1 - copied)):
             copied += len(chunk)
             if copied > expected_size:
-                raise SoftwareUpdateError("offline OCI archive changed after authentication")
+                raise SoftwareUpdateError("offline payload changed after authentication")
             digest.update(chunk)
             view = memoryview(chunk)
             written = 0
             while written < len(view):
                 count = os.write(destination_descriptor, view[written:])
                 if count <= 0:
-                    raise OSError("authenticated OCI staging write did not complete")
+                    raise OSError("authenticated bundle staging write did not complete")
                 written += count
         if copied != expected_size or digest.hexdigest() != expected_sha256:
-            raise SoftwareUpdateError("offline OCI archive changed after authentication")
+            raise SoftwareUpdateError("offline payload changed after authentication")
         os.fsync(destination_descriptor)
+        return copied, digest.hexdigest()
     except OSError as error:
-        raise SoftwareUpdateError("offline OCI archive could not be staged safely") from error
+        raise SoftwareUpdateError("offline payload could not be staged safely") from error
     finally:
         if source_descriptor is not None:
             os.close(source_descriptor)

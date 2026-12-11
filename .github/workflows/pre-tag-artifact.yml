@@ -124,8 +124,13 @@ jobs:
         run: |
           set -euo pipefail
           chmod +x scripts/build-offline-update-bundle.sh
-          ./scripts/build-offline-update-bundle.sh "$RELEASE_TAG" --candidate | tee offline-manifest-digest.txt
-          grep -E '^TangleArk-Offline-Manifest-SHA256: [0-9a-f]{64}$' offline-manifest-digest.txt
+          build_log="$RUNNER_TEMP/offline-build.log"
+          ./scripts/build-offline-update-bundle.sh "$RELEASE_TAG" --candidate | tee "$build_log"
+          marker_count=$(grep -Ec '^TangleArk-Offline-Manifest-SHA256: [0-9a-f]{64}$' "$build_log")
+          test "$marker_count" = 1
+          grep -E '^TangleArk-Offline-Manifest-SHA256: [0-9a-f]{64}$' "$build_log" \
+            > offline-manifest-digest.txt
+          test "$(wc -l < offline-manifest-digest.txt)" = 1
           tar --sort=name --mtime='UTC 1970-01-01' --owner=0 --group=0 --numeric-owner \
             -C dist -cf - "tangleark-$RELEASE_TAG-offline" \
             | gzip -n >"dist/tangleark-$RELEASE_TAG-offline.tar.gz"

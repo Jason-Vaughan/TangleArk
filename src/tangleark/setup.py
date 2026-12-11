@@ -231,6 +231,7 @@ def install_fixture(plan: SetupPlan) -> Path:
 
 def start(plan: SetupPlan) -> None:
     """Validate, pull pinned images, and start the browser and durable manager."""
+    release_commit = _checkout_release_commit(plan.project_root)
     deploy = plan.project_root / "deploy"
     compose = compose_invocation(
         plan.project_root, plan.compose_command or (plan.docker, "compose")
@@ -241,7 +242,7 @@ def start(plan: SetupPlan) -> None:
     _run([*compose, "config", "--quiet"], cwd=deploy)
     _run([*compose, "pull"], cwd=deploy)
     _run([*compose, "up", "-d", "--wait", "--pull", "never"], cwd=deploy)
-    manager_unit = install_manager_service(plan)
+    manager_unit = install_manager_service(plan, release_commit=release_commit)
     _link_user_units(manager_unit, plan.systemctl, plan.project_root, _run)
     _run([plan.systemctl, "--user", "daemon-reload"], cwd=plan.project_root)
     _run(
@@ -256,6 +257,29 @@ def start(plan: SetupPlan) -> None:
         [plan.systemctl, "--user", "is-active", "--quiet", "tangleark-manager.service"],
         cwd=plan.project_root,
     )
+
+
+def _checkout_release_commit(project_root: Path) -> str:
+    """Resolve the exact commit installed by turnkey setup without inventing identity."""
+    git = shutil.which("git")
+    if not git:
+        raise SetupError("Git is required to identify the exact release commit during setup")
+    try:
+        result = subprocess.run(
+            [git, "-C", str(project_root), "rev-parse", "--verify", "HEAD^{commit}"],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+    except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
+        raise SetupError(
+            "cannot identify the exact release commit from the tagged checkout"
+        ) from error
+    commit = result.stdout.strip()
+    if not re.fullmatch(r"[0-9a-f]{40}", commit) or commit == "0" * 40:
+        raise SetupError("checkout did not report a valid nonzero release commit")
+    return commit
 
 
 def install_manager_service(

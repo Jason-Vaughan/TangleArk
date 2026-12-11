@@ -23,6 +23,76 @@ _LEGACY_COMPOSE_COMMIT = "2e6a3d02e6a6eccee27697989ae1c762647b3060"
 _LEGACY_COMPOSE = Path(__file__).parent / "fixtures" / "v0.1.1-compose.yaml"
 
 
+def test_release_health_probe_uses_validated_archive_host_for_search(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "release"
+    (root / "deploy").mkdir(parents=True)
+    (root / "deploy/.env").write_text(
+        "TANGLEARK_MANAGER_TOKEN="
+        + "x" * 32
+        + "\nTANGLEARK_HOSTNAME=localhost\nTANGLEARK_PORT=8080\n",
+        encoding="utf-8",
+    )
+    observed: list[tuple[str, str | None]] = []
+
+    class Response:
+        status = 200
+
+        def __init__(self, body: bytes) -> None:
+            self.body = body
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args) -> None:
+            return None
+
+        def read(self, _limit: int) -> bytes:
+            return self.body
+
+    def open_request(request, *, timeout: int):
+        assert timeout == 2
+        url = request.full_url
+        host = request.get_header("Host")
+        observed.append((url, host))
+        if url.endswith("/api/status"):
+            return Response(
+                json.dumps({"release": {"version": "v0.1.2", "commit": "4" * 40}}).encode()
+            )
+        return Response(b"Wikipedia search result" if host == "localhost" else b"")
+
+    monkeypatch.setattr(upgrade_impl, "urlopen", open_request)
+
+    upgrade_impl._health_check_release(root, "v0.1.2", "4" * 40)
+
+    assert observed[-1] == (
+        "http://127.0.0.1:8080/search?pattern=Wikipedia",
+        "localhost",
+    )
+
+
+def test_release_health_probe_rejects_host_header_injection_before_network(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "release"
+    (root / "deploy").mkdir(parents=True)
+    (root / "deploy/.env").write_text(
+        "TANGLEARK_MANAGER_TOKEN="
+        + "x" * 32
+        + "\nTANGLEARK_HOSTNAME=localhost%0d%0aX-Injected:yes\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        upgrade_impl,
+        "urlopen",
+        lambda *_args, **_kwargs: pytest.fail("invalid Host must fail before network access"),
+    )
+
+    with pytest.raises(UpgradeError, match="invalid TANGLEARK_HOSTNAME"):
+        upgrade_impl._health_check_release(root, "v0.1.2", "4" * 40)
+
+
 def test_archive_success_uses_full_sha_slot_and_external_configuration(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1313,6 +1383,67 @@ def test_offline_recovery_deploy_never_syncs_or_pulls(
     assert not any(Path(command[0]).name == "uv" for command in observed)
     assert not any("pull" in command and "--pull" not in command for command in observed)
     assert any("--pull" in command and "never" in command for command in observed)
+
+
+def test_restored_legacy_direct_units_reload_and_restart_previous_manager(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config_root = tmp_path / "config"
+    grouped_manager = upgrade_impl.user_systemd_unit(config_root)
+    direct_root = config_root / "systemd" / "user"
+    direct_root.mkdir(parents=True)
+    legacy_units = {
+        name: f"[Service]\nExecStart=/legacy-slot/{name}\n".encode()
+        for name in upgrade_impl._TRANSACTION_UNIT_NAMES
+    }
+    for name, content in legacy_units.items():
+        (direct_root / name).write_bytes(content)
+    backup = tmp_path / "unit-backup"
+    presence = upgrade_impl._snapshot_unit_set(grouped_manager, backup)
+
+    grouped_manager.parent.mkdir(parents=True)
+    for name in upgrade_impl._TRANSACTION_UNIT_NAMES:
+        direct = direct_root / name
+        direct.unlink()
+        grouped = grouped_manager.with_name(name)
+        grouped.write_text(f"[Service]\nExecStart=/target-slot/{name}\n", encoding="utf-8")
+        direct.symlink_to(grouped)
+    upgrade_impl._record_unit_set_ownership(grouped_manager, backup)
+    upgrade_impl._restore_unit_set(
+        grouped_manager,
+        backup,
+        presence,
+        enforce_ownership=True,
+    )
+
+    previous = tmp_path / "previous"
+    (previous / "deploy").mkdir(parents=True)
+    (previous / "deploy/.env").write_text("TANGLEARK_PORT=8080\n", encoding="utf-8")
+    commands: list[list[str]] = []
+    monkeypatch.setattr(upgrade_impl, "user_systemd_unit", lambda: grouped_manager)
+    monkeypatch.setattr(upgrade_impl, "compose_invocation", lambda _root, prefix, **_kwargs: prefix)
+    monkeypatch.setattr(
+        upgrade_impl, "_assert_compose_identity_available", lambda *_args, **_kwargs: None
+    )
+    monkeypatch.setattr(upgrade_impl, "_run", lambda arguments, *, cwd: commands.append(arguments))
+
+    upgrade_impl._deploy(previous, "docker", "uv", "systemctl", allow_pull=False)
+
+    for name, content in legacy_units.items():
+        assert not grouped_manager.with_name(name).exists()
+        direct = direct_root / name
+        assert direct.is_file() and not direct.is_symlink()
+        assert direct.read_bytes() == content
+        assert b"target-slot" not in direct.read_bytes()
+    assert ["systemctl", "--user", "daemon-reload"] in commands
+    assert ["systemctl", "--user", "restart", "tangleark-manager.service"] in commands
+    assert [
+        "systemctl",
+        "--user",
+        "is-active",
+        "--quiet",
+        "tangleark-manager.service",
+    ] in commands
 
 
 def _upgrade(root: Path, *, execute: bool = False, backup_root: Path | None = None):

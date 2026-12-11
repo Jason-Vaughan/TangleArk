@@ -1511,6 +1511,29 @@ def test_pre_tag_producer_has_minimal_permissions_and_cannot_publish() -> None:
         assert forbidden not in lowered
 
 
+def test_release_runtime_sync_keeps_lock_and_runtime_only_offline_proofs() -> None:
+    """uv 0.7.3 must not resolve omitted dev extras against the runtime wheelhouse."""
+    for workflow, release_name in (
+        (PRE_TAG_ARTIFACT, "$RELEASE_TAG"),
+        (RELEASE_ATTESTATION, "$GITHUB_REF_NAME"),
+    ):
+        script = _workflow_step_script(
+            workflow, "Prove locked install from empty cache with no network"
+        )
+        lock_check = '"$uv_bin" lock --check --project "$project"'
+        assert lock_check in script
+        assert script.index(lock_check) < script.index("for version in 3.11 3.12 3.13 3.14")
+        assert '"$uv_bin" sync --project "$project" --python "$python"' in script
+        assert "--frozen --no-default-groups --offline --no-cache --no-index" in script
+        assert "sudo unshare --net env" in script
+        assert f'--find-links "$PWD/dist/tangleark-{release_name}-offline/wheels"' in script
+        assert 'test -z "$(find "$cache_root/$version" -mindepth 1 -print -quit)"' in script
+        assert "--locked --offline" not in script
+        assert "--extra dev" not in script
+        assert "--all-extras" not in script
+        assert "pytest" not in script
+
+
 def test_final_release_promotes_exact_attested_candidate_without_rebuilding() -> None:
     workflow = RELEASE_ATTESTATION.read_text(encoding="utf-8")
     producer = PRE_TAG_ARTIFACT.read_text(encoding="utf-8")

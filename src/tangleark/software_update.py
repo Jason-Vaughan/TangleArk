@@ -60,6 +60,29 @@ class ReleaseCandidate:
     provenance: ReleaseAsset
 
 
+@dataclass(frozen=True)
+class _OfflineImage:
+    """One manifest-bound OCI archive and its exact Compose service identity."""
+
+    path: Path
+    service: str
+    identity: str
+    image_id: str
+    sha256: str
+    size: int
+
+
+@dataclass(frozen=True)
+class _OfflineBundle:
+    """Validated offline payload metadata; validation itself never invokes Docker."""
+
+    wheelhouse: Path
+    requirements: Path
+    images: tuple[_OfflineImage, ...]
+    manifest_bytes: bytes
+    manifest_sha256: str
+
+
 @dataclass
 class SoftwareUpdateStatus:
     """Persisted ordinary-language update state."""
@@ -739,9 +762,7 @@ def _import_local_release_locked(
         raise SoftwareUpdateError("ordinary local import rejects replay or downgrade releases")
     if bundle_root is None:
         raise SoftwareUpdateError("a self-contained offline bundle is required")
-    wheelhouse, requirements, image_archives, manifest_sha = _validate_offline_bundle(
-        bundle_root, archive, checksum, provenance, tag
-    )
+    offline = _validate_offline_bundle(bundle_root, archive, checksum, provenance, tag)
     if source_repo.is_symlink() or not source_repo.is_file():
         raise SoftwareUpdateError("separate signed tag evidence must be a regular local file")
     try:
@@ -772,7 +793,7 @@ def _import_local_release_locked(
             set(_DEFAULT_SIGNERS),
             source=str(source_repo.resolve()),
             evidence_output=retained_bundle,
-            offline_manifest_sha256=manifest_sha,
+            offline_manifest_sha256=offline.manifest_sha256,
         )
         _verify_provenance(
             json.loads(provenance.read_text(encoding="utf-8")),
@@ -785,7 +806,7 @@ def _import_local_release_locked(
         )
         # Docker receives bytes only after the signed tag, exact archive, and
         # provenance have authenticated the Compose digest requirements.
-        _load_offline_images(archive, tag, image_archives)
+        image_plan = _load_offline_images(offline.images)
         upgrade_archive(
             project_root,
             archive,
@@ -797,8 +818,11 @@ def _import_local_release_locked(
             previous_commit=current_commit,
             previous_installed_at=current_installed_at,
             evidence_bundle=retained_bundle,
-            offline_wheelhouse=wheelhouse,
-            offline_requirements=requirements,
+            offline_wheelhouse=offline.wheelhouse,
+            offline_requirements=offline.requirements,
+            offline_manifest=offline.manifest_bytes,
+            offline_image_archives=tuple(image.path for image in offline.images),
+            offline_image_plan=image_plan,
             installed_at=installed_at,
         )
     except (OSError, json.JSONDecodeError, UpgradeError) as error:
@@ -826,7 +850,7 @@ def _validate_offline_bundle(
     checksum: Path,
     provenance: Path,
     tag: str,
-) -> tuple[Path, Path, tuple[Path, ...], str]:
+) -> _OfflineBundle:
     root = bundle_root.resolve()
     if bundle_root.is_symlink() or not root.is_dir():
         raise SoftwareUpdateError("offline bundle root must be a local directory")
@@ -855,7 +879,7 @@ def _validate_offline_bundle(
     if (
         not isinstance(manifest, dict)
         or set(manifest) != {"schema", "tag", "architecture", "files"}
-        or manifest.get("schema") != "tangleark.offline-update-bundle/1"
+        or manifest.get("schema") != "tangleark.offline-update-bundle/2"
         or manifest.get("tag") != tag
         or manifest.get("architecture") != "amd64"
         or not isinstance(manifest.get("files"), list)
@@ -867,7 +891,7 @@ def _validate_offline_bundle(
     for entry in manifest["files"]:
         if (
             not isinstance(entry, dict)
-            or set(entry) - {"path", "sha256", "size", "role", "identity"}
+            or set(entry) - {"path", "sha256", "size", "role", "service", "identity", "image_id"}
             or set(entry) < {"path", "sha256", "size", "role"}
             or not isinstance(entry.get("path"), str)
             or not re.fullmatch(
@@ -896,8 +920,20 @@ def _validate_offline_bundle(
                 expected_provenance.name: "provenance",
             }.get(relative)
         )
-        if entry["role"] != expected_role or (entry["role"] == "image") != isinstance(
-            entry.get("identity"), str
+        image_metadata = {"service", "identity", "image_id"}
+        if (
+            entry["role"] != expected_role
+            or (
+                entry["role"] == "image"
+                and (
+                    set(entry).intersection(image_metadata) != image_metadata
+                    or not isinstance(entry.get("service"), str)
+                    or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", entry["service"])
+                    or not isinstance(entry.get("identity"), str)
+                    or not re.fullmatch(r"sha256:[0-9a-f]{64}", str(entry.get("image_id", "")))
+                )
+            )
+            or (entry["role"] != "image" and set(entry).intersection(image_metadata))
         ):
             raise SoftwareUpdateError("offline bundle manifest role is invalid")
         declared[entry["path"]] = entry
@@ -931,19 +967,39 @@ def _validate_offline_bundle(
     if any(_sha256(path) not in lock for path in wheels):
         raise SoftwareUpdateError("offline wheel is not hash-bound by the signed uv.lock")
     image_archives = tuple(sorted(images.glob("*.tar"))) if images.is_dir() else ()
-    required_images = set(_required_oci_images(archive, tag))
-    declared_images = {
-        str(entry.get("identity")) for entry in declared.values() if entry.get("role") == "image"
-    }
+    required_images = _required_oci_images(archive, tag)
+    required_image_ids = _required_offline_image_ids(archive, tag)
+    image_entries = [entry for entry in declared.values() if entry.get("role") == "image"]
+    declared_images = {str(entry["service"]): str(entry["identity"]) for entry in image_entries}
+    declared_image_ids = {str(entry["service"]): str(entry["image_id"]) for entry in image_entries}
     if (
         not image_archives
         or declared_images != required_images
+        or declared_image_ids != required_image_ids
+        or len(declared_images) != len(image_entries)
         or {relative for relative, entry in declared.items() if entry.get("role") == "image"}
         != {str(path.relative_to(root)) for path in image_archives}
         or any(declared[str(path.relative_to(root))]["role"] != "image" for path in image_archives)
     ):
         raise SoftwareUpdateError("offline bundle OCI payloads are incomplete")
-    return wheelhouse, requirements, image_archives, hashlib.sha256(manifest_bytes).hexdigest()
+    offline_images = tuple(
+        _OfflineImage(
+            path=root / str(entry["path"]),
+            service=str(entry["service"]),
+            identity=str(entry["identity"]),
+            image_id=str(entry["image_id"]),
+            sha256=str(entry["sha256"]),
+            size=int(entry["size"]),
+        )
+        for entry in sorted(image_entries, key=lambda value: str(value["service"]))
+    )
+    return _OfflineBundle(
+        wheelhouse,
+        requirements,
+        offline_images,
+        manifest_bytes,
+        hashlib.sha256(manifest_bytes).hexdigest(),
+    )
 
 
 def _archive_member_bytes(archive: Path, member_name: str, limit: int) -> bytes:
@@ -963,54 +1019,80 @@ def _archive_member_bytes(archive: Path, member_name: str, limit: int) -> bytes:
     return data
 
 
-def _required_oci_images(archive: Path, tag: str) -> tuple[str, ...]:
-    member_name = f"tangleark-{tag}/deploy/compose.yaml"
-    try:
-        with tarfile.open(archive, "r:gz") as bundle:
-            member = bundle.getmember(member_name)
-            if not member.isfile() or member.size > _MAX_METADATA:
-                raise SoftwareUpdateError("signed release compose definition is invalid")
-            stream = bundle.extractfile(member)
-            if stream is None:
-                raise SoftwareUpdateError("signed release compose definition is missing")
-            value = yaml.safe_load(stream.read(_MAX_METADATA + 1))
-    except (KeyError, OSError, tarfile.TarError, yaml.YAMLError) as error:
-        raise SoftwareUpdateError("signed release compose definition cannot be read") from error
-    services = value.get("services") if isinstance(value, dict) else None
-    if not isinstance(services, dict):
-        raise SoftwareUpdateError("signed release compose services are invalid")
-    images = tuple(
-        service.get("image")
-        for service in services.values()
-        if isinstance(service, dict) and isinstance(service.get("image"), str)
-    )
-    if not images or any("@sha256:" not in image for image in images):
+def _required_oci_images(archive: Path, tag: str) -> dict[str, str]:
+    images = _archive_compose_images(archive, tag, "compose.yaml")
+    if any(not re.fullmatch(r"[^\s@]+@sha256:[0-9a-f]{64}", image) for image in images.values()):
         raise SoftwareUpdateError("all offline OCI images must be digest pinned")
     return images
 
 
-def _load_offline_images(archive: Path, tag: str, image_archives: tuple[Path, ...]) -> None:
+def _required_offline_image_ids(archive: Path, tag: str) -> dict[str, str]:
+    images = _archive_compose_images(archive, tag, "compose.offline.yaml")
+    if any(not re.fullmatch(r"sha256:[0-9a-f]{64}", image) for image in images.values()):
+        raise SoftwareUpdateError("offline Compose images must be exact config IDs")
+    return images
+
+
+def _archive_compose_images(archive: Path, tag: str, filename: str) -> dict[str, str]:
+    member_name = f"tangleark-{tag}/deploy/{filename}"
+    try:
+        with tarfile.open(archive, "r:gz") as bundle:
+            member = bundle.getmember(member_name)
+            if not member.isfile() or member.size > _MAX_METADATA:
+                raise SoftwareUpdateError("signed release Compose definition is invalid")
+            stream = bundle.extractfile(member)
+            if stream is None:
+                raise SoftwareUpdateError("signed release Compose definition is missing")
+            value = yaml.safe_load(stream.read(_MAX_METADATA + 1))
+    except (KeyError, OSError, tarfile.TarError, yaml.YAMLError) as error:
+        raise SoftwareUpdateError("signed release Compose definition cannot be read") from error
+    services = value.get("services") if isinstance(value, dict) else None
+    if not isinstance(services, dict):
+        raise SoftwareUpdateError("signed release Compose services are invalid")
+    images = {
+        str(name): str(service["image"])
+        for name, service in services.items()
+        if isinstance(name, str)
+        and isinstance(service, dict)
+        and isinstance(service.get("image"), str)
+    }
+    if len(images) != len(services) or not images:
+        raise SoftwareUpdateError("all signed release Compose services must declare images")
+    return images
+
+
+def _load_offline_images(images: tuple[_OfflineImage, ...]) -> dict[str, str]:
     docker = shutil.which("docker")
     if not docker:
         raise SoftwareUpdateError("Docker is required to load the offline OCI bundle")
     try:
-        for image_archive in image_archives:
+        for image in images:
             subprocess.run(
-                [docker, "load", "--input", str(image_archive.resolve())],
+                [docker, "load", "--input", str(image.path.resolve())],
                 check=True,
                 timeout=600,
             )
-        for image in _required_oci_images(archive, tag):
-            subprocess.run(
-                [docker, "image", "inspect", image],
+            inspected = subprocess.run(
+                [
+                    docker,
+                    "image",
+                    "inspect",
+                    "--format",
+                    "{{.Id}} {{.Architecture}}",
+                    image.image_id,
+                ],
                 check=True,
-                stdout=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
                 timeout=30,
             )
+            if inspected.stdout.strip() != f"{image.image_id} amd64":
+                raise SoftwareUpdateError("offline OCI image ID or architecture changed after load")
     except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
         raise SoftwareUpdateError(
             "offline bundle does not contain every required OCI image"
         ) from error
+    return {image.service: image.image_id for image in images}
 
 
 def rollback_local_release(

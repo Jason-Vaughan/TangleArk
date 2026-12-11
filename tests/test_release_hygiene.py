@@ -1586,9 +1586,21 @@ def test_final_release_promotes_exact_attested_candidate_without_rebuilding() ->
     assert 'socket="unix://$temporary/socket/docker.sock"' in proof
     assert '--volume "$source_root:$source_root:ro"' in proof
     assert 'entry.get("role") == "image"' in proof
-    assert "compose up --detach --wait --pull never" in proof
+    assert "tangleark.offline-update-bundle/2" in proof
+    assert 'entry["image_id"]' in proof
+    assert '--file "$source_root/deploy/compose.offline.yaml"' in proof
+    assert "offline_ids != declared_ids" in proof
+    assert "compose config --images" in proof
+    assert proof.count("compose up --detach --wait --pull never") == 2
     assert "{{.State.Health.Status}}" in proof
     builder = (ROOT / "scripts/build-offline-update-bundle.sh").read_text(encoding="utf-8")
+    assert "tangleark.offline-update-bundle/2" in builder
+    assert "{{json .RepoDigests}}" in builder
+    assert "image_id=$(docker image inspect --format '{{.Id}}'" in builder
+    assert 'docker image save --output "$bundle/$relative" "$image_id"' in builder
+    assert 'entry["service"], entry["identity"], entry["image_id"]' in builder
+    assert '".compose.offline.json"' in builder
+    assert 'test "$image_id" = "$expected_id"' in builder
     assert "for python_version in 3.11 3.12 3.13 3.14" in builder
     assert "--platform manylinux2014_x86_64" in builder
     assert 'requirements="$bundle/requirements.lock"' in builder

@@ -7,6 +7,7 @@ import json
 import os
 import re
 import stat
+import subprocess
 import tarfile
 from pathlib import Path
 
@@ -403,6 +404,10 @@ def test_authenticated_local_import_needs_no_network(tmp_path: Path, monkeypatch
     (source / "deploy/compose.yaml").write_text(
         f"services:\n  app:\n    image: {image}\n", encoding="utf-8"
     )
+    image_id = "sha256:" + "b" * 64
+    (source / "deploy/compose.offline.yaml").write_text(
+        f"services:\n  app:\n    image: {image_id}\n", encoding="utf-8"
+    )
     (source / "uv.lock").write_text(f"sha256:{wheel_sha}\n", encoding="utf-8")
     with tarfile.open(archive, "w:gz") as release_bundle:
         release_bundle.add(source, arcname=source.name)
@@ -439,7 +444,10 @@ def test_authenticated_local_import_needs_no_network(tmp_path: Path, monkeypatch
         return commit, fingerprint
 
     monkeypatch.setattr(upgrade_module, "authenticate_release_archive", authenticate)
-    activated: list[tuple[str, Path, Path]] = []
+    monkeypatch.setattr(
+        software_module, "_verify_provenance", lambda *_args, **_kwargs: events.append("provenance")
+    )
+    activated: list[tuple[str, Path, Path, dict[str, str]]] = []
 
     def activate(_root, _archive, _tag, authenticated_commit, **kwargs) -> None:
         activated.append(
@@ -447,6 +455,7 @@ def test_authenticated_local_import_needs_no_network(tmp_path: Path, monkeypatch
                 authenticated_commit,
                 kwargs["offline_wheelhouse"],
                 kwargs["offline_requirements"],
+                kwargs["offline_image_plan"],
             )
         )
 
@@ -461,15 +470,15 @@ def test_authenticated_local_import_needs_no_network(tmp_path: Path, monkeypatch
     (bundle_root / "images").mkdir()
     (bundle_root / "images/runtime.tar").write_bytes(b"oci")
     roles = {
-        archive.name: ("archive", None),
-        checksum.name: ("checksum", None),
-        provenance.name: ("provenance", None),
-        requirements.name: ("requirements", None),
-        "wheels/dependency.whl": ("wheel", None),
-        "images/runtime.tar": ("image", image),
+        archive.name: "archive",
+        checksum.name: "checksum",
+        provenance.name: "provenance",
+        requirements.name: "requirements",
+        "wheels/dependency.whl": "wheel",
+        "images/runtime.tar": "image",
     }
     files = []
-    for relative, (role, identity) in roles.items():
+    for relative, role in roles.items():
         path = bundle_root / relative
         entry = {
             "path": relative,
@@ -477,13 +486,13 @@ def test_authenticated_local_import_needs_no_network(tmp_path: Path, monkeypatch
             "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
             "size": path.stat().st_size,
         }
-        if identity is not None:
-            entry["identity"] = identity
+        if role == "image":
+            entry.update(service="app", identity=image, image_id=image_id)
         files.append(entry)
     (bundle_root / "offline-bundle.manifest.json").write_text(
         json.dumps(
             {
-                "schema": "tangleark.offline-update-bundle/1",
+                "schema": "tangleark.offline-update-bundle/2",
                 "tag": tag,
                 "architecture": "amd64",
                 "files": files,
@@ -492,7 +501,9 @@ def test_authenticated_local_import_needs_no_network(tmp_path: Path, monkeypatch
         encoding="utf-8",
     )
     monkeypatch.setattr(
-        software_module, "_load_offline_images", lambda *_args: events.append("images-loaded")
+        software_module,
+        "_load_offline_images",
+        lambda *_args: events.append("images-loaded") or {"app": image_id},
     )
 
     import_local_release(
@@ -508,8 +519,8 @@ def test_authenticated_local_import_needs_no_network(tmp_path: Path, monkeypatch
         bundle_root=bundle_root,
     )
 
-    assert activated == [(commit, bundle_root / "wheels", requirements)]
-    assert events == ["authenticated", "images-loaded"]
+    assert activated == [(commit, bundle_root / "wheels", requirements, {"app": image_id})]
+    assert events == ["authenticated", "provenance", "images-loaded"]
     status = json.loads((tmp_path / "status/software-update-status.json").read_text())
     assert status["state"] == "installed"
     manifest_path = bundle_root / "offline-bundle.manifest.json"
@@ -526,6 +537,30 @@ def test_authenticated_local_import_needs_no_network(tmp_path: Path, monkeypatch
     )
     manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
     with pytest.raises(SoftwareUpdateError, match="role is invalid"):
+        software_module._validate_offline_bundle(bundle_root, archive, checksum, provenance, tag)
+    manifest_path.write_bytes(manifest_bytes)
+
+    manifest = json.loads(manifest_bytes)
+    next(entry for entry in manifest["files"] if entry["role"] == "image")["image_id"] = (
+        "sha256:" + "c" * 64
+    )
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    with pytest.raises(SoftwareUpdateError, match="OCI payloads are incomplete"):
+        software_module._validate_offline_bundle(bundle_root, archive, checksum, provenance, tag)
+    manifest_path.write_bytes(manifest_bytes)
+
+    manifest = json.loads(manifest_bytes)
+    image_entry = next(entry for entry in manifest["files"] if entry["role"] == "image")
+    image_entry["image_id"] = "sha256:invalid"
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    with pytest.raises(SoftwareUpdateError, match="role is invalid"):
+        software_module._validate_offline_bundle(bundle_root, archive, checksum, provenance, tag)
+    manifest_path.write_bytes(manifest_bytes)
+
+    manifest = json.loads(manifest_bytes)
+    next(entry for entry in manifest["files"] if entry["role"] == "image")["service"] = "other"
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    with pytest.raises(SoftwareUpdateError, match="OCI payloads are incomplete"):
         software_module._validate_offline_bundle(bundle_root, archive, checksum, provenance, tag)
     manifest_path.write_bytes(manifest_bytes)
 
@@ -621,15 +656,8 @@ def test_offline_control_allows_only_explicit_authenticated_rollback(tmp_path: P
 def test_oci_bundle_load_and_digest_inspection_use_local_subprocess_only(
     tmp_path: Path, monkeypatch
 ) -> None:
-    tag = "v0.1.2"
-    release = tmp_path / f"tangleark-{tag}"
-    compose = release / "deploy" / "compose.yaml"
-    compose.parent.mkdir(parents=True)
     image = "example.invalid/runtime@sha256:" + "a" * 64
-    compose.write_text(f"services:\n  app:\n    image: {image}\n", encoding="utf-8")
-    archive = tmp_path / "release.tar.gz"
-    with tarfile.open(archive, "w:gz") as bundle:
-        bundle.add(release, arcname=release.name)
+    image_id = "sha256:" + "b" * 64
     image_archive = tmp_path / "runtime.tar"
     image_archive.write_bytes(b"local OCI archive")
     tools = tmp_path / "tools"
@@ -637,18 +665,57 @@ def test_oci_bundle_load_and_digest_inspection_use_local_subprocess_only(
     log = tmp_path / "commands.log"
     docker = tools / "docker"
     docker.write_text(
-        '#!/bin/sh\nprintf \'%s\\n\' "$*" >> "$TANGLEARK_TEST_LOG"\n',
+        '#!/bin/sh\nprintf \'%s\\n\' "$*" >> "$TANGLEARK_TEST_LOG"\n'
+        'if [ "$1 $2" = "image inspect" ]; then printf \'%s amd64\\n\' "$5"; fi\n',
         encoding="utf-8",
     )
     docker.chmod(0o755)
     monkeypatch.setenv("PATH", f"{tools}{os.pathsep}{os.environ['PATH']}")
     monkeypatch.setenv("TANGLEARK_TEST_LOG", str(log))
 
-    software_module._load_offline_images(archive, tag, (image_archive,))
+    plan = software_module._load_offline_images(
+        (
+            software_module._OfflineImage(
+                image_archive,
+                "app",
+                image,
+                image_id,
+                hashlib.sha256(image_archive.read_bytes()).hexdigest(),
+                image_archive.stat().st_size,
+            ),
+        )
+    )
 
     commands = log.read_text(encoding="utf-8")
     assert f"load --input {image_archive}" in commands
-    assert f"image inspect {image}" in commands
+    assert f"image inspect --format {{{{.Id}}}} {{{{.Architecture}}}} {image_id}" in commands
+    assert plan == {"app": image_id}
+
+
+def test_oci_loader_rejects_a_loaded_id_or_architecture_mismatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    image_archive = tmp_path / "runtime.tar"
+    image_archive.write_bytes(b"local OCI archive")
+    image_id = "sha256:" + "b" * 64
+    image = software_module._OfflineImage(
+        image_archive,
+        "app",
+        "example.invalid/runtime@sha256:" + "a" * 64,
+        image_id,
+        hashlib.sha256(image_archive.read_bytes()).hexdigest(),
+        image_archive.stat().st_size,
+    )
+    monkeypatch.setattr(software_module.shutil, "which", lambda _name: "/usr/bin/docker")
+
+    def run(arguments, **_kwargs):
+        output = "" if "load" in arguments else f"{image_id} arm64\n"
+        return subprocess.CompletedProcess(arguments, 0, stdout=output, stderr="")
+
+    monkeypatch.setattr(software_module.subprocess, "run", run)
+
+    with pytest.raises(SoftwareUpdateError, match="ID or architecture"):
+        software_module._load_offline_images((image,))
 
 
 @pytest.mark.parametrize("current", ["v0.1.2", "v0.2.0"])

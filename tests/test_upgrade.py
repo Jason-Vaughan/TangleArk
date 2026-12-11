@@ -68,6 +68,81 @@ def test_archive_success_uses_full_sha_slot_and_external_configuration(
     assert ["systemctl", "--user", "enable", "--now", "tangleark-software-update.timer"] in commands
 
 
+def test_v2_release_retains_hash_bound_oci_and_reloads_a_pruned_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "software"
+    commit = "5" * 40
+    slot = root / "releases" / commit
+    slot.mkdir(parents=True)
+    (slot / "deploy").mkdir()
+    (slot / "deploy/compose.yaml").write_text(
+        f"services:\n  app:\n    image: example.invalid/app@sha256:{'6' * 64}\n",
+        encoding="utf-8",
+    )
+    archive = tmp_path / "release.tar.gz"
+    archive.write_bytes(b"authenticated release")
+    evidence = tmp_path / "signed-tag.bundle"
+    evidence.write_bytes(b"signed tag")
+    image_archive = tmp_path / "image-1.tar"
+    image_archive.write_bytes(b"oci image")
+    image_id = "sha256:" + "7" * 64
+    manifest = json.dumps(
+        {
+            "schema": "tangleark.offline-update-bundle/2",
+            "tag": "v0.1.2",
+            "architecture": "amd64",
+            "files": [
+                {
+                    "path": "images/image-1.tar",
+                    "role": "image",
+                    "service": "app",
+                    "identity": "example.invalid/app@sha256:" + "6" * 64,
+                    "image_id": image_id,
+                    "sha256": hashlib.sha256(image_archive.read_bytes()).hexdigest(),
+                    "size": image_archive.stat().st_size,
+                }
+            ],
+        },
+        sort_keys=True,
+    ).encode()
+
+    upgrade_impl._store_release_evidence(
+        root,
+        "v0.1.2",
+        commit,
+        archive,
+        evidence,
+        "2026-12-01T00:00:00+00:00",
+        offline_manifest=manifest,
+        offline_image_archives=(image_archive,),
+    )
+
+    record = upgrade_impl._read_release_record(root, str(slot))
+    assert record is not None
+    assert record["schema"] == "tangleark.authenticated-release/2"
+    retained = upgrade_impl._retained_offline_images(root, record)
+    inspections = iter((False, True))
+    monkeypatch.setattr(upgrade_impl, "_inspect_local_image", lambda *_args: next(inspections))
+    commands: list[list[str]] = []
+    monkeypatch.setattr(
+        upgrade_impl, "_run", lambda arguments, *, cwd: commands.append(list(arguments))
+    )
+
+    assert upgrade_impl._ensure_offline_images("docker", retained) == {"app": image_id}
+    assert commands == [
+        [
+            "docker",
+            "load",
+            "--input",
+            str((root / "artifacts" / commit / "offline/images/image-1.tar").resolve()),
+        ]
+    ]
+
+    retained[0].path.write_bytes(b"tampered")
+    assert upgrade_impl._read_release_record(root, str(slot)) is None
+
+
 def test_archive_upgrade_forced_health_failure_restores_previous_release(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -150,6 +225,10 @@ def test_archive_offline_install_failure_restores_prior_slot_without_reinstall(
     (previous / "deploy/.env").write_text("TANGLEARK_PORT=8080\n", encoding="utf-8")
     source = tmp_path / "source/tangleark-v0.1.2"
     (source / "deploy").mkdir(parents=True)
+    image_id = "sha256:" + "9" * 64
+    (source / "deploy/compose.offline.yaml").write_text(
+        f"services:\n  app:\n    image: {image_id}\n", encoding="utf-8"
+    )
     archive = tmp_path / "release.tar.gz"
     with tarfile.open(archive, "w:gz") as bundle:
         bundle.add(source, arcname=source.name)
@@ -158,6 +237,8 @@ def test_archive_offline_install_failure_restores_prior_slot_without_reinstall(
     monkeypatch.setattr(upgrade_impl, "user_systemd_unit", lambda: unit)
     monkeypatch.setattr(upgrade_impl, "_upgrade_tools", lambda: ("docker", "uv", "systemctl"))
     monkeypatch.setattr(upgrade_impl, "_unit_state", lambda *_args: False)
+    monkeypatch.setattr(upgrade_impl, "_inspect_local_image", lambda *_args: True)
+    monkeypatch.setattr(upgrade_impl, "validate_compose_files", lambda *_args, **_kwargs: ())
     monkeypatch.setattr(upgrade_impl, "_install_archive_unit", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(upgrade_impl, "_restore_timer_state", lambda *_args, **_kwargs: None)
     deployments: list[tuple[Path, dict[str, object]]] = []
@@ -169,6 +250,26 @@ def test_archive_offline_install_failure_restores_prior_slot_without_reinstall(
 
     monkeypatch.setattr(upgrade_impl, "_deploy", deploy)
     release_root = tmp_path / "software"
+    image_archive = tmp_path / "image.tar"
+    image_archive.write_bytes(b"oci")
+    manifest = json.dumps(
+        {
+            "schema": "tangleark.offline-update-bundle/2",
+            "tag": "v0.1.2",
+            "architecture": "amd64",
+            "files": [
+                {
+                    "path": "images/image.tar",
+                    "role": "image",
+                    "service": "app",
+                    "identity": "example.invalid/app@sha256:" + "8" * 64,
+                    "image_id": image_id,
+                    "sha256": hashlib.sha256(image_archive.read_bytes()).hexdigest(),
+                    "size": image_archive.stat().st_size,
+                }
+            ],
+        }
+    ).encode()
 
     with pytest.raises(UpgradeError, match="previous release was restored"):
         upgrade_impl.upgrade_archive(
@@ -180,6 +281,9 @@ def test_archive_offline_install_failure_restores_prior_slot_without_reinstall(
             offline=True,
             offline_wheelhouse=tmp_path / "bundle/wheels",
             offline_requirements=tmp_path / "bundle/requirements.lock",
+            offline_manifest=manifest,
+            offline_image_archives=(image_archive,),
+            offline_image_plan={"app": image_id},
             previous_commit="1" * 40,
             previous_installed_at="2026-12-01T00:00:00+00:00",
         )
@@ -221,6 +325,11 @@ def test_interrupted_archive_transaction_recovers_prior_pointer_and_unit(
     old_slot = release_root / "releases" / ("1" * 40)
     bad_slot = release_root / "releases" / ("2" * 40)
     old_slot.mkdir(parents=True)
+    (old_slot / "deploy").mkdir()
+    (old_slot / "deploy/compose.yaml").write_text(
+        f"services:\n  app:\n    image: example.invalid/app@sha256:{'6' * 64}\n",
+        encoding="utf-8",
+    )
     bad_slot.mkdir()
     current = release_root / "current"
     current.symlink_to(bad_slot)
@@ -229,14 +338,42 @@ def test_interrupted_archive_transaction_recovers_prior_pointer_and_unit(
     old_archive = old_artifact / "release.tar.gz"
     old_archive.write_bytes(b"authenticated old release")
     (old_artifact / "signed-tag.bundle").write_bytes(b"signed tag")
+    retained_images = old_artifact / "offline/images"
+    retained_images.mkdir(parents=True)
+    retained_image = retained_images / "image-1.tar"
+    retained_image.write_bytes(b"retained image")
+    image_id = "sha256:" + "7" * 64
+    (old_slot / "deploy/compose.offline.yaml").write_text(
+        f"services:\n  app:\n    image: {image_id}\n", encoding="utf-8"
+    )
+    manifest_bytes = json.dumps(
+        {
+            "schema": "tangleark.offline-update-bundle/2",
+            "tag": "v0.1.1",
+            "architecture": "amd64",
+            "files": [
+                {
+                    "path": "images/image-1.tar",
+                    "role": "image",
+                    "service": "app",
+                    "identity": "example.invalid/app@sha256:" + "6" * 64,
+                    "image_id": image_id,
+                    "sha256": hashlib.sha256(retained_image.read_bytes()).hexdigest(),
+                    "size": retained_image.stat().st_size,
+                }
+            ],
+        }
+    ).encode()
+    (old_artifact / "offline/offline-bundle.manifest.json").write_bytes(manifest_bytes)
     (old_artifact / "release.json").write_text(
         json.dumps(
             {
-                "schema": "tangleark.authenticated-release/1",
+                "schema": "tangleark.authenticated-release/2",
                 "tag": "v0.1.1",
                 "commit": old_slot.name,
                 "archive_sha256": hashlib.sha256(old_archive.read_bytes()).hexdigest(),
                 "installed_at": "2026-12-01T00:00:00+00:00",
+                "offline_manifest_sha256": hashlib.sha256(manifest_bytes).hexdigest(),
             }
         ),
         encoding="utf-8",
@@ -277,14 +414,21 @@ def test_interrupted_archive_transaction_recovers_prior_pointer_and_unit(
         if name != "tangleark-manager.service":
             unit.with_name(name).write_bytes(b"new " + name.encode())
     monkeypatch.setattr(upgrade_impl, "user_systemd_unit", lambda: unit)
+    monkeypatch.setattr(upgrade_impl, "validate_compose_files", lambda *_args, **_kwargs: ())
     (release_root / "rollback-root.json").write_text(
         json.dumps({"previous_root": str(old_slot)}), encoding="utf-8"
     )
-    deployments: list[Path] = []
+    deployments: list[tuple[Path, dict[str, object]]] = []
+    recovered_images: list[tuple[upgrade_impl._RetainedImage, ...]] = []
+    monkeypatch.setattr(
+        upgrade_impl,
+        "_ensure_offline_images",
+        lambda _docker, images: recovered_images.append(images) or {"app": image_id},
+    )
     monkeypatch.setattr(
         upgrade_impl,
         "_deploy",
-        lambda root, _docker, _uv, _systemctl, **_kwargs: deployments.append(root),
+        lambda root, _docker, _uv, _systemctl, **kwargs: deployments.append((root, kwargs)),
     )
     restored_timer: list[tuple[bool, bool]] = []
     monkeypatch.setattr(
@@ -306,7 +450,9 @@ def test_interrupted_archive_transaction_recovers_prior_pointer_and_unit(
     )
     assert unit.with_name("tangleark-software-update.timer").read_bytes() == b"old timer"
     assert restored_timer == [(True, False)]
-    assert deployments == [old_slot]
+    assert deployments[0][0] == old_slot
+    assert deployments[0][1]["offline_image_plan"] == {"app": image_id}
+    assert recovered_images and recovered_images[0][0].path == retained_image
     assert recovered == {
         "version": "v0.1.1",
         "commit": "1" * 40,
@@ -411,25 +557,60 @@ def test_explicit_rollback_reauthenticates_lkg_and_swaps_durable_selection(
     previous_slot = root / "releases" / previous_commit
     current_slot.mkdir(parents=True)
     previous_slot.mkdir()
+    (previous_slot / "deploy").mkdir()
+    (previous_slot / "deploy/compose.yaml").write_text(
+        f"services:\n  app:\n    image: example.invalid/app@sha256:{'8' * 64}\n",
+        encoding="utf-8",
+    )
     (root / "current").symlink_to(current_slot)
+    previous_manifest_sha = ""
+    previous_image_id = "sha256:" + "9" * 64
     for commit, tag in ((current_commit, "v0.2.0"), (previous_commit, "v0.1.2")):
         artifact = root / "artifacts" / commit
         artifact.mkdir(parents=True)
         archive = artifact / "release.tar.gz"
         archive.write_bytes(commit.encode())
         (artifact / "signed-tag.bundle").write_bytes(b"signed tag")
-        (artifact / "release.json").write_text(
-            json.dumps(
+        record = {
+            "schema": "tangleark.authenticated-release/1",
+            "tag": tag,
+            "commit": commit,
+            "archive_sha256": hashlib.sha256(archive.read_bytes()).hexdigest(),
+            "installed_at": "2026-12-01T00:00:00+00:00",
+        }
+        if commit == previous_commit:
+            retained = artifact / "offline/images"
+            retained.mkdir(parents=True)
+            image_archive = retained / "image-1.tar"
+            image_archive.write_bytes(b"rollback image")
+            manifest = json.dumps(
                 {
-                    "schema": "tangleark.authenticated-release/1",
-                    "tag": tag,
-                    "commit": commit,
-                    "archive_sha256": hashlib.sha256(archive.read_bytes()).hexdigest(),
-                    "installed_at": "2026-12-01T00:00:00+00:00",
+                    "schema": "tangleark.offline-update-bundle/2",
+                    "tag": "v0.1.2",
+                    "architecture": "amd64",
+                    "files": [
+                        {
+                            "path": "images/image-1.tar",
+                            "role": "image",
+                            "service": "app",
+                            "identity": "example.invalid/app@sha256:" + "8" * 64,
+                            "image_id": previous_image_id,
+                            "sha256": hashlib.sha256(image_archive.read_bytes()).hexdigest(),
+                            "size": image_archive.stat().st_size,
+                        }
+                    ],
                 }
-            ),
-            encoding="utf-8",
-        )
+            ).encode()
+            (artifact / "offline/offline-bundle.manifest.json").write_bytes(manifest)
+            previous_manifest_sha = hashlib.sha256(manifest).hexdigest()
+            (previous_slot / "deploy/compose.offline.yaml").write_text(
+                f"services:\n  app:\n    image: {previous_image_id}\n", encoding="utf-8"
+            )
+            record.update(
+                schema="tangleark.authenticated-release/2",
+                offline_manifest_sha256=previous_manifest_sha,
+            )
+        (artifact / "release.json").write_text(json.dumps(record), encoding="utf-8")
     (root / "last-known-good.json").write_bytes(
         (root / "artifacts" / previous_commit / "release.json").read_bytes()
     )
@@ -439,16 +620,27 @@ def test_explicit_rollback_reauthenticates_lkg_and_swaps_durable_selection(
     unit.parent.mkdir()
     monkeypatch.setattr(upgrade_impl, "user_systemd_unit", lambda: unit)
     monkeypatch.setattr(upgrade_impl, "_upgrade_tools", lambda: ("docker", "uv", "systemctl"))
-    authenticated: list[str] = []
+    authenticated: list[tuple[str, str | None]] = []
 
     def authenticate(tag, archive, key, trusted, **kwargs):
-        del archive, key, trusted, kwargs
-        authenticated.append(tag)
+        del archive, key, trusted
+        authenticated.append((tag, kwargs.get("offline_manifest_sha256")))
         return previous_commit, "A1B2C3"
 
     monkeypatch.setattr(upgrade_impl, "authenticate_release_archive", authenticate)
     monkeypatch.setattr(upgrade_impl, "_install_archive_unit", lambda *_args, **_kwargs: None)
-    monkeypatch.setattr(upgrade_impl, "_deploy", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(upgrade_impl, "validate_compose_files", lambda *_args, **_kwargs: ())
+    monkeypatch.setattr(
+        upgrade_impl,
+        "_ensure_offline_images",
+        lambda _docker, images: {"app": previous_image_id} if images else {},
+    )
+    deployments: list[dict[str, object]] = []
+    monkeypatch.setattr(
+        upgrade_impl,
+        "_deploy",
+        lambda *_args, **kwargs: deployments.append(kwargs),
+    )
     monkeypatch.setattr(upgrade_impl, "_health_check_release", lambda *_args, **_kwargs: None)
 
     tag, commit, installed_at = upgrade_impl.rollback_archive_release(
@@ -460,7 +652,8 @@ def test_explicit_rollback_reauthenticates_lkg_and_swaps_durable_selection(
         previous_commit,
         "2026-12-01T00:00:00+00:00",
     )
-    assert authenticated == ["v0.1.2"]
+    assert authenticated == [("v0.1.2", previous_manifest_sha)]
+    assert deployments[0]["offline_image_plan"] == {"app": previous_image_id}
     assert (root / "current").resolve() == previous_slot
     next_lkg = json.loads((root / "last-known-good.json").read_text(encoding="utf-8"))
     assert next_lkg["commit"] == current_commit
@@ -475,6 +668,9 @@ def test_offline_deploy_uses_only_bundle_wheelhouse_and_forbids_pull(
     (deploy / "compose.yaml").write_bytes(
         (Path(__file__).parents[1] / "deploy/compose.yaml").read_bytes()
     )
+    (deploy / "compose.offline.yaml").write_bytes(
+        (Path(__file__).parents[1] / "deploy/compose.offline.yaml").read_bytes()
+    )
     env = tmp_path / "deploy.env"
     env.write_text("TANGLEARK_PORT=8080\n", encoding="utf-8")
     wheelhouse = tmp_path / "bundle/wheels"
@@ -486,7 +682,15 @@ def test_offline_deploy_uses_only_bundle_wheelhouse_and_forbids_pull(
         '[project]\nname = "tangleark"\nversion = "0.1.2"\n', encoding="utf-8"
     )
     commands: list[list[str]] = []
+    image_plan = {
+        "kiwix": "sha256:53480067dff613f07b9ee0ced8c663092ed6f612c015f0830936f6aa058b17d7",
+        "caddy": "sha256:5813f7eb9b94fac4970f9f576695fe1ed1d53d41586fd3eaa350caf7c4627d9c",
+    }
     monkeypatch.setattr(upgrade_impl, "_run", lambda arguments, *, cwd: commands.append(arguments))
+    monkeypatch.setattr(upgrade_impl, "_inspect_local_image", lambda *_args: True)
+    monkeypatch.setattr(
+        upgrade_impl, "_output", lambda *_args, **_kwargs: "\n".join(image_plan.values())
+    )
     monkeypatch.setattr(upgrade_impl, "_assert_compose_identity_available", lambda *_a, **_k: None)
     monkeypatch.setattr(upgrade_impl, "_manager_unit_installed", lambda: False)
     monkeypatch.setattr(upgrade_impl.sys, "executable", str(tmp_path / "trusted-python"))
@@ -501,6 +705,7 @@ def test_offline_deploy_uses_only_bundle_wheelhouse_and_forbids_pull(
         install_offline=True,
         offline_wheelhouse=wheelhouse,
         offline_requirements=requirements,
+        offline_image_plan=image_plan,
     )
 
     environment_python = str(root / ".venv/bin/python")
@@ -535,6 +740,9 @@ def test_offline_deploy_uses_only_bundle_wheelhouse_and_forbids_pull(
     assert not any(command[:2] == ["uv", "sync"] for command in commands)
     assert not any(command[-1] == "pull" for command in commands)
     assert commands[-1][-4:] == ["-d", "--wait", "--pull", "never"]
+    override = deploy / "compose.offline.yaml"
+    assert all(str(override) in command for command in commands[-2:])
+    assert not (deploy / ".tangleark-offline-images.json").exists()
 
 
 def test_online_deploy_keeps_locked_sync_and_compose_pull(
@@ -626,7 +834,7 @@ def test_offline_recovery_deploy_never_syncs_or_pulls(
     env = deploy / ".env"
     env.write_text("TANGLEARK_PORT=8080\n", encoding="utf-8")
     observed: list[list[str]] = []
-    monkeypatch.setattr(upgrade_impl, "compose_invocation", lambda _root, prefix: prefix)
+    monkeypatch.setattr(upgrade_impl, "compose_invocation", lambda _root, prefix, **_kwargs: prefix)
     monkeypatch.setattr(
         upgrade_impl, "_assert_compose_identity_available", lambda *_args, **_kwargs: None
     )
@@ -691,7 +899,7 @@ def _tools(monkeypatch, observed: list[tuple[list[str], Path]]) -> None:
     monkeypatch.setattr(upgrade_impl, "_install_target_unit", lambda *_args: None)
     monkeypatch.setattr(upgrade_impl, "_snapshot_unit", lambda _path: None)
     monkeypatch.setattr(upgrade_impl, "user_systemd_unit", lambda: Path("/tmp/unit"))
-    monkeypatch.setattr(upgrade_impl, "compose_invocation", lambda _root, prefix: prefix)
+    monkeypatch.setattr(upgrade_impl, "compose_invocation", lambda _root, prefix, **_kwargs: prefix)
     monkeypatch.setattr(
         upgrade_impl, "_assert_compose_identity_available", lambda *_args, **_kwargs: None
     )
@@ -760,7 +968,7 @@ def test_failed_upgrade_redeploys_previous_exact_commit(tmp_path: Path, monkeypa
     monkeypatch.setattr(upgrade_impl, "_snapshot_unit", lambda _path: None)
     monkeypatch.setattr(upgrade_impl, "user_systemd_unit", lambda: Path("/tmp/unit"))
     monkeypatch.setattr(upgrade_impl, "_restore_unit", lambda *_args: None)
-    monkeypatch.setattr(upgrade_impl, "compose_invocation", lambda _root, prefix: prefix)
+    monkeypatch.setattr(upgrade_impl, "compose_invocation", lambda _root, prefix, **_kwargs: prefix)
     monkeypatch.setattr(
         upgrade_impl, "_assert_compose_identity_available", lambda *_args, **_kwargs: None
     )

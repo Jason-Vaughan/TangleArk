@@ -23,6 +23,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from urllib.request import Request, urlopen
 
+import yaml
+
 from tangleark.setup import (
     SetupError,
     SetupPlan,
@@ -31,11 +33,14 @@ from tangleark.setup import (
     compose_invocation,
     install_manager_service,
     user_systemd_unit,
+    validate_compose_files,
 )
 
 _RELEASE_TAG = re.compile(r"^v\d+\.\d+\.\d+(?:-rc\.\d+)?$")
 _VERSION = re.compile(r"^v(\d+)\.(\d+)\.(\d+)(?:-rc\.(\d+))?$")
 _FULL_SHA = re.compile(r"^[0-9a-f]{40}$")
+_IMAGE_ID = re.compile(r"^sha256:[0-9a-f]{64}$")
+_SERVICE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 _CANONICAL_REPOSITORY = "Jason-Vaughan/TangleArk"
 _CANONICAL_FETCH_URL = "https://github.com/Jason-Vaughan/TangleArk.git"
 _ORIGIN_PATTERNS = (
@@ -103,6 +108,18 @@ class _Transition:
     previous_fingerprint: str
     target_commit: str
     target_fingerprint: str
+
+
+@dataclass(frozen=True)
+class _RetainedImage:
+    """One authenticated OCI archive retained for offline recovery."""
+
+    service: str
+    identity: str
+    image_id: str
+    path: Path
+    sha256: str
+    size: int
 
 
 def authenticate_remote_tag(tag: str, expected_commit: str, trusted: set[str]) -> str:
@@ -249,6 +266,9 @@ def upgrade_archive(
     evidence_bundle: Path | None = None,
     offline_wheelhouse: Path | None = None,
     offline_requirements: Path | None = None,
+    offline_manifest: bytes | None = None,
+    offline_image_archives: tuple[Path, ...] = (),
+    offline_image_plan: dict[str, str] | None = None,
     installed_at: str | None = None,
 ) -> Path:
     """Activate an authenticated immutable SHA slot and restore the prior slot on failure."""
@@ -256,6 +276,20 @@ def upgrade_archive(
     target_installed_at = installed_at or datetime.now(UTC).isoformat()
     if not _RELEASE_TAG.fullmatch(target_tag) or not _FULL_SHA.fullmatch(target_commit):
         raise UpgradeError("authenticated archive identity is invalid")
+    if offline:
+        if (
+            offline_manifest is None
+            or not offline_image_archives
+            or not offline_image_plan
+            or offline_image_plan
+            != {
+                image.service: image.image_id
+                for image in _offline_manifest_images(offline_manifest, tag=target_tag)
+            }
+        ):
+            raise UpgradeError("offline activation evidence is incomplete")
+    elif offline_manifest is not None or offline_image_archives or offline_image_plan is not None:
+        raise UpgradeError("online activation cannot accept offline OCI evidence")
     release_input = (
         release_root if release_root.is_absolute() else Path(os.path.abspath(release_root))
     )
@@ -276,10 +310,10 @@ def upgrade_archive(
         _recover_archive_transaction(
             journal, current, unit_backup, docker, uv, systemctl, expected_initial_root=previous
         )
-    elif unit_backup.exists():
-        shutil.rmtree(unit_backup)
-    if not journal.exists():
-        rollback_anchor.unlink(missing_ok=True)
+    elif (
+        os.path.lexists(unit_backup) or os.path.lexists(rollback_anchor)
+    ) and not _retire_archive_transaction(journal, unit_backup, rollback_anchor):
+        raise UpgradeError("software update retirement cleanup is still pending")
     try:
         if (
             current.is_symlink()
@@ -302,6 +336,12 @@ def upgrade_archive(
     unit_presence = _snapshot_unit_set(unit_path, unit_backup)
     previous_current = os.readlink(current) if current.is_symlink() else None
     previous_record = _read_release_record(release_base, previous_current)
+    previous_images = (
+        _retained_offline_images(release_base, previous_record)
+        if previous_record is not None
+        and previous_record["schema"] == "tangleark.authenticated-release/2"
+        else ()
+    )
     if previous_record is not None:
         previous_version = previous_record["tag"]
         previous_commit = previous_record["commit"]
@@ -350,6 +390,13 @@ def upgrade_archive(
             previous_commit=previous_commit,
             previous_installed_at=previous_installed_at,
         )
+        if offline_image_plan is not None:
+            _validate_offline_compose_plan(destination, offline_image_plan)
+            if any(
+                not _inspect_local_image(docker, image_id)
+                for image_id in offline_image_plan.values()
+            ):
+                raise UpgradeError("authenticated offline target image is missing")
         _replace_symlink(current, destination)
         _write_journal(
             journal,
@@ -381,6 +428,7 @@ def upgrade_archive(
             install_offline=offline,
             offline_wheelhouse=offline_wheelhouse,
             offline_requirements=offline_requirements,
+            offline_image_plan=offline_image_plan,
             allowed_roots={destination, previous},
         )
         _health_check_release(destination, target_tag, target_commit, env_path=config_path)
@@ -408,18 +456,22 @@ def upgrade_archive(
             archive,
             evidence_bundle,
             target_installed_at,
+            offline_manifest=offline_manifest,
+            offline_image_archives=offline_image_archives,
         )
         if previous_record is not None:
             _write_regular(
                 release_base / "last-known-good.json",
                 (json.dumps(previous_record, sort_keys=True) + "\n").encode(),
             )
-        journal.unlink()
-        shutil.rmtree(unit_backup, ignore_errors=True)
-        rollback_anchor.unlink(missing_ok=True)
-        _fsync_directory(release_base)
+        _remove_release_stage(temporary, slots)
+        _fsync_directory(slots)
+        _retire_archive_transaction(journal, unit_backup, rollback_anchor)
     except (UpgradeError, SetupError, OSError) as error:
         try:
+            previous_plan = _ensure_offline_images(docker, previous_images)
+            if previous_plan:
+                _validate_offline_compose_plan(previous, previous_plan)
             _restore_unit_set(unit_path, unit_backup, unit_presence)
             _restore_current(current, previous_current)
             _deploy(
@@ -429,6 +481,7 @@ def upgrade_archive(
                 systemctl,
                 env_path=config_path,
                 allow_pull=False,
+                offline_image_plan=previous_plan or None,
                 allowed_roots={previous, destination},
             )
             _restore_timer_state(
@@ -440,10 +493,14 @@ def upgrade_archive(
             )
             if destination.exists():
                 shutil.rmtree(destination)
-            journal.unlink(missing_ok=True)
-            shutil.rmtree(unit_backup, ignore_errors=True)
-            rollback_anchor.unlink(missing_ok=True)
-            _fsync_directory(release_base)
+            _remove_release_stage(temporary, slots)
+            _fsync_directory(slots)
+            artifacts = release_base / "artifacts"
+            target_artifact = artifacts / target_commit
+            if os.path.lexists(target_artifact):
+                _remove_published_artifact(target_artifact, artifacts, target_commit)
+                _fsync_directory(artifacts)
+            _retire_archive_transaction(journal, unit_backup, rollback_anchor)
         except (UpgradeError, SetupError, OSError) as rollback_error:
             raise UpgradeError(
                 f"archive upgrade failed ({error}); rollback also failed ({rollback_error})"
@@ -462,6 +519,41 @@ def _write_journal(path: Path, **record: object) -> None:
         (json.dumps({"schema": 1, **record}, sort_keys=True) + "\n").encode(),
         mode=0o600,
     )
+
+
+def _retire_archive_transaction(journal: Path, unit_backup: Path, rollback_anchor: Path) -> bool:
+    """Durably retire the journal before removing recovery prerequisites."""
+    root = journal.parent
+    if unit_backup.parent != root or rollback_anchor.parent != root:
+        raise UpgradeError("software update recovery paths are unsafe")
+    journal.unlink(missing_ok=True)
+    _fsync_directory(root)
+    try:
+        if os.path.lexists(unit_backup):
+            info = unit_backup.lstat()
+            if not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode):
+                raise UpgradeError("software update unit backup path is unsafe")
+            shutil.rmtree(unit_backup)
+        rollback_anchor.unlink(missing_ok=True)
+        _fsync_directory(root)
+    except (OSError, UpgradeError):
+        # The journal retirement is already durable. Cleanup is retryable and
+        # must not reverse or misreport the committed transaction outcome.
+        return False
+    return True
+
+
+def _remove_release_stage(stage: Path, slots: Path) -> None:
+    """Remove only this transaction's private release stage before journal retirement."""
+    if stage.parent != slots or not stage.name.startswith(".staged-"):
+        raise UpgradeError("refusing unsafe release staging cleanup")
+    try:
+        info = stage.lstat()
+    except FileNotFoundError:
+        return
+    if not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode):
+        raise UpgradeError("release staging path is unsafe")
+    shutil.rmtree(stage)
 
 
 def _replace_symlink(current: Path, target: Path) -> None:
@@ -640,6 +732,16 @@ def _recover_archive_transaction(
                 raise ValueError
     except (KeyError, TypeError, ValueError, json.JSONDecodeError) as error:
         raise UpgradeError("software update journal is invalid; refusing activation") from error
+    previous_images = (
+        _retained_offline_images(journal.parent, durable)
+        if previous_current is not None
+        and durable is not None
+        and durable["schema"] == "tangleark.authenticated-release/2"
+        else ()
+    )
+    previous_plan = _ensure_offline_images(docker, previous_images)
+    if previous_plan:
+        _validate_offline_compose_plan(previous, previous_plan)
     _restore_unit_set(user_systemd_unit(), unit_backup, unit_presence)
     _restore_current(current, previous_current)
     _deploy(
@@ -649,6 +751,7 @@ def _recover_archive_transaction(
         systemctl,
         env_path=journal.parent / "config" / "deploy.env",
         allow_pull=False,
+        offline_image_plan=previous_plan or None,
         allowed_roots={previous, target},
     )
     _restore_timer_state(
@@ -658,17 +761,22 @@ def _recover_archive_transaction(
         unit_present=unit_presence["tangleark-software-update.timer"],
         cwd=previous,
     )
+    slots = journal.parent / "releases"
     if target.exists() and (previous_current is None or target != Path(previous_current)):
         shutil.rmtree(target)
-    slots = journal.parent / "releases"
+    target_artifact = journal.parent / "artifacts" / target.name
+    if os.path.lexists(target_artifact):
+        info = target_artifact.lstat()
+        if not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode):
+            raise UpgradeError("interrupted target evidence path is unsafe")
+        shutil.rmtree(target_artifact)
+        _fsync_directory(target_artifact.parent)
     if slots.is_dir():
         for staged in slots.glob(".staged-*"):
             if staged.is_dir() and not staged.is_symlink():
                 shutil.rmtree(staged)
-    journal.unlink()
-    shutil.rmtree(unit_backup)
-    (journal.parent / "rollback-root.json").unlink()
-    _fsync_directory(journal.parent)
+    _fsync_directory(slots)
+    _retire_archive_transaction(journal, unit_backup, journal.parent / "rollback-root.json")
     return {
         "version": previous_version,
         "commit": previous_commit,
@@ -733,6 +841,12 @@ def recover_archive_upgrade(
     root = release_input.resolve()
     journal = root / "transaction.json"
     if not journal.exists():
+        unit_backup = root / "unit-backup"
+        rollback_anchor = root / "rollback-root.json"
+        if (
+            os.path.lexists(unit_backup) or os.path.lexists(rollback_anchor)
+        ) and not _retire_archive_transaction(journal, unit_backup, rollback_anchor):
+            raise UpgradeError("software update retirement cleanup is still pending")
         return None
     docker, uv, systemctl = _upgrade_tools()
     return _recover_archive_transaction(
@@ -768,19 +882,34 @@ def _read_release_record(root: Path, current_target: str | None) -> dict[str, st
         archive_digest = _file_sha256(archive_path)
     except (OSError, UpgradeError, json.JSONDecodeError):
         return None
+    if not isinstance(value, dict):
+        return None
+    schema = value.get("schema")
+    fields = {"schema", "tag", "commit", "archive_sha256", "installed_at"}
+    if schema == "tangleark.authenticated-release/2":
+        fields.add("offline_manifest_sha256")
     if (
-        not isinstance(value, dict)
-        or set(value) != {"schema", "tag", "commit", "archive_sha256", "installed_at"}
-        or value.get("schema") != "tangleark.authenticated-release/1"
+        set(value) != fields
+        or schema not in {"tangleark.authenticated-release/1", "tangleark.authenticated-release/2"}
         or value.get("commit") != target.name
         or not _RELEASE_TAG.fullmatch(str(value.get("tag", "")))
         or not re.fullmatch(r"[0-9a-f]{64}", str(value.get("archive_sha256", "")))
         or not isinstance(value.get("installed_at"), str)
         or not value["installed_at"]
         or value.get("archive_sha256") != archive_digest
+        or (
+            schema == "tangleark.authenticated-release/2"
+            and not re.fullmatch(r"[0-9a-f]{64}", str(value.get("offline_manifest_sha256", "")))
+        )
     ):
         return None
-    return {key: str(value[key]) for key in value}
+    record = {key: str(value[key]) for key in value}
+    if schema == "tangleark.authenticated-release/2":
+        try:
+            _retained_offline_images(root, record)
+        except UpgradeError:
+            return None
+    return record
 
 
 def _store_release_evidence(
@@ -790,32 +919,300 @@ def _store_release_evidence(
     archive: Path,
     evidence_bundle: Path | None,
     installed_at: str,
+    *,
+    offline_manifest: bytes | None = None,
+    offline_image_archives: tuple[Path, ...] = (),
 ) -> None:
     if evidence_bundle is None or not evidence_bundle.is_file():
         raise UpgradeError("authenticated release tag evidence was not retained")
-    artifact = root / "artifacts" / commit
-    artifact.mkdir(parents=True, exist_ok=True, mode=0o700)
-    archive_copy = artifact / "release.tar.gz"
-    bundle_copy = artifact / "signed-tag.bundle"
-    shutil.copyfile(archive, archive_copy)
-    shutil.copyfile(evidence_bundle, bundle_copy)
-    _write_regular(
-        artifact / "release.json",
-        (
-            json.dumps(
-                {
-                    "schema": "tangleark.authenticated-release/1",
-                    "tag": tag,
-                    "commit": commit,
-                    "archive_sha256": _file_sha256(archive_copy),
-                    "installed_at": installed_at,
-                },
-                sort_keys=True,
+    artifacts = root / "artifacts"
+    artifacts.mkdir(parents=True, exist_ok=True, mode=0o700)
+    _fsync_directory(root)
+    artifact = artifacts / commit
+    if os.path.lexists(artifact):
+        raise UpgradeError("authenticated release evidence already exists")
+    _clean_artifact_stages(artifacts, commit)
+    staging = Path(tempfile.mkdtemp(prefix=f".staged-{commit}-", dir=artifacts))
+    os.chmod(staging, 0o700)
+    _fsync_directory(artifacts)
+    renamed = False
+    published = False
+    try:
+        archive_digest, _archive_size = _durable_copy_regular(archive, staging / "release.tar.gz")
+        _durable_copy_regular(evidence_bundle, staging / "signed-tag.bundle")
+        record: dict[str, str] = {
+            "schema": "tangleark.authenticated-release/1",
+            "tag": tag,
+            "commit": commit,
+            "archive_sha256": archive_digest,
+            "installed_at": installed_at,
+        }
+        if offline_manifest is not None:
+            retained = staging / "offline"
+            retained.mkdir(mode=0o700)
+            manifest_path = retained / "offline-bundle.manifest.json"
+            _write_regular(manifest_path, offline_manifest)
+            entries = _offline_manifest_images(offline_manifest, tag=tag)
+            supplied = {path.name: path for path in offline_image_archives}
+            expected = {entry.path.name for entry in entries}
+            if set(supplied) != expected or len(supplied) != len(offline_image_archives):
+                raise UpgradeError("offline OCI evidence set changed before retention")
+            images = retained / "images"
+            images.mkdir(mode=0o700)
+            for entry in entries:
+                copied_digest, copied_size = _durable_copy_regular(
+                    supplied[entry.path.name],
+                    images / entry.path.name,
+                    expected_size=entry.size,
+                    expected_sha256=entry.sha256,
+                )
+                if copied_size != entry.size or copied_digest != entry.sha256:
+                    raise UpgradeError("offline OCI evidence changed before retention")
+            _fsync_directory(images)
+            _fsync_directory(retained)
+            record = {
+                **record,
+                "schema": "tangleark.authenticated-release/2",
+                "offline_manifest_sha256": hashlib.sha256(offline_manifest).hexdigest(),
+            }
+        elif offline_image_archives:
+            raise UpgradeError("offline OCI archives require an authenticated manifest")
+        # The record is the commit marker and must be persisted only after all
+        # evidence bytes and nested directory entries are durable.
+        _write_regular(
+            staging / "release.json",
+            (json.dumps(record, sort_keys=True) + "\n").encode(),
+        )
+        _fsync_directory(staging)
+        os.rename(staging, artifact)
+        renamed = True
+        _fsync_directory(artifacts)
+        published = True
+    finally:
+        if not published:
+            if renamed:
+                _remove_published_artifact(artifact, artifacts, commit)
+            else:
+                _remove_artifact_stage(staging, artifacts, commit)
+            _fsync_directory(artifacts)
+
+
+def _durable_copy_regular(
+    source: Path,
+    destination: Path,
+    *,
+    expected_size: int | None = None,
+    expected_sha256: str | None = None,
+) -> tuple[str, int]:
+    """Boundedly copy and fsync a nofollow regular evidence file."""
+    source_descriptor: int | None = None
+    destination_descriptor: int | None = None
+    try:
+        source_descriptor = os.open(source, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        source_info = os.fstat(source_descriptor)
+        limit = source_info.st_size if expected_size is None else expected_size
+        if not stat.S_ISREG(source_info.st_mode) or limit < 1 or source_info.st_size != limit:
+            raise UpgradeError("authenticated release evidence source changed")
+        destination_descriptor = os.open(
+            destination,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+            0o600,
+        )
+        os.fchmod(destination_descriptor, 0o600)
+        digest = hashlib.sha256()
+        copied = 0
+        while chunk := os.read(source_descriptor, min(1024 * 1024, limit + 1 - copied)):
+            copied += len(chunk)
+            if copied > limit:
+                raise UpgradeError("authenticated release evidence source changed")
+            digest.update(chunk)
+            view = memoryview(chunk)
+            written = 0
+            while written < len(view):
+                count = os.write(destination_descriptor, view[written:])
+                if count <= 0:
+                    raise OSError("durable evidence write did not complete")
+                written += count
+        value = digest.hexdigest()
+        if copied != limit or (expected_sha256 is not None and value != expected_sha256):
+            raise UpgradeError("authenticated release evidence source changed")
+        os.fsync(destination_descriptor)
+        return value, copied
+    except OSError as error:
+        raise UpgradeError("authenticated release evidence could not be copied safely") from error
+    finally:
+        if source_descriptor is not None:
+            os.close(source_descriptor)
+        if destination_descriptor is not None:
+            os.close(destination_descriptor)
+
+
+def _clean_artifact_stages(artifacts: Path, commit: str) -> None:
+    prefix = f".staged-{commit}-"
+    changed = False
+    for candidate in artifacts.iterdir():
+        if candidate.name.startswith(prefix):
+            _remove_artifact_stage(candidate, artifacts, commit)
+            changed = True
+    if changed:
+        _fsync_directory(artifacts)
+
+
+def _remove_artifact_stage(stage: Path, artifacts: Path, commit: str) -> None:
+    if stage.parent != artifacts or not stage.name.startswith(f".staged-{commit}-"):
+        raise UpgradeError("refusing unsafe authenticated evidence staging cleanup")
+    try:
+        info = stage.lstat()
+    except FileNotFoundError:
+        return
+    if stat.S_ISDIR(info.st_mode) and not stat.S_ISLNK(info.st_mode):
+        shutil.rmtree(stage)
+    else:
+        stage.unlink()
+
+
+def _remove_published_artifact(artifact: Path, artifacts: Path, commit: str) -> None:
+    """Remove only the exact final evidence entry without following a replacement symlink."""
+    if artifact.parent != artifacts or artifact.name != commit or not _FULL_SHA.fullmatch(commit):
+        raise UpgradeError("refusing unsafe authenticated evidence cleanup")
+    try:
+        info = artifact.lstat()
+    except FileNotFoundError:
+        return
+    if stat.S_ISDIR(info.st_mode) and not stat.S_ISLNK(info.st_mode):
+        shutil.rmtree(artifact)
+    else:
+        artifact.unlink()
+
+
+def _offline_manifest_images(
+    manifest_bytes: bytes, root: Path | None = None, *, tag: str | None = None
+) -> tuple[_RetainedImage, ...]:
+    try:
+        manifest = json.loads(manifest_bytes)
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise UpgradeError("retained offline manifest is invalid") from error
+    if (
+        not isinstance(manifest, dict)
+        or set(manifest) != {"schema", "tag", "architecture", "files"}
+        or manifest.get("schema") != "tangleark.offline-update-bundle/2"
+        or not _RELEASE_TAG.fullmatch(str(manifest.get("tag", "")))
+        or (tag is not None and manifest.get("tag") != tag)
+        or manifest.get("architecture") != "amd64"
+        or not isinstance(manifest.get("files"), list)
+    ):
+        raise UpgradeError("retained offline manifest is invalid")
+    images: list[_RetainedImage] = []
+    services: set[str] = set()
+    names: set[str] = set()
+    for value in manifest["files"]:
+        if not isinstance(value, dict) or value.get("role") != "image":
+            continue
+        path = value.get("path")
+        service = value.get("service")
+        identity = value.get("identity")
+        image_id = value.get("image_id")
+        digest = value.get("sha256")
+        size = value.get("size")
+        if (
+            set(value) != {"path", "role", "service", "identity", "image_id", "sha256", "size"}
+            or value.get("role") != "image"
+            or not isinstance(path, str)
+            or not re.fullmatch(r"images/[A-Za-z0-9._+-]+\.tar", path)
+            or not isinstance(service, str)
+            or not _SERVICE_NAME.fullmatch(service)
+            or not isinstance(identity, str)
+            or not re.fullmatch(r"[^\s@]+@sha256:[0-9a-f]{64}", identity)
+            or not isinstance(image_id, str)
+            or not _IMAGE_ID.fullmatch(image_id)
+            or not isinstance(digest, str)
+            or not re.fullmatch(r"[0-9a-f]{64}", digest)
+            or not isinstance(size, int)
+            or size < 1
+            or service in services
+            or path in names
+        ):
+            raise UpgradeError("retained offline image metadata is invalid")
+        services.add(service)
+        names.add(path)
+        images.append(
+            _RetainedImage(
+                service,
+                identity,
+                image_id,
+                (root / path if root is not None else Path(path)),
+                digest,
+                size,
             )
-            + "\n"
-        ).encode(),
-    )
-    _fsync_directory(artifact)
+        )
+    if not images:
+        raise UpgradeError("retained offline manifest has no OCI images")
+    return tuple(sorted(images, key=lambda image: image.service))
+
+
+def _retained_offline_images(root: Path, record: dict[str, str]) -> tuple[_RetainedImage, ...]:
+    artifact = root / "artifacts" / record["commit"] / "offline"
+    manifest_path = artifact / "offline-bundle.manifest.json"
+    manifest_bytes = _read_regular(manifest_path, "retained offline manifest")
+    if hashlib.sha256(manifest_bytes).hexdigest() != record.get("offline_manifest_sha256"):
+        raise UpgradeError("retained offline manifest authentication changed")
+    images = _offline_manifest_images(manifest_bytes, artifact, tag=record["tag"])
+    expected = {
+        "offline-bundle.manifest.json",
+        *(image.path.relative_to(artifact).as_posix() for image in images),
+    }
+    actual: set[str] = set()
+    for path in artifact.rglob("*"):
+        if path.is_symlink():
+            raise UpgradeError("retained offline OCI evidence path is unsafe")
+        if path.is_file():
+            actual.add(path.relative_to(artifact).as_posix())
+        elif not path.is_dir():
+            raise UpgradeError("retained offline OCI evidence path is unsafe")
+    if actual != expected:
+        raise UpgradeError("retained offline OCI evidence is incomplete or contains extras")
+    for image in images:
+        if (
+            image.path.is_symlink()
+            or not image.path.is_file()
+            or image.path.stat().st_size != image.size
+            or _file_sha256(image.path) != image.sha256
+        ):
+            raise UpgradeError("retained offline OCI evidence changed")
+    slot_images = _signed_compose_images(root / "releases" / record["commit"])
+    if {image.service: image.identity for image in images} != slot_images:
+        raise UpgradeError("retained offline OCI mapping changed from the signed release")
+    return images
+
+
+def _signed_compose_images(slot: Path) -> dict[str, str]:
+    """Read the immutable release's exact service-to-digest image mapping."""
+    try:
+        compose = yaml.safe_load(
+            _read_regular(slot / "deploy" / "compose.yaml", "deploy/compose.yaml")
+        )
+        services = compose["services"]
+    except (KeyError, TypeError, yaml.YAMLError) as error:
+        raise UpgradeError("signed release Compose image mapping is invalid") from error
+    if not isinstance(compose, dict) or not isinstance(services, dict):
+        raise UpgradeError("signed release Compose image mapping is invalid")
+    images: dict[str, str] = {}
+    for service, definition in services.items():
+        if not isinstance(service, str) or not _SERVICE_NAME.fullmatch(service):
+            raise UpgradeError("signed release Compose service name is invalid")
+        if not isinstance(definition, dict):
+            raise UpgradeError("signed release Compose service is invalid")
+        identity = definition.get("image")
+        if identity is None:
+            continue
+        if not isinstance(identity, str) or not re.fullmatch(
+            r"[^\s@]+@sha256:[0-9a-f]{64}", identity
+        ):
+            raise UpgradeError("signed release Compose image identity is invalid")
+        images[service] = identity
+    if not images:
+        raise UpgradeError("signed release Compose has no digest-pinned images")
+    return images
 
 
 def rollback_archive_release(
@@ -826,13 +1223,13 @@ def rollback_archive_release(
     """Authenticate and activate the durable last-known-good release."""
     root = release_root.resolve()
     record = json.loads(_read_regular(root / "last-known-good.json", "last-known-good release"))
-    if not isinstance(record, dict) or set(record) != {
-        "schema",
-        "tag",
-        "commit",
-        "archive_sha256",
-        "installed_at",
-    }:
+    if not isinstance(record, dict):
+        raise UpgradeError("last-known-good release record is invalid")
+    schema = record.get("schema")
+    fields = {"schema", "tag", "commit", "archive_sha256", "installed_at"}
+    if schema == "tangleark.authenticated-release/2":
+        fields.add("offline_manifest_sha256")
+    if set(record) != fields:
         raise UpgradeError("last-known-good release record is invalid")
     tag, commit, installed_at = (
         record.get("tag"),
@@ -840,7 +1237,7 @@ def rollback_archive_release(
         record.get("installed_at"),
     )
     if (
-        record.get("schema") != "tangleark.authenticated-release/1"
+        schema not in {"tangleark.authenticated-release/1", "tangleark.authenticated-release/2"}
         or not isinstance(tag, str)
         or not isinstance(commit, str)
         or not isinstance(installed_at, str)
@@ -865,6 +1262,11 @@ def rollback_archive_release(
         trust_key,
         trusted_fingerprints,
         source=str(bundle),
+        offline_manifest_sha256=(
+            str(record["offline_manifest_sha256"])
+            if schema == "tangleark.authenticated-release/2"
+            else None
+        ),
     )
     if authenticated != commit:
         raise UpgradeError("last-known-good release authentication changed")
@@ -880,6 +1282,22 @@ def rollback_archive_release(
     if unit_backup.exists():
         shutil.rmtree(unit_backup)
     unit_presence = _snapshot_unit_set(unit_path, unit_backup)
+    target_images = (
+        _retained_offline_images(root, {key: str(value) for key, value in record.items()})
+        if schema == "tangleark.authenticated-release/2"
+        else ()
+    )
+    target_plan = _ensure_offline_images(docker, target_images)
+    old_images = (
+        _retained_offline_images(root, old_record)
+        if old_record["schema"] == "tangleark.authenticated-release/2"
+        else ()
+    )
+    old_plan = _ensure_offline_images(docker, old_images)
+    if target_plan:
+        _validate_offline_compose_plan(target, target_plan)
+    if old_plan:
+        _validate_offline_compose_plan(Path(old_target), old_plan)
     try:
         _replace_symlink(current, target)
         _install_archive_unit(
@@ -892,10 +1310,12 @@ def rollback_archive_release(
             systemctl,
             env_path=config_path,
             allow_pull=False,
+            offline_image_plan=target_plan or None,
             allowed_roots={target, Path(old_target)},
         )
         _health_check_release(target, tag, commit, env_path=config_path)
     except (OSError, SetupError, UpgradeError) as error:
+        # The old image plan was verified before changing the durable selection.
         _restore_current(current, old_target)
         _restore_unit_set(unit_path, unit_backup, unit_presence)
         _deploy(
@@ -905,6 +1325,7 @@ def rollback_archive_release(
             systemctl,
             env_path=config_path,
             allow_pull=False,
+            offline_image_plan=old_plan or None,
             allowed_roots={Path(old_target), target},
         )
         shutil.rmtree(unit_backup, ignore_errors=True)
@@ -1404,6 +1825,68 @@ def _target_installer(root: Path) -> Callable[..., Path]:
     return installer
 
 
+def _inspect_local_image(docker: str, image_id: str) -> bool:
+    try:
+        result = subprocess.run(
+            [docker, "image", "inspect", "--format", "{{.Id}} {{.Architecture}}", image_id],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise UpgradeError("could not inspect an offline OCI image") from error
+    if result.returncode != 0:
+        return False
+    if result.stdout.strip() != f"{image_id} amd64":
+        raise UpgradeError("offline OCI image ID or architecture changed")
+    return True
+
+
+def _ensure_offline_images(docker: str, images: tuple[_RetainedImage, ...]) -> dict[str, str]:
+    plan: dict[str, str] = {}
+    for image in images:
+        if not _inspect_local_image(docker, image.image_id):
+            _run([docker, "load", "--input", str(image.path.resolve())], cwd=image.path.parent)
+            if not _inspect_local_image(docker, image.image_id):
+                raise UpgradeError("retained OCI archive did not restore its signed image ID")
+        plan[image.service] = image.image_id
+    return plan
+
+
+def _validate_offline_compose_plan(root: Path, plan: dict[str, str] | None) -> None:
+    if plan is None:
+        return
+    if (
+        not plan
+        or any(not _SERVICE_NAME.fullmatch(service) for service in plan)
+        or any(not _IMAGE_ID.fullmatch(image_id) for image_id in plan.values())
+    ):
+        raise UpgradeError("offline Compose image plan is invalid")
+    try:
+        validate_compose_files(root, offline_amd64=True)
+        compose = yaml.safe_load(
+            _read_regular(root / "deploy" / "compose.offline.yaml", "offline Compose override")
+        )
+    except (SetupError, yaml.YAMLError) as error:
+        raise UpgradeError("offline Compose services are invalid") from error
+    services = compose.get("services") if isinstance(compose, dict) else None
+    configured = (
+        {
+            str(service): str(value["image"])
+            for service, value in services.items()
+            if isinstance(service, str)
+            and isinstance(value, dict)
+            and isinstance(value.get("image"), str)
+            and set(value) == {"image"}
+        }
+        if isinstance(services, dict)
+        else {}
+    )
+    if configured != plan or len(configured) != len(services or {}):
+        raise UpgradeError("offline Compose override does not match authenticated image IDs")
+
+
 def _env_path(root: Path, env: dict[str, str], key: str, default: Path) -> Path:
     raw = env.get(key, "")
     if not raw:
@@ -1455,21 +1938,33 @@ def _deploy(
     install_offline: bool = False,
     offline_wheelhouse: Path | None = None,
     offline_requirements: Path | None = None,
+    offline_image_plan: dict[str, str] | None = None,
     allowed_roots: set[Path] | None = None,
 ) -> None:
     deploy = root / "deploy"
     try:
         selected_env = env_path or deploy / ".env"
         prefix = _compose_command(selected_env, docker)
+        _validate_offline_compose_plan(root, offline_image_plan)
         compose = (
-            compose_invocation(root, prefix, env_path=selected_env)
+            compose_invocation(
+                root,
+                prefix,
+                env_path=selected_env,
+                offline_amd64=offline_image_plan is not None,
+            )
             if env_path is not None
-            else compose_invocation(root, prefix)
+            else compose_invocation(root, prefix, offline_amd64=offline_image_plan is not None)
         )
         allowed_configs = {
             candidate.resolve() / "deploy" / "compose.yaml"
             for candidate in (allowed_roots or {root})
         }
+        if offline_image_plan is not None:
+            allowed_configs.update(
+                candidate.resolve() / "deploy" / "compose.offline.yaml"
+                for candidate in (allowed_roots or {root})
+            )
         _assert_compose_identity_available(
             root,
             prefix,
@@ -1591,6 +2086,15 @@ def _deploy(
             cwd=root,
         )
     _run([*compose, "config", "--quiet"], cwd=deploy)
+    if offline_image_plan is not None:
+        for image_id in offline_image_plan.values():
+            if not _inspect_local_image(docker, image_id):
+                raise UpgradeError("offline Compose image is missing")
+        configured = sorted(
+            filter(None, _output([*compose, "config", "--images"], cwd=deploy).splitlines())
+        )
+        if configured != sorted(offline_image_plan.values()):
+            raise UpgradeError("offline Compose did not resolve the exact authenticated image IDs")
     if allow_pull:
         _run([*compose, "pull"], cwd=deploy)
     _run([*compose, "up", "-d", "--wait", "--pull", "never"], cwd=deploy)

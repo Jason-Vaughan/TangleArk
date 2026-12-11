@@ -25,6 +25,9 @@ def _extracted_release_tree(tmp_path: Path) -> tuple[Path, Path]:
     reviewed = (Path(__file__).parents[1] / "deploy" / "compose.yaml").read_bytes()
     assert hashlib.sha256(reviewed).hexdigest() == setup_impl._RELEASE_COMPOSE_SHA256
     (deploy / "compose.yaml").write_bytes(reviewed)
+    offline = (Path(__file__).parents[1] / "deploy" / "compose.offline.yaml").read_bytes()
+    assert hashlib.sha256(offline).hexdigest() == setup_impl._RELEASE_OFFLINE_COMPOSE_SHA256
+    (deploy / "compose.offline.yaml").write_bytes(offline)
     (deploy / ".env").write_text("TANGLEARK_PORT=8080\n", encoding="utf-8")
     return root, deploy
 
@@ -611,6 +614,34 @@ def test_compose_prefix_cannot_inject_another_file(tmp_path: Path) -> None:
             setup_impl.compose_invocation(tmp_path, injected)
 
 
+def test_offline_compose_override_must_be_tracked_and_clean(tmp_path: Path) -> None:
+    deploy = tmp_path / "deploy"
+    deploy.mkdir()
+    (deploy / ".env").write_text("TANGLEARK_COMPOSE_PROJECT=tangleark\n", encoding="utf-8")
+    (deploy / "compose.yaml").write_bytes(
+        (Path(__file__).parents[1] / "deploy/compose.yaml").read_bytes()
+    )
+    (deploy / "compose.offline.yaml").write_bytes(
+        (Path(__file__).parents[1] / "deploy/compose.offline.yaml").read_bytes()
+    )
+    subprocess.run(["git", "init", "--initial-branch=main"], cwd=tmp_path, check=True)
+    subprocess.run(
+        ["git", "config", "user.email", "test@example.invalid"], cwd=tmp_path, check=True
+    )
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=tmp_path, check=True)
+    subprocess.run(
+        ["git", "add", "deploy/compose.yaml", "deploy/compose.offline.yaml"],
+        cwd=tmp_path,
+        check=True,
+    )
+    subprocess.run(["git", "commit", "-m", "seed"], cwd=tmp_path, check=True)
+
+    setup_impl.compose_invocation(tmp_path, ("docker", "compose"), offline_amd64=True)
+    (deploy / "compose.offline.yaml").write_bytes(b"services: {}\n")
+    with pytest.raises(SetupError, match="tracked Compose"):
+        setup_impl.compose_invocation(tmp_path, ("docker", "compose"), offline_amd64=True)
+
+
 def test_durable_compose_identity_isolates_installations_and_rejects_collision(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -654,6 +685,44 @@ def test_durable_compose_identity_isolates_installations_and_rejects_collision(
             roots[1] / "deploy/compose.yaml",
         },
     )
+    inventory = json.dumps(
+        [
+            {
+                "Name": identities[0],
+                "ConfigFiles": ",".join(
+                    (
+                        str((roots[0] / "deploy/compose.yaml").resolve()),
+                        str((roots[0] / "deploy/compose.offline.yaml").resolve()),
+                    )
+                ),
+            }
+        ]
+    )
+    exact_paths = {
+        root / "deploy" / name
+        for root in roots
+        for name in ("compose.yaml", "compose.offline.yaml")
+    }
+    setup_impl._assert_compose_identity_available(
+        roots[1], ("docker", "compose"), allowed_config_paths=exact_paths
+    )
+    inventory = json.dumps(
+        [
+            {
+                "Name": identities[0],
+                "ConfigFiles": ",".join(
+                    (
+                        str((roots[0] / "deploy/compose.yaml").resolve()),
+                        str((roots[1] / "deploy/compose.offline.yaml").resolve()),
+                    )
+                ),
+            }
+        ]
+    )
+    with pytest.raises(SetupError, match="belongs to another installation"):
+        setup_impl._assert_compose_identity_available(
+            roots[1], ("docker", "compose"), allowed_config_paths=exact_paths
+        )
     with pytest.raises(SetupError, match="belongs to another installation"):
         setup_impl._assert_compose_identity_available(roots[1], ("docker", "compose"))
 
@@ -703,6 +772,20 @@ def test_extracted_release_uses_exact_digest_and_explicit_compose_paths(tmp_path
     )
     with pytest.raises(SetupError, match="Compose command"):
         setup_impl.compose_invocation(root, ("docker", "compose", "--file", "hostile.yml"))
+
+
+def test_offline_compose_invocation_uses_only_reviewed_tracked_override(tmp_path: Path) -> None:
+    root, deploy = _extracted_release_tree(tmp_path)
+
+    command = setup_impl.compose_invocation(root, ("docker", "compose"), offline_amd64=True)
+
+    assert command[command.index("--file") + 1] == str((deploy / "compose.yaml").resolve())
+    assert command[command.index("--file", command.index("--file") + 1) + 1] == str(
+        (deploy / "compose.offline.yaml").resolve()
+    )
+    (deploy / "compose.offline.yaml").write_bytes(b"services: {}\n")
+    with pytest.raises(SetupError, match=r"compose\.offline\.yaml does not match"):
+        setup_impl.compose_invocation(root, ("docker", "compose"), offline_amd64=True)
 
 
 def test_extracted_release_rejects_compose_tamper_and_invalid_digest(

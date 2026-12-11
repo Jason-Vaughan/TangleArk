@@ -1,0 +1,5 @@
+services:
+  kiwix:
+    image: sha256:53480067dff613f07b9ee0ced8c663092ed6f612c015f0830936f6aa058b17d7
+  caddy:
+    image: sha256:5813f7eb9b94fac4970f9f576695fe1ed1d53d41586fd3eaa350caf7c4627d9c

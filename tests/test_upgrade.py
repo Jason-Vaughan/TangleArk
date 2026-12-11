@@ -48,6 +48,48 @@ def test_archive_success_uses_full_sha_slot_and_external_configuration(
     release_root = tmp_path / "software"
     evidence = tmp_path / "signed-tag.bundle"
     evidence.write_bytes(b"retained signed tag")
+    original_fsync_directory = upgrade_impl._fsync_directory
+    artifact_parent_order: list[tuple[bool, bool]] = []
+    success_slot_order: list[tuple[bool, bool]] = []
+    retirement_fsyncs = 0
+    post_barrier_failure_seen = False
+    retirement_active = False
+    original_retire = upgrade_impl._retire_archive_transaction
+
+    def observe_retirement(*args) -> None:
+        nonlocal retirement_active
+        retirement_active = True
+        try:
+            original_retire(*args)
+        finally:
+            retirement_active = False
+
+    monkeypatch.setattr(upgrade_impl, "_retire_archive_transaction", observe_retirement)
+
+    def observe_fsync(path: Path) -> None:
+        nonlocal retirement_fsyncs, post_barrier_failure_seen
+        if path == release_root and (release_root / "artifacts").is_dir():
+            artifact_parent_order.append(
+                (
+                    (release_root / "transaction.json").exists(),
+                    (release_root / "artifacts" / commit).exists(),
+                )
+            )
+        if path == release_root / "releases":
+            success_slot_order.append(
+                (
+                    not list(path.glob(".staged-*")),
+                    (release_root / "transaction.json").exists(),
+                )
+            )
+        if retirement_active and path == release_root:
+            retirement_fsyncs += 1
+            if retirement_fsyncs == 2:
+                post_barrier_failure_seen = True
+                raise OSError("simulated post-barrier success cleanup fsync failure")
+        original_fsync_directory(path)
+
+    monkeypatch.setattr(upgrade_impl, "_fsync_directory", observe_fsync)
 
     result = upgrade_impl.upgrade_archive(
         previous,
@@ -65,7 +107,336 @@ def test_archive_success_uses_full_sha_slot_and_external_configuration(
     assert (release_root / "config" / "deploy.env").read_bytes() == env_bytes
     assert not (result / "deploy" / ".env").exists()
     assert not (release_root / "transaction.json").exists()
+    assert (True, False) in artifact_parent_order
+    assert (True, True) in success_slot_order
+    assert post_barrier_failure_seen
     assert ["systemctl", "--user", "enable", "--now", "tangleark-software-update.timer"] in commands
+
+
+@pytest.mark.parametrize("flow", ["success", "ordinary-rollback", "recovery"])
+def test_journal_retirement_barrier_preserves_prerequisites_until_durable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, flow: str
+) -> None:
+    root = tmp_path / flow
+    root.mkdir()
+    journal = root / "transaction.json"
+    journal.write_bytes(b"journal")
+    unit_backup = root / "unit-backup"
+    unit_backup.mkdir()
+    (unit_backup / "unit").write_bytes(b"backup")
+    rollback_anchor = root / "rollback-root.json"
+    rollback_anchor.write_bytes(b"anchor")
+    original_fsync_directory = upgrade_impl._fsync_directory
+    barriers: list[tuple[bool, bool, bool]] = []
+    fail_first = True
+
+    def fail_first_retirement_barrier(path: Path) -> None:
+        nonlocal fail_first
+        if path == root:
+            barriers.append((journal.exists(), unit_backup.exists(), rollback_anchor.exists()))
+            if fail_first:
+                fail_first = False
+                raise OSError("simulated journal retirement fsync failure")
+        original_fsync_directory(path)
+
+    monkeypatch.setattr(upgrade_impl, "_fsync_directory", fail_first_retirement_barrier)
+    with pytest.raises(OSError, match="retirement fsync failure"):
+        upgrade_impl._retire_archive_transaction(journal, unit_backup, rollback_anchor)
+
+    assert not journal.exists()
+    assert unit_backup.is_dir()
+    assert rollback_anchor.is_file()
+    assert barriers == [(False, True, True)]
+
+    # Model a crash that preserved the uncommitted journal deletion, then retry.
+    journal.write_bytes(b"journal")
+    upgrade_impl._retire_archive_transaction(journal, unit_backup, rollback_anchor)
+
+    assert barriers[-2:] == [(False, True, True), (False, False, False)]
+    assert not journal.exists()
+    assert not unit_backup.exists()
+    assert not rollback_anchor.exists()
+
+
+def test_public_recovery_finishes_pending_retirement_without_a_live_journal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "software"
+    root.mkdir()
+    unit_backup = root / "unit-backup"
+    unit_backup.mkdir()
+    (unit_backup / "unit").write_bytes(b"backup")
+    rollback_anchor = root / "rollback-root.json"
+    rollback_anchor.write_bytes(b"anchor")
+    original_fsync_directory = upgrade_impl._fsync_directory
+    barriers: list[tuple[bool, bool, bool]] = []
+
+    def observe_retirement(path: Path) -> None:
+        if path == root:
+            barriers.append(
+                (
+                    (root / "transaction.json").exists(),
+                    unit_backup.exists(),
+                    rollback_anchor.exists(),
+                )
+            )
+        original_fsync_directory(path)
+
+    monkeypatch.setattr(upgrade_impl, "_fsync_directory", observe_retirement)
+
+    assert upgrade_impl.recover_archive_upgrade(root) is None
+    assert barriers == [(False, True, True), (False, False, False)]
+    assert not unit_backup.exists()
+    assert not rollback_anchor.exists()
+
+
+def test_upgrade_preflight_refuses_new_transaction_when_retirement_cleanup_persists(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "software"
+    root.mkdir()
+    unit_backup = root / "unit-backup"
+    unit_backup.write_bytes(b"unsafe non-directory backup")
+    rollback_anchor = root / "rollback-root.json"
+    rollback_anchor.write_bytes(b"anchor")
+    deploy_calls: list[Path] = []
+    monkeypatch.setattr(upgrade_impl, "_upgrade_tools", lambda: ("docker", "uv", "systemctl"))
+    monkeypatch.setattr(
+        upgrade_impl,
+        "_deploy",
+        lambda path, *_args, **_kwargs: deploy_calls.append(path),
+    )
+
+    with pytest.raises(UpgradeError, match="retirement cleanup is still pending"):
+        upgrade_impl.upgrade_archive(
+            tmp_path / "previous",
+            tmp_path / "unused.tar.gz",
+            "v0.1.2",
+            "d" * 40,
+            release_root=root,
+        )
+
+    assert unit_backup.is_file()
+    assert rollback_anchor.is_file()
+    assert not (root / "transaction.json").exists()
+    assert not list((root / "releases").glob(".staged-*"))
+    assert deploy_calls == []
+
+
+def test_v2_release_retains_hash_bound_oci_and_reloads_a_pruned_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "software"
+    commit = "5" * 40
+    slot = root / "releases" / commit
+    slot.mkdir(parents=True)
+    (slot / "deploy").mkdir()
+    (slot / "deploy/compose.yaml").write_text(
+        f"services:\n  app:\n    image: example.invalid/app@sha256:{'6' * 64}\n",
+        encoding="utf-8",
+    )
+    archive = tmp_path / "release.tar.gz"
+    archive.write_bytes(b"authenticated release")
+    evidence = tmp_path / "signed-tag.bundle"
+    evidence.write_bytes(b"signed tag")
+    image_archive = tmp_path / "image-1.tar"
+    image_archive.write_bytes(b"oci image")
+    image_id = "sha256:" + "7" * 64
+    manifest = json.dumps(
+        {
+            "schema": "tangleark.offline-update-bundle/2",
+            "tag": "v0.1.2",
+            "architecture": "amd64",
+            "files": [
+                {
+                    "path": "images/image-1.tar",
+                    "role": "image",
+                    "service": "app",
+                    "identity": "example.invalid/app@sha256:" + "6" * 64,
+                    "image_id": image_id,
+                    "sha256": hashlib.sha256(image_archive.read_bytes()).hexdigest(),
+                    "size": image_archive.stat().st_size,
+                }
+            ],
+        },
+        sort_keys=True,
+    ).encode()
+
+    upgrade_impl._store_release_evidence(
+        root,
+        "v0.1.2",
+        commit,
+        archive,
+        evidence,
+        "2026-12-01T00:00:00+00:00",
+        offline_manifest=manifest,
+        offline_image_archives=(image_archive,),
+    )
+
+    record = upgrade_impl._read_release_record(root, str(slot))
+    assert record is not None
+    assert record["schema"] == "tangleark.authenticated-release/2"
+    retained = upgrade_impl._retained_offline_images(root, record)
+    inspections = iter((False, True))
+    monkeypatch.setattr(upgrade_impl, "_inspect_local_image", lambda *_args: next(inspections))
+    commands: list[list[str]] = []
+    monkeypatch.setattr(
+        upgrade_impl, "_run", lambda arguments, *, cwd: commands.append(list(arguments))
+    )
+
+    assert upgrade_impl._ensure_offline_images("docker", retained) == {"app": image_id}
+    assert commands == [
+        [
+            "docker",
+            "load",
+            "--input",
+            str((root / "artifacts" / commit / "offline/images/image-1.tar").resolve()),
+        ]
+    ]
+
+    retained[0].path.write_bytes(b"tampered")
+    assert upgrade_impl._read_release_record(root, str(slot)) is None
+
+
+def test_release_evidence_fault_is_unpublished_and_retry_cleans_stale_stage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "software"
+    commit = "a" * 40
+    archive = tmp_path / "release.tar.gz"
+    archive.write_bytes(b"authenticated release")
+    evidence = tmp_path / "signed-tag.bundle"
+    evidence.write_bytes(b"signed tag")
+    image_archive = tmp_path / "image-1.tar"
+    image_archive.write_bytes(b"authenticated OCI image")
+    image_id = "sha256:" + "7" * 64
+    manifest = json.dumps(
+        {
+            "schema": "tangleark.offline-update-bundle/2",
+            "tag": "v0.1.2",
+            "architecture": "amd64",
+            "files": [
+                {
+                    "path": "images/image-1.tar",
+                    "role": "image",
+                    "service": "app",
+                    "identity": "example.invalid/app@sha256:" + "6" * 64,
+                    "image_id": image_id,
+                    "sha256": hashlib.sha256(image_archive.read_bytes()).hexdigest(),
+                    "size": image_archive.stat().st_size,
+                }
+            ],
+        },
+        sort_keys=True,
+    ).encode()
+    artifacts = root / "artifacts"
+    stale = artifacts / f".staged-{commit}-interrupted"
+    stale.mkdir(parents=True)
+    (stale / "partial").write_bytes(b"partial")
+    external = tmp_path / "must-survive"
+    external.mkdir()
+    (external / "sentinel").write_bytes(b"keep")
+    (artifacts / f".staged-{commit}-symlink").symlink_to(external, target_is_directory=True)
+    original_copy = upgrade_impl._durable_copy_regular
+
+    def fail_on_image(source: Path, destination: Path, **kwargs):
+        if source == image_archive:
+            raise UpgradeError("simulated retention interruption")
+        return original_copy(source, destination, **kwargs)
+
+    monkeypatch.setattr(upgrade_impl, "_durable_copy_regular", fail_on_image)
+    with pytest.raises(UpgradeError, match="simulated retention interruption"):
+        upgrade_impl._store_release_evidence(
+            root,
+            "v0.1.2",
+            commit,
+            archive,
+            evidence,
+            "2026-12-01T00:00:00+00:00",
+            offline_manifest=manifest,
+            offline_image_archives=(image_archive,),
+        )
+
+    assert not (artifacts / commit).exists()
+    assert not list(artifacts.glob(f".staged-{commit}-*"))
+    assert (external / "sentinel").read_bytes() == b"keep"
+
+    monkeypatch.setattr(upgrade_impl, "_durable_copy_regular", original_copy)
+    original_write = upgrade_impl._write_regular
+    marker_observed: list[Path] = []
+
+    def observe_marker(path: Path, data: bytes) -> None:
+        if path.name == "release.json":
+            marker_observed.append(path)
+            assert not (artifacts / commit).exists()
+            assert (path.parent / "release.tar.gz").is_file()
+            assert (path.parent / "signed-tag.bundle").is_file()
+            assert (path.parent / "offline/offline-bundle.manifest.json").is_file()
+            assert (path.parent / "offline/images/image-1.tar").is_file()
+        original_write(path, data)
+
+    monkeypatch.setattr(upgrade_impl, "_write_regular", observe_marker)
+    upgrade_impl._store_release_evidence(
+        root,
+        "v0.1.2",
+        commit,
+        archive,
+        evidence,
+        "2026-12-01T00:00:00+00:00",
+        offline_manifest=manifest,
+        offline_image_archives=(image_archive,),
+    )
+
+    assert len(marker_observed) == 1
+    assert (artifacts / commit / "release.json").is_file()
+    assert not list(artifacts.glob(f".staged-{commit}-*"))
+
+
+def test_post_rename_fsync_failure_removes_final_evidence_and_retry_succeeds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "software"
+    commit = "c" * 40
+    archive = tmp_path / "release.tar.gz"
+    archive.write_bytes(b"authenticated release")
+    evidence = tmp_path / "signed-tag.bundle"
+    evidence.write_bytes(b"signed tag")
+    artifacts = root / "artifacts"
+    original_fsync_directory = upgrade_impl._fsync_directory
+    artifact_fsyncs = 0
+
+    def fail_post_rename_fsync(path: Path) -> None:
+        nonlocal artifact_fsyncs
+        if path == artifacts:
+            artifact_fsyncs += 1
+            if artifact_fsyncs == 2:
+                raise OSError("simulated post-rename artifacts fsync failure")
+        original_fsync_directory(path)
+
+    monkeypatch.setattr(upgrade_impl, "_fsync_directory", fail_post_rename_fsync)
+    with pytest.raises(OSError, match="post-rename artifacts fsync failure"):
+        upgrade_impl._store_release_evidence(
+            root,
+            "v0.1.2",
+            commit,
+            archive,
+            evidence,
+            "2026-12-01T00:00:00+00:00",
+        )
+
+    assert not (artifacts / commit).exists()
+    assert not list(artifacts.glob(f".staged-{commit}-*"))
+
+    monkeypatch.setattr(upgrade_impl, "_fsync_directory", original_fsync_directory)
+    upgrade_impl._store_release_evidence(
+        root,
+        "v0.1.2",
+        commit,
+        archive,
+        evidence,
+        "2026-12-01T00:00:00+00:00",
+    )
+    assert (artifacts / commit / "release.json").is_file()
 
 
 def test_archive_upgrade_forced_health_failure_restores_previous_release(
@@ -119,27 +490,52 @@ def test_archive_upgrade_forced_health_failure_restores_previous_release(
             UpgradeError("forced manager health-check failure")
         ),
     )
+    release_root = tmp_path / "status" / "software-releases"
+    destination = release_root / "releases" / ("3" * 40)
+    original_fsync_directory = upgrade_impl._fsync_directory
+    rollback_slot_order: list[tuple[bool, bool, bool]] = []
+    rollback_fsync_failed = False
 
-    with pytest.raises(UpgradeError, match="previous release was restored"):
+    def observe_rollback_slot_fsync(path: Path) -> None:
+        nonlocal rollback_fsync_failed
+        if path == release_root / "releases":
+            state = (
+                destination.exists(),
+                bool(list(path.glob(".staged-*"))),
+                (release_root / "transaction.json").exists(),
+            )
+            rollback_slot_order.append(state)
+            if state == (False, False, True) and not rollback_fsync_failed:
+                rollback_fsync_failed = True
+                raise OSError("simulated ordinary rollback releases fsync failure")
+        original_fsync_directory(path)
+
+    monkeypatch.setattr(upgrade_impl, "_fsync_directory", observe_rollback_slot_fsync)
+
+    with pytest.raises(UpgradeError, match="rollback also failed"):
         upgrade_impl.upgrade_archive(
             previous,
             archive,
             "v0.1.2",
             "3" * 40,
-            release_root=tmp_path / "status" / "software-releases",
+            release_root=release_root,
             previous_commit="1" * 40,
             previous_installed_at="2026-12-01T00:00:00+00:00",
         )
 
+    assert (release_root / "transaction.json").is_file()
+    recovered = upgrade_impl.recover_archive_upgrade(release_root, initial_root=previous)
+
     assert unit.read_bytes() == b"old unit"
     assert helper_unit.read_bytes() == b"old helper --current-version v0.1.1"
     assert timer_unit.read_bytes() == b"old timer"
-    assert restored_timer == [(True, True)]
+    assert restored_timer == [(True, True), (True, True)]
     assert deployments[-1] == previous
-    release_root = tmp_path / "status" / "software-releases"
-    destination = release_root / "releases" / ("3" * 40)
     assert not destination.exists()
     assert not (release_root / "current").exists()
+    assert not (release_root / "transaction.json").exists()
+    assert recovered["commit"] == "1" * 40
+    assert rollback_slot_order.count((False, False, True)) == 2
 
 
 def test_archive_offline_install_failure_restores_prior_slot_without_reinstall(
@@ -150,6 +546,10 @@ def test_archive_offline_install_failure_restores_prior_slot_without_reinstall(
     (previous / "deploy/.env").write_text("TANGLEARK_PORT=8080\n", encoding="utf-8")
     source = tmp_path / "source/tangleark-v0.1.2"
     (source / "deploy").mkdir(parents=True)
+    image_id = "sha256:" + "9" * 64
+    (source / "deploy/compose.offline.yaml").write_text(
+        f"services:\n  app:\n    image: {image_id}\n", encoding="utf-8"
+    )
     archive = tmp_path / "release.tar.gz"
     with tarfile.open(archive, "w:gz") as bundle:
         bundle.add(source, arcname=source.name)
@@ -158,6 +558,8 @@ def test_archive_offline_install_failure_restores_prior_slot_without_reinstall(
     monkeypatch.setattr(upgrade_impl, "user_systemd_unit", lambda: unit)
     monkeypatch.setattr(upgrade_impl, "_upgrade_tools", lambda: ("docker", "uv", "systemctl"))
     monkeypatch.setattr(upgrade_impl, "_unit_state", lambda *_args: False)
+    monkeypatch.setattr(upgrade_impl, "_inspect_local_image", lambda *_args: True)
+    monkeypatch.setattr(upgrade_impl, "validate_compose_files", lambda *_args, **_kwargs: ())
     monkeypatch.setattr(upgrade_impl, "_install_archive_unit", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(upgrade_impl, "_restore_timer_state", lambda *_args, **_kwargs: None)
     deployments: list[tuple[Path, dict[str, object]]] = []
@@ -169,6 +571,52 @@ def test_archive_offline_install_failure_restores_prior_slot_without_reinstall(
 
     monkeypatch.setattr(upgrade_impl, "_deploy", deploy)
     release_root = tmp_path / "software"
+    original_fsync_directory = upgrade_impl._fsync_directory
+    rollback_retirement_fsyncs = 0
+    rollback_post_barrier_failure_seen = False
+    rollback_retirement_active = False
+    original_retire = upgrade_impl._retire_archive_transaction
+
+    def observe_rollback_retirement(*args) -> None:
+        nonlocal rollback_retirement_active
+        rollback_retirement_active = True
+        try:
+            original_retire(*args)
+        finally:
+            rollback_retirement_active = False
+
+    monkeypatch.setattr(upgrade_impl, "_retire_archive_transaction", observe_rollback_retirement)
+
+    def fail_rollback_cleanup_fsync(path: Path) -> None:
+        nonlocal rollback_retirement_fsyncs, rollback_post_barrier_failure_seen
+        if rollback_retirement_active and path == release_root:
+            rollback_retirement_fsyncs += 1
+            if rollback_retirement_fsyncs == 2:
+                rollback_post_barrier_failure_seen = True
+                raise OSError("simulated post-barrier rollback cleanup fsync failure")
+        original_fsync_directory(path)
+
+    monkeypatch.setattr(upgrade_impl, "_fsync_directory", fail_rollback_cleanup_fsync)
+    image_archive = tmp_path / "image.tar"
+    image_archive.write_bytes(b"oci")
+    manifest = json.dumps(
+        {
+            "schema": "tangleark.offline-update-bundle/2",
+            "tag": "v0.1.2",
+            "architecture": "amd64",
+            "files": [
+                {
+                    "path": "images/image.tar",
+                    "role": "image",
+                    "service": "app",
+                    "identity": "example.invalid/app@sha256:" + "8" * 64,
+                    "image_id": image_id,
+                    "sha256": hashlib.sha256(image_archive.read_bytes()).hexdigest(),
+                    "size": image_archive.stat().st_size,
+                }
+            ],
+        }
+    ).encode()
 
     with pytest.raises(UpgradeError, match="previous release was restored"):
         upgrade_impl.upgrade_archive(
@@ -180,6 +628,9 @@ def test_archive_offline_install_failure_restores_prior_slot_without_reinstall(
             offline=True,
             offline_wheelhouse=tmp_path / "bundle/wheels",
             offline_requirements=tmp_path / "bundle/requirements.lock",
+            offline_manifest=manifest,
+            offline_image_archives=(image_archive,),
+            offline_image_plan={"app": image_id},
             previous_commit="1" * 40,
             previous_installed_at="2026-12-01T00:00:00+00:00",
         )
@@ -190,6 +641,7 @@ def test_archive_offline_install_failure_restores_prior_slot_without_reinstall(
     assert "install_offline" not in deployments[1][1]
     assert not (release_root / "releases" / ("7" * 40)).exists()
     assert not (release_root / "current").exists()
+    assert rollback_post_barrier_failure_seen
 
 
 def test_archive_upgrade_is_idempotent_for_the_current_full_sha_slot(
@@ -221,7 +673,14 @@ def test_interrupted_archive_transaction_recovers_prior_pointer_and_unit(
     old_slot = release_root / "releases" / ("1" * 40)
     bad_slot = release_root / "releases" / ("2" * 40)
     old_slot.mkdir(parents=True)
+    (old_slot / "deploy").mkdir()
+    (old_slot / "deploy/compose.yaml").write_text(
+        f"services:\n  app:\n    image: example.invalid/app@sha256:{'6' * 64}\n",
+        encoding="utf-8",
+    )
     bad_slot.mkdir()
+    interrupted_stage = release_root / "releases/.staged-interrupted"
+    interrupted_stage.mkdir()
     current = release_root / "current"
     current.symlink_to(bad_slot)
     old_artifact = release_root / "artifacts" / old_slot.name
@@ -229,14 +688,42 @@ def test_interrupted_archive_transaction_recovers_prior_pointer_and_unit(
     old_archive = old_artifact / "release.tar.gz"
     old_archive.write_bytes(b"authenticated old release")
     (old_artifact / "signed-tag.bundle").write_bytes(b"signed tag")
+    retained_images = old_artifact / "offline/images"
+    retained_images.mkdir(parents=True)
+    retained_image = retained_images / "image-1.tar"
+    retained_image.write_bytes(b"retained image")
+    image_id = "sha256:" + "7" * 64
+    (old_slot / "deploy/compose.offline.yaml").write_text(
+        f"services:\n  app:\n    image: {image_id}\n", encoding="utf-8"
+    )
+    manifest_bytes = json.dumps(
+        {
+            "schema": "tangleark.offline-update-bundle/2",
+            "tag": "v0.1.1",
+            "architecture": "amd64",
+            "files": [
+                {
+                    "path": "images/image-1.tar",
+                    "role": "image",
+                    "service": "app",
+                    "identity": "example.invalid/app@sha256:" + "6" * 64,
+                    "image_id": image_id,
+                    "sha256": hashlib.sha256(retained_image.read_bytes()).hexdigest(),
+                    "size": retained_image.stat().st_size,
+                }
+            ],
+        }
+    ).encode()
+    (old_artifact / "offline/offline-bundle.manifest.json").write_bytes(manifest_bytes)
     (old_artifact / "release.json").write_text(
         json.dumps(
             {
-                "schema": "tangleark.authenticated-release/1",
+                "schema": "tangleark.authenticated-release/2",
                 "tag": "v0.1.1",
                 "commit": old_slot.name,
                 "archive_sha256": hashlib.sha256(old_archive.read_bytes()).hexdigest(),
                 "installed_at": "2026-12-01T00:00:00+00:00",
+                "offline_manifest_sha256": hashlib.sha256(manifest_bytes).hexdigest(),
             }
         ),
         encoding="utf-8",
@@ -277,14 +764,21 @@ def test_interrupted_archive_transaction_recovers_prior_pointer_and_unit(
         if name != "tangleark-manager.service":
             unit.with_name(name).write_bytes(b"new " + name.encode())
     monkeypatch.setattr(upgrade_impl, "user_systemd_unit", lambda: unit)
+    monkeypatch.setattr(upgrade_impl, "validate_compose_files", lambda *_args, **_kwargs: ())
     (release_root / "rollback-root.json").write_text(
         json.dumps({"previous_root": str(old_slot)}), encoding="utf-8"
     )
-    deployments: list[Path] = []
+    deployments: list[tuple[Path, dict[str, object]]] = []
+    recovered_images: list[tuple[upgrade_impl._RetainedImage, ...]] = []
+    monkeypatch.setattr(
+        upgrade_impl,
+        "_ensure_offline_images",
+        lambda _docker, images: recovered_images.append(images) or {"app": image_id},
+    )
     monkeypatch.setattr(
         upgrade_impl,
         "_deploy",
-        lambda root, _docker, _uv, _systemctl, **_kwargs: deployments.append(root),
+        lambda root, _docker, _uv, _systemctl, **kwargs: deployments.append((root, kwargs)),
     )
     restored_timer: list[tuple[bool, bool]] = []
     monkeypatch.setattr(
@@ -294,8 +788,57 @@ def test_interrupted_archive_transaction_recovers_prior_pointer_and_unit(
             (enabled, active)
         ),
     )
+    original_fsync_directory = upgrade_impl._fsync_directory
+    recovery_slot_order: list[tuple[bool, bool, bool, bool]] = []
+    recovery_fsync_failed = False
+    recovery_retirement_fsyncs = 0
+    recovery_post_barrier_failure_seen = False
+    recovery_retirement_active = False
+    original_retire = upgrade_impl._retire_archive_transaction
+
+    def observe_recovery_retirement(*args) -> None:
+        nonlocal recovery_retirement_active
+        recovery_retirement_active = True
+        try:
+            original_retire(*args)
+        finally:
+            recovery_retirement_active = False
+
+    monkeypatch.setattr(upgrade_impl, "_retire_archive_transaction", observe_recovery_retirement)
+
+    def observe_recovery_slot_fsync(path: Path) -> None:
+        nonlocal recovery_fsync_failed
+        nonlocal recovery_retirement_fsyncs
+        nonlocal recovery_post_barrier_failure_seen
+        if path == release_root / "releases":
+            state = (
+                bad_slot.exists(),
+                interrupted_stage.exists(),
+                journal.exists(),
+                (release_root / "rollback-root.json").exists(),
+            )
+            recovery_slot_order.append(state)
+            if not recovery_fsync_failed:
+                recovery_fsync_failed = True
+                raise OSError("simulated interrupted recovery releases fsync failure")
+        if recovery_retirement_active and path == release_root:
+            recovery_retirement_fsyncs += 1
+            if recovery_retirement_fsyncs == 2:
+                recovery_post_barrier_failure_seen = True
+                raise OSError("simulated post-barrier recovery cleanup fsync failure")
+        original_fsync_directory(path)
+
+    monkeypatch.setattr(upgrade_impl, "_fsync_directory", observe_recovery_slot_fsync)
 
     monkeypatch.setattr(upgrade_impl, "_upgrade_tools", lambda: ("docker", "uv", "systemctl"))
+    with pytest.raises(OSError, match="recovery releases fsync failure"):
+        upgrade_impl.recover_archive_upgrade(release_root)
+
+    assert journal.is_file()
+    assert (release_root / "rollback-root.json").is_file()
+    assert not bad_slot.exists()
+    assert not interrupted_stage.exists()
+
     recovered = upgrade_impl.recover_archive_upgrade(release_root)
 
     assert current.resolve() == old_slot
@@ -305,8 +848,10 @@ def test_interrupted_archive_transaction_recovers_prior_pointer_and_unit(
         == b"old helper --current-version v0.1.1"
     )
     assert unit.with_name("tangleark-software-update.timer").read_bytes() == b"old timer"
-    assert restored_timer == [(True, False)]
-    assert deployments == [old_slot]
+    assert restored_timer == [(True, False), (True, False)]
+    assert deployments[0][0] == old_slot
+    assert deployments[0][1]["offline_image_plan"] == {"app": image_id}
+    assert recovered_images and recovered_images[0][0].path == retained_image
     assert recovered == {
         "version": "v0.1.1",
         "commit": "1" * 40,
@@ -314,6 +859,9 @@ def test_interrupted_archive_transaction_recovers_prior_pointer_and_unit(
     }
     assert not journal.exists()
     assert not bad_slot.exists()
+    assert not interrupted_stage.exists()
+    assert recovery_slot_order.count((False, False, True, True)) == 2
+    assert recovery_post_barrier_failure_seen
 
 
 def test_corrupt_recovery_journal_cannot_delete_outside_release_slots(
@@ -411,25 +959,60 @@ def test_explicit_rollback_reauthenticates_lkg_and_swaps_durable_selection(
     previous_slot = root / "releases" / previous_commit
     current_slot.mkdir(parents=True)
     previous_slot.mkdir()
+    (previous_slot / "deploy").mkdir()
+    (previous_slot / "deploy/compose.yaml").write_text(
+        f"services:\n  app:\n    image: example.invalid/app@sha256:{'8' * 64}\n",
+        encoding="utf-8",
+    )
     (root / "current").symlink_to(current_slot)
+    previous_manifest_sha = ""
+    previous_image_id = "sha256:" + "9" * 64
     for commit, tag in ((current_commit, "v0.2.0"), (previous_commit, "v0.1.2")):
         artifact = root / "artifacts" / commit
         artifact.mkdir(parents=True)
         archive = artifact / "release.tar.gz"
         archive.write_bytes(commit.encode())
         (artifact / "signed-tag.bundle").write_bytes(b"signed tag")
-        (artifact / "release.json").write_text(
-            json.dumps(
+        record = {
+            "schema": "tangleark.authenticated-release/1",
+            "tag": tag,
+            "commit": commit,
+            "archive_sha256": hashlib.sha256(archive.read_bytes()).hexdigest(),
+            "installed_at": "2026-12-01T00:00:00+00:00",
+        }
+        if commit == previous_commit:
+            retained = artifact / "offline/images"
+            retained.mkdir(parents=True)
+            image_archive = retained / "image-1.tar"
+            image_archive.write_bytes(b"rollback image")
+            manifest = json.dumps(
                 {
-                    "schema": "tangleark.authenticated-release/1",
-                    "tag": tag,
-                    "commit": commit,
-                    "archive_sha256": hashlib.sha256(archive.read_bytes()).hexdigest(),
-                    "installed_at": "2026-12-01T00:00:00+00:00",
+                    "schema": "tangleark.offline-update-bundle/2",
+                    "tag": "v0.1.2",
+                    "architecture": "amd64",
+                    "files": [
+                        {
+                            "path": "images/image-1.tar",
+                            "role": "image",
+                            "service": "app",
+                            "identity": "example.invalid/app@sha256:" + "8" * 64,
+                            "image_id": previous_image_id,
+                            "sha256": hashlib.sha256(image_archive.read_bytes()).hexdigest(),
+                            "size": image_archive.stat().st_size,
+                        }
+                    ],
                 }
-            ),
-            encoding="utf-8",
-        )
+            ).encode()
+            (artifact / "offline/offline-bundle.manifest.json").write_bytes(manifest)
+            previous_manifest_sha = hashlib.sha256(manifest).hexdigest()
+            (previous_slot / "deploy/compose.offline.yaml").write_text(
+                f"services:\n  app:\n    image: {previous_image_id}\n", encoding="utf-8"
+            )
+            record.update(
+                schema="tangleark.authenticated-release/2",
+                offline_manifest_sha256=previous_manifest_sha,
+            )
+        (artifact / "release.json").write_text(json.dumps(record), encoding="utf-8")
     (root / "last-known-good.json").write_bytes(
         (root / "artifacts" / previous_commit / "release.json").read_bytes()
     )
@@ -439,16 +1022,27 @@ def test_explicit_rollback_reauthenticates_lkg_and_swaps_durable_selection(
     unit.parent.mkdir()
     monkeypatch.setattr(upgrade_impl, "user_systemd_unit", lambda: unit)
     monkeypatch.setattr(upgrade_impl, "_upgrade_tools", lambda: ("docker", "uv", "systemctl"))
-    authenticated: list[str] = []
+    authenticated: list[tuple[str, str | None]] = []
 
     def authenticate(tag, archive, key, trusted, **kwargs):
-        del archive, key, trusted, kwargs
-        authenticated.append(tag)
+        del archive, key, trusted
+        authenticated.append((tag, kwargs.get("offline_manifest_sha256")))
         return previous_commit, "A1B2C3"
 
     monkeypatch.setattr(upgrade_impl, "authenticate_release_archive", authenticate)
     monkeypatch.setattr(upgrade_impl, "_install_archive_unit", lambda *_args, **_kwargs: None)
-    monkeypatch.setattr(upgrade_impl, "_deploy", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(upgrade_impl, "validate_compose_files", lambda *_args, **_kwargs: ())
+    monkeypatch.setattr(
+        upgrade_impl,
+        "_ensure_offline_images",
+        lambda _docker, images: {"app": previous_image_id} if images else {},
+    )
+    deployments: list[dict[str, object]] = []
+    monkeypatch.setattr(
+        upgrade_impl,
+        "_deploy",
+        lambda *_args, **kwargs: deployments.append(kwargs),
+    )
     monkeypatch.setattr(upgrade_impl, "_health_check_release", lambda *_args, **_kwargs: None)
 
     tag, commit, installed_at = upgrade_impl.rollback_archive_release(
@@ -460,7 +1054,8 @@ def test_explicit_rollback_reauthenticates_lkg_and_swaps_durable_selection(
         previous_commit,
         "2026-12-01T00:00:00+00:00",
     )
-    assert authenticated == ["v0.1.2"]
+    assert authenticated == [("v0.1.2", previous_manifest_sha)]
+    assert deployments[0]["offline_image_plan"] == {"app": previous_image_id}
     assert (root / "current").resolve() == previous_slot
     next_lkg = json.loads((root / "last-known-good.json").read_text(encoding="utf-8"))
     assert next_lkg["commit"] == current_commit
@@ -475,6 +1070,9 @@ def test_offline_deploy_uses_only_bundle_wheelhouse_and_forbids_pull(
     (deploy / "compose.yaml").write_bytes(
         (Path(__file__).parents[1] / "deploy/compose.yaml").read_bytes()
     )
+    (deploy / "compose.offline.yaml").write_bytes(
+        (Path(__file__).parents[1] / "deploy/compose.offline.yaml").read_bytes()
+    )
     env = tmp_path / "deploy.env"
     env.write_text("TANGLEARK_PORT=8080\n", encoding="utf-8")
     wheelhouse = tmp_path / "bundle/wheels"
@@ -486,7 +1084,15 @@ def test_offline_deploy_uses_only_bundle_wheelhouse_and_forbids_pull(
         '[project]\nname = "tangleark"\nversion = "0.1.2"\n', encoding="utf-8"
     )
     commands: list[list[str]] = []
+    image_plan = {
+        "kiwix": "sha256:53480067dff613f07b9ee0ced8c663092ed6f612c015f0830936f6aa058b17d7",
+        "caddy": "sha256:5813f7eb9b94fac4970f9f576695fe1ed1d53d41586fd3eaa350caf7c4627d9c",
+    }
     monkeypatch.setattr(upgrade_impl, "_run", lambda arguments, *, cwd: commands.append(arguments))
+    monkeypatch.setattr(upgrade_impl, "_inspect_local_image", lambda *_args: True)
+    monkeypatch.setattr(
+        upgrade_impl, "_output", lambda *_args, **_kwargs: "\n".join(image_plan.values())
+    )
     monkeypatch.setattr(upgrade_impl, "_assert_compose_identity_available", lambda *_a, **_k: None)
     monkeypatch.setattr(upgrade_impl, "_manager_unit_installed", lambda: False)
     monkeypatch.setattr(upgrade_impl.sys, "executable", str(tmp_path / "trusted-python"))
@@ -501,6 +1107,7 @@ def test_offline_deploy_uses_only_bundle_wheelhouse_and_forbids_pull(
         install_offline=True,
         offline_wheelhouse=wheelhouse,
         offline_requirements=requirements,
+        offline_image_plan=image_plan,
     )
 
     environment_python = str(root / ".venv/bin/python")
@@ -535,6 +1142,9 @@ def test_offline_deploy_uses_only_bundle_wheelhouse_and_forbids_pull(
     assert not any(command[:2] == ["uv", "sync"] for command in commands)
     assert not any(command[-1] == "pull" for command in commands)
     assert commands[-1][-4:] == ["-d", "--wait", "--pull", "never"]
+    override = deploy / "compose.offline.yaml"
+    assert all(str(override) in command for command in commands[-2:])
+    assert not (deploy / ".tangleark-offline-images.json").exists()
 
 
 def test_online_deploy_keeps_locked_sync_and_compose_pull(
@@ -626,7 +1236,7 @@ def test_offline_recovery_deploy_never_syncs_or_pulls(
     env = deploy / ".env"
     env.write_text("TANGLEARK_PORT=8080\n", encoding="utf-8")
     observed: list[list[str]] = []
-    monkeypatch.setattr(upgrade_impl, "compose_invocation", lambda _root, prefix: prefix)
+    monkeypatch.setattr(upgrade_impl, "compose_invocation", lambda _root, prefix, **_kwargs: prefix)
     monkeypatch.setattr(
         upgrade_impl, "_assert_compose_identity_available", lambda *_args, **_kwargs: None
     )
@@ -691,7 +1301,7 @@ def _tools(monkeypatch, observed: list[tuple[list[str], Path]]) -> None:
     monkeypatch.setattr(upgrade_impl, "_install_target_unit", lambda *_args: None)
     monkeypatch.setattr(upgrade_impl, "_snapshot_unit", lambda _path: None)
     monkeypatch.setattr(upgrade_impl, "user_systemd_unit", lambda: Path("/tmp/unit"))
-    monkeypatch.setattr(upgrade_impl, "compose_invocation", lambda _root, prefix: prefix)
+    monkeypatch.setattr(upgrade_impl, "compose_invocation", lambda _root, prefix, **_kwargs: prefix)
     monkeypatch.setattr(
         upgrade_impl, "_assert_compose_identity_available", lambda *_args, **_kwargs: None
     )
@@ -760,7 +1370,7 @@ def test_failed_upgrade_redeploys_previous_exact_commit(tmp_path: Path, monkeypa
     monkeypatch.setattr(upgrade_impl, "_snapshot_unit", lambda _path: None)
     monkeypatch.setattr(upgrade_impl, "user_systemd_unit", lambda: Path("/tmp/unit"))
     monkeypatch.setattr(upgrade_impl, "_restore_unit", lambda *_args: None)
-    monkeypatch.setattr(upgrade_impl, "compose_invocation", lambda _root, prefix: prefix)
+    monkeypatch.setattr(upgrade_impl, "compose_invocation", lambda _root, prefix, **_kwargs: prefix)
     monkeypatch.setattr(
         upgrade_impl, "_assert_compose_identity_available", lambda *_args, **_kwargs: None
     )

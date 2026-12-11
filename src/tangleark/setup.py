@@ -32,6 +32,7 @@ _HOSTNAME = re.compile(r"^(?:localhost|[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z
 _ZIMCHECK_VERSION = re.compile(r"(?<!\S)zim-tools\s+3\.8\.0(?=\s|$)")
 _FIXTURE_SHA256 = "a36bd6cbca9227b8f2428aa542b0c3f5e5c919d797d0bdcd346287a4bbe70b4c"
 _RELEASE_COMPOSE_SHA256 = "cf64e59f7acf3c160071d57f3aa669cdde38da3dbb19a95fd1c0775aa4e47486"
+_RELEASE_OFFLINE_COMPOSE_SHA256 = "57aad1b5b64616f5db06dd0f330ec9136f153d081ecc9e2fe419c0c60d64d3f8"
 _COMPOSE_PROJECT = re.compile(r"^[a-z0-9][a-z0-9_-]{0,62}$")
 
 
@@ -580,34 +581,58 @@ def _ensure_deployment_authorities(env_path: Path) -> dict[str, str]:
 
 
 def compose_invocation(
-    project_root: Path, prefix: tuple[str, ...], *, env_path: Path | None = None
+    project_root: Path,
+    prefix: tuple[str, ...],
+    *,
+    env_path: Path | None = None,
+    offline_amd64: bool = False,
 ) -> tuple[str, ...]:
     """Return a Compose prefix bound to the tracked file and explicit environment."""
     root = project_root.resolve()
     deploy = root / "deploy"
     env_file = (env_path or deploy / ".env").resolve()
-    compose_file = deploy / "compose.yaml"
     _require_regular_file(env_file, "deploy/.env")
-    _require_regular_file(compose_file, "deploy/compose.yaml")
-    if deploy.is_symlink():
-        raise SetupError("deploy directory must not be a symlink")
-    _require_reviewed_compose(root, compose_file)
+    compose_files = validate_compose_files(root, offline_amd64=offline_amd64)
     _reject_compose_injection(prefix)
     environment = _ensure_deployment_authorities(env_file)
     project_name = environment.get("TANGLEARK_COMPOSE_PROJECT")
     if not isinstance(project_name, str) or not _COMPOSE_PROJECT.fullmatch(project_name):
         raise SetupError("deploy/.env has no valid durable Compose project identity")
-    return (
+    command = (
         *prefix,
         "--project-name",
         project_name,
         "--env-file",
         str(env_file.resolve()),
-        "--file",
-        str(compose_file.resolve()),
+    )
+    for compose_file in compose_files:
+        command = (*command, "--file", str(compose_file))
+    return (
+        *command,
         "--project-directory",
         str(deploy.resolve()),
     )
+
+
+def validate_compose_files(project_root: Path, *, offline_amd64: bool = False) -> tuple[Path, ...]:
+    """Authenticate the exact tracked or compiled Compose files selected for deployment."""
+    root = project_root.resolve()
+    deploy = root / "deploy"
+    if deploy.is_symlink():
+        raise SetupError("deploy directory must not be a symlink")
+    selected = [(deploy / "compose.yaml", "deploy/compose.yaml", _RELEASE_COMPOSE_SHA256)]
+    if offline_amd64:
+        selected.append(
+            (
+                deploy / "compose.offline.yaml",
+                "deploy/compose.offline.yaml",
+                _RELEASE_OFFLINE_COMPOSE_SHA256,
+            )
+        )
+    for path, relative, digest in selected:
+        _require_regular_file(path, relative)
+        _require_reviewed_compose(root, path, relative, digest)
+    return tuple(path.resolve() for path, _relative, _digest in selected)
 
 
 def _assert_compose_identity_available(
@@ -647,6 +672,12 @@ def _assert_compose_identity_available(
     allowed = {path.resolve() for path in (allowed_config_paths or {expected})}
     if expected not in allowed:
         raise SetupError("active Compose config is outside the installation allowlist")
+    allowed_sets: set[frozenset[Path]] = set()
+    for base in (path for path in allowed if path.name == "compose.yaml"):
+        allowed_sets.add(frozenset({base}))
+        offline = base.with_name("compose.offline.yaml")
+        if offline in allowed:
+            allowed_sets.add(frozenset({base, offline}))
     for project in projects:
         if not isinstance(project, dict) or project.get("Name") != identity:
             continue
@@ -656,7 +687,7 @@ def _assert_compose_identity_available(
             if isinstance(configs, str)
             else set()
         )
-        if not configured or not configured.issubset(allowed):
+        if frozenset(configured) not in allowed_sets:
             raise SetupError(
                 f"Compose project identity {identity!r} belongs to another installation"
             )
@@ -696,7 +727,9 @@ def _require_regular_file(path: Path, description: str) -> None:
         raise SetupError(f"{description} must be a regular file")
 
 
-def _require_reviewed_compose(root: Path, compose_file: Path) -> None:
+def _require_reviewed_compose(
+    root: Path, compose_file: Path, relative: str, release_digest: str
+) -> None:
     """Accept only tracked-clean or release-digest-bound Compose bytes."""
     git = shutil.which("git")
     if git:
@@ -713,15 +746,15 @@ def _require_reviewed_compose(root: Path, compose_file: Path) -> None:
         if top.returncode == 0:
             if Path(top.stdout.strip()).resolve() != root:
                 raise SetupError("release project root must not be nested in another Git checkout")
-            _require_tracked_compose(root)
+            _require_tracked_compose(root, relative)
             return
     if _has_git_control_path(root):
         raise SetupError("release project root has ambiguous Git control metadata")
-    if not re.fullmatch(r"[0-9a-f]{64}", _RELEASE_COMPOSE_SHA256):
+    if not re.fullmatch(r"[0-9a-f]{64}", release_digest):
         raise SetupError("release Compose digest is missing or invalid")
     digest = hashlib.sha256(_read_regular_bytes(compose_file)).hexdigest()
-    if not secrets.compare_digest(digest, _RELEASE_COMPOSE_SHA256):
-        raise SetupError("release deploy/compose.yaml does not match the authenticated release")
+    if not secrets.compare_digest(digest, release_digest):
+        raise SetupError(f"release {relative} does not match the authenticated release")
 
 
 def _has_git_control_path(root: Path) -> bool:
@@ -737,7 +770,7 @@ def _has_git_control_path(root: Path) -> bool:
     return False
 
 
-def _require_tracked_compose(root: Path) -> None:
+def _require_tracked_compose(root: Path, relative: str) -> None:
     git = shutil.which("git")
     if not git:
         raise SetupError("git is required to verify the tracked Compose file")
@@ -750,7 +783,7 @@ def _require_tracked_compose(root: Path) -> None:
             text=True,
         ).stdout.strip()
         tracked = subprocess.run(
-            [git, "ls-files", "--error-unmatch", "--full-name", "--", "deploy/compose.yaml"],
+            [git, "ls-files", "--error-unmatch", "--full-name", "--", relative],
             cwd=root,
             check=False,
             capture_output=True,
@@ -768,21 +801,21 @@ def _require_tracked_compose(root: Path) -> None:
                 "--no-ext-diff",
                 "HEAD",
                 "--",
-                "deploy/compose.yaml",
+                relative,
             ],
             cwd=root,
             check=False,
             capture_output=True,
         )
     except OSError as error:
-        raise SetupError("deploy/compose.yaml must be the tracked Compose file") from error
+        raise SetupError(f"{relative} must be a tracked Compose file") from error
     if (
         Path(top).resolve() != root
         or tracked.returncode != 0
-        or tracked.stdout.strip() != "deploy/compose.yaml"
+        or tracked.stdout.strip() != relative
         or unchanged.returncode != 0
     ):
-        raise SetupError("deploy/compose.yaml must be the tracked Compose file")
+        raise SetupError(f"{relative} must be a tracked Compose file")
 
 
 def _reject_compose_injection(prefix: tuple[str, ...]) -> None:

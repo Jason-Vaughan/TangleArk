@@ -1575,7 +1575,15 @@ def test_final_release_promotes_exact_attested_candidate_without_rebuilding() ->
     assert 'test -f "$completed/$version"' in workflow
     proof = (ROOT / "scripts/prove-offline-oci-bundle.sh").read_text(encoding="utf-8")
     assert "--network none" in proof
-    assert '--volume "$temporary:$temporary"' in proof
+    assert "daemon_root=/tangleark-proof" in proof
+    assert '--volume "$temporary:$daemon_root"' in proof
+    assert '--volume "$temporary:$temporary"' not in proof
+    assert "--detach --rm --privileged" not in proof
+    assert '--host="unix://$daemon_root/socket/docker.sock"' in proof
+    assert "TANGLEARK_ARCHIVE_PATH=$daemon_root/archive" in proof
+    assert "TANGLEARK_STAGING_PATH=$daemon_root/staging" in proof
+    assert "TANGLEARK_STATUS_PATH=$daemon_root/status" in proof
+    assert 'socket="unix://$temporary/socket/docker.sock"' in proof
     assert '--volume "$source_root:$source_root:ro"' in proof
     assert 'entry.get("role") == "image"' in proof
     assert "compose up --detach --wait --pull never" in proof

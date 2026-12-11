@@ -1588,7 +1588,7 @@ def test_final_release_promotes_exact_attested_candidate_without_rebuilding() ->
     assert 'rm "$requirements"' not in builder
     assert "python3 -m pip download" not in builder
     assert (
-        'target_python=$(uv python find --no-project --managed-python --no-python-downloads \\\n'
+        "target_python=$(uv python find --no-project --managed-python --no-python-downloads \\\n"
         '    "$python_version")'
     ) in builder
     assert 'download_environment="$bundle/.pip-download-$python_version"' in builder

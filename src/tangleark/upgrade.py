@@ -494,6 +494,7 @@ def upgrade_archive(
             )
             if destination.exists():
                 shutil.rmtree(destination)
+                _fsync_directory(slots)
             artifacts = release_base / "artifacts"
             target_artifact = artifacts / target_commit
             if os.path.lexists(target_artifact):
@@ -728,8 +729,11 @@ def _recover_archive_transaction(
         unit_present=unit_presence["tangleark-software-update.timer"],
         cwd=previous,
     )
+    slots = journal.parent / "releases"
+    slots_changed = False
     if target.exists() and (previous_current is None or target != Path(previous_current)):
         shutil.rmtree(target)
+        slots_changed = True
     target_artifact = journal.parent / "artifacts" / target.name
     if os.path.lexists(target_artifact):
         info = target_artifact.lstat()
@@ -737,11 +741,13 @@ def _recover_archive_transaction(
             raise UpgradeError("interrupted target evidence path is unsafe")
         shutil.rmtree(target_artifact)
         _fsync_directory(target_artifact.parent)
-    slots = journal.parent / "releases"
     if slots.is_dir():
         for staged in slots.glob(".staged-*"):
             if staged.is_dir() and not staged.is_symlink():
                 shutil.rmtree(staged)
+                slots_changed = True
+    if slots_changed:
+        _fsync_directory(slots)
     journal.unlink()
     shutil.rmtree(unit_backup)
     (journal.parent / "rollback-root.json").unlink()

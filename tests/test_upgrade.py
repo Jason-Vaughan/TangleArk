@@ -350,6 +350,19 @@ def test_archive_upgrade_forced_health_failure_restores_previous_release(
             UpgradeError("forced manager health-check failure")
         ),
     )
+    release_root = tmp_path / "status" / "software-releases"
+    destination = release_root / "releases" / ("3" * 40)
+    original_fsync_directory = upgrade_impl._fsync_directory
+    rollback_slot_order: list[tuple[bool, bool]] = []
+
+    def observe_rollback_slot_fsync(path: Path) -> None:
+        if path == release_root / "releases":
+            rollback_slot_order.append(
+                (destination.exists(), (release_root / "transaction.json").exists())
+            )
+        original_fsync_directory(path)
+
+    monkeypatch.setattr(upgrade_impl, "_fsync_directory", observe_rollback_slot_fsync)
 
     with pytest.raises(UpgradeError, match="previous release was restored"):
         upgrade_impl.upgrade_archive(
@@ -357,7 +370,7 @@ def test_archive_upgrade_forced_health_failure_restores_previous_release(
             archive,
             "v0.1.2",
             "3" * 40,
-            release_root=tmp_path / "status" / "software-releases",
+            release_root=release_root,
             previous_commit="1" * 40,
             previous_installed_at="2026-12-01T00:00:00+00:00",
         )
@@ -367,10 +380,9 @@ def test_archive_upgrade_forced_health_failure_restores_previous_release(
     assert timer_unit.read_bytes() == b"old timer"
     assert restored_timer == [(True, True)]
     assert deployments[-1] == previous
-    release_root = tmp_path / "status" / "software-releases"
-    destination = release_root / "releases" / ("3" * 40)
     assert not destination.exists()
     assert not (release_root / "current").exists()
+    assert (False, True) in rollback_slot_order
 
 
 def test_archive_offline_install_failure_restores_prior_slot_without_reinstall(
@@ -487,6 +499,8 @@ def test_interrupted_archive_transaction_recovers_prior_pointer_and_unit(
         encoding="utf-8",
     )
     bad_slot.mkdir()
+    interrupted_stage = release_root / "releases/.staged-interrupted"
+    interrupted_stage.mkdir()
     current = release_root / "current"
     current.symlink_to(bad_slot)
     old_artifact = release_root / "artifacts" / old_slot.name
@@ -594,6 +608,22 @@ def test_interrupted_archive_transaction_recovers_prior_pointer_and_unit(
             (enabled, active)
         ),
     )
+    original_fsync_directory = upgrade_impl._fsync_directory
+    recovery_slot_order: list[tuple[bool, bool, bool, bool]] = []
+
+    def observe_recovery_slot_fsync(path: Path) -> None:
+        if path == release_root / "releases":
+            recovery_slot_order.append(
+                (
+                    bad_slot.exists(),
+                    interrupted_stage.exists(),
+                    journal.exists(),
+                    (release_root / "rollback-root.json").exists(),
+                )
+            )
+        original_fsync_directory(path)
+
+    monkeypatch.setattr(upgrade_impl, "_fsync_directory", observe_recovery_slot_fsync)
 
     monkeypatch.setattr(upgrade_impl, "_upgrade_tools", lambda: ("docker", "uv", "systemctl"))
     recovered = upgrade_impl.recover_archive_upgrade(release_root)
@@ -616,6 +646,8 @@ def test_interrupted_archive_transaction_recovers_prior_pointer_and_unit(
     }
     assert not journal.exists()
     assert not bad_slot.exists()
+    assert not interrupted_stage.exists()
+    assert (False, False, True, True) in recovery_slot_order
 
 
 def test_corrupt_recovery_journal_cannot_delete_outside_release_slots(

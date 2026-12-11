@@ -538,6 +538,54 @@ def test_archive_upgrade_forced_health_failure_restores_previous_release(
     assert rollback_slot_order.count((False, False, True)) == 2
 
 
+def test_archive_rollback_preserves_unexpected_unit_replacement_and_backup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    previous = tmp_path / "previous"
+    (previous / "deploy").mkdir(parents=True)
+    (previous / "deploy/.env").write_text("TANGLEARK_PORT=8080\n", encoding="utf-8")
+    source = tmp_path / "source/tangleark-v0.1.2"
+    (source / "deploy").mkdir(parents=True)
+    archive = tmp_path / "release.tar.gz"
+    with tarfile.open(archive, "w:gz") as bundle:
+        bundle.add(source, arcname=source.name)
+    unit = tmp_path / "tangleark-manager.service"
+    for name in upgrade_impl._TRANSACTION_UNIT_NAMES:
+        unit.with_name(name).write_bytes(f"old {name}\n".encode())
+    monkeypatch.setattr(upgrade_impl, "user_systemd_unit", lambda: unit)
+    monkeypatch.setattr(upgrade_impl, "_upgrade_tools", lambda: ("docker", "uv", "systemctl"))
+    monkeypatch.setattr(upgrade_impl, "_unit_state", lambda *_args: False)
+    monkeypatch.setattr(upgrade_impl, "_deploy", lambda *_args, **_kwargs: None)
+
+    def install_target(*_args, **_kwargs) -> None:
+        for name in upgrade_impl._TRANSACTION_UNIT_NAMES:
+            unit.with_name(name).write_bytes(f"target {name}\n".encode())
+
+    def replace_then_fail(*_args, **_kwargs) -> None:
+        unit.write_bytes(b"unexpected replacement\n")
+        raise UpgradeError("forced health failure")
+
+    monkeypatch.setattr(upgrade_impl, "_install_archive_unit", install_target)
+    monkeypatch.setattr(upgrade_impl, "_health_check_release", replace_then_fail)
+    monkeypatch.setattr(upgrade_impl, "_restore_timer_state", lambda *_args, **_kwargs: None)
+    release_root = tmp_path / "software"
+
+    with pytest.raises(UpgradeError, match="rollback also failed"):
+        upgrade_impl.upgrade_archive(
+            previous,
+            archive,
+            "v0.1.2",
+            "3" * 40,
+            release_root=release_root,
+            previous_commit="1" * 40,
+            previous_installed_at="2026-12-01T00:00:00+00:00",
+        )
+
+    assert unit.read_bytes() == b"unexpected replacement\n"
+    assert (release_root / "unit-backup/unit-owned.json").is_file()
+    assert (release_root / "transaction.json").is_file()
+
+
 def test_archive_offline_install_failure_restores_prior_slot_without_reinstall(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1300,7 +1348,7 @@ def _tools(monkeypatch, observed: list[tuple[list[str], Path]]) -> None:
     monkeypatch.setattr(upgrade_impl, "_manager_unit_installed", lambda: False)
     monkeypatch.setattr(upgrade_impl, "_install_target_unit", lambda *_args: None)
     monkeypatch.setattr(upgrade_impl, "_snapshot_unit", lambda _path: None)
-    monkeypatch.setattr(upgrade_impl, "user_systemd_unit", lambda: Path("/tmp/unit"))
+    monkeypatch.setattr(upgrade_impl, "user_systemd_unit", lambda: Path("/private/tmp/unit"))
     monkeypatch.setattr(upgrade_impl, "compose_invocation", lambda _root, prefix, **_kwargs: prefix)
     monkeypatch.setattr(
         upgrade_impl, "_assert_compose_identity_available", lambda *_args, **_kwargs: None
@@ -1368,7 +1416,7 @@ def test_failed_upgrade_redeploys_previous_exact_commit(tmp_path: Path, monkeypa
     monkeypatch.setattr(upgrade_impl, "_validate_checkout", lambda root, git: None)
     monkeypatch.setattr(upgrade_impl, "_install_target_unit", lambda *_args: None)
     monkeypatch.setattr(upgrade_impl, "_snapshot_unit", lambda _path: None)
-    monkeypatch.setattr(upgrade_impl, "user_systemd_unit", lambda: Path("/tmp/unit"))
+    monkeypatch.setattr(upgrade_impl, "user_systemd_unit", lambda: tmp_path / "unit")
     monkeypatch.setattr(upgrade_impl, "_restore_unit", lambda *_args: None)
     monkeypatch.setattr(upgrade_impl, "compose_invocation", lambda _root, prefix, **_kwargs: prefix)
     monkeypatch.setattr(
@@ -1440,6 +1488,45 @@ def test_failed_target_restores_a_previously_absent_manager_unit(
     assert not unit.exists()
 
 
+def test_standard_upgrade_rollback_preserves_unexpected_unit_replacement_and_backup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    observed: list[tuple[list[str], Path]] = []
+    root = _checkout(tmp_path / "checkout")
+    unit = tmp_path / "unit-root" / "tangleark-manager.service"
+    unit.parent.mkdir()
+    for name in upgrade_impl._TRANSACTION_UNIT_NAMES:
+        unit.with_name(name).write_bytes(f"old {name}\n".encode())
+    _tools(monkeypatch, observed)
+    monkeypatch.setattr(upgrade_impl, "user_systemd_unit", lambda: unit)
+
+    def install_target(*_args) -> None:
+        for name in upgrade_impl._TRANSACTION_UNIT_NAMES:
+            unit.with_name(name).write_bytes(f"target {name}\n".encode())
+
+    failed = False
+
+    def run(argv: list[str], *, cwd: Path) -> None:
+        nonlocal failed
+        observed.append((list(argv), cwd))
+        if Path(argv[0]).name == "uv" and not failed:
+            failed = True
+            unit.write_bytes(b"unexpected replacement\n")
+            raise UpgradeError("forced deployment failure")
+
+    monkeypatch.setattr(upgrade_impl, "_install_target_unit", install_target)
+    monkeypatch.setattr(upgrade_impl, "_run", run)
+    backup_root = tmp_path / "backups"
+
+    with pytest.raises(UpgradeError, match="rollback also failed"):
+        _upgrade(root, backup_root=backup_root, execute=True)
+
+    assert unit.read_bytes() == b"unexpected replacement\n"
+    backups = list(backup_root.iterdir())
+    assert len(backups) == 1
+    assert (backups[0] / "units/unit-owned.json").is_file()
+
+
 @pytest.mark.parametrize("previous_unit", [None, b"previous-unit\n"])
 @pytest.mark.parametrize(
     "failure_boundary",
@@ -1467,16 +1554,20 @@ def test_rollback_keeps_code_config_and_unit_coherent_at_each_boundary(
         unit.write_bytes(previous_unit)
     _tools(monkeypatch, observed)
     monkeypatch.setattr(upgrade_impl, "user_systemd_unit", lambda: unit)
-    monkeypatch.setattr(upgrade_impl, "_snapshot_unit", lambda _path: previous_unit)
+    monkeypatch.setattr(
+        upgrade_impl,
+        "_snapshot_unit",
+        lambda path: previous_unit if path.name == unit.name else None,
+    )
     monkeypatch.setattr(upgrade_impl, "_manager_unit_installed", unit.is_file)
     state = {"commit": _PREVIOUS, "failed": False}
 
     def install_target(*_args) -> None:
-        unit.parent.mkdir(parents=True, exist_ok=True)
-        unit.write_bytes(b"target-unit\n")
         if failure_boundary == "install" and not state["failed"]:
             state["failed"] = True
             raise UpgradeError("injected install failure")
+        unit.parent.mkdir(parents=True, exist_ok=True)
+        unit.write_bytes(b"target-unit\n")
 
     def matches_boundary(argv: list[str]) -> bool:
         executable = Path(argv[0]).name
@@ -1515,7 +1606,7 @@ def test_rollback_keeps_code_config_and_unit_coherent_at_each_boundary(
     assert any("daemon-reload" in command for command in commands)
     if previous_unit is None:
         assert not unit.exists()
-        if failure_boundary == "switch":
+        if failure_boundary in {"switch", "install"}:
             assert not any("disable" in command for command in commands)
         else:
             assert any("disable" in command and "--now" in command for command in commands)
@@ -1622,7 +1713,7 @@ def test_clean_host_upgrade_executes_exact_origin_tag_and_systemd(
     assert "systemctl --user daemon-reload" in commands
     assert "systemctl --user restart tangleark-manager.service" in commands
     assert "systemctl --user is-active --quiet tangleark-manager.service" in commands
-    managed_unit = unit.parent / "tangleark-managed" / unit.name
+    managed_unit = config_root / "tangleark-managed" / unit.name
     assert f"Environment=TANGLEARK_RELEASE_COMMIT={target}" in managed_unit.read_text(
         encoding="utf-8"
     )
@@ -1667,7 +1758,274 @@ def test_clean_host_failed_target_automatically_restores_previous_commit(
     assert _git(checkout, "rev-parse", "HEAD") == previous
     assert (checkout / "release.txt").read_text(encoding="utf-8") == "previous\n"
     assert unit.read_text(encoding="utf-8") == "previous-unit\n"
+    migrated_unit = config_root / "tangleark-managed" / unit.name
+    assert not migrated_unit.exists()
+    assert not migrated_unit.with_name("tangleark-software-update.service").exists()
+    assert not migrated_unit.with_name("tangleark-software-update.timer").exists()
     assert command_log.read_text(encoding="utf-8").count("up -d --wait --pull never") == 2
+
+
+def test_unit_snapshot_migrates_legacy_direct_source(tmp_path: Path) -> None:
+    config_root = tmp_path / "config"
+    corrected = config_root / "tangleark-managed" / "tangleark-manager.service"
+    legacy = config_root / "systemd" / "user" / corrected.name
+    legacy.parent.mkdir(parents=True)
+    legacy.write_bytes(b"legacy direct unit\n")
+
+    assert upgrade_impl._snapshot_migratable_unit(corrected) == b"legacy direct unit\n"
+
+
+def test_unit_snapshot_accepts_expected_prior_grouped_link_and_rejects_ambiguity(
+    tmp_path: Path,
+) -> None:
+    config_root = tmp_path / "config"
+    corrected = config_root / "tangleark-managed" / "tangleark-manager.service"
+    hierarchy = config_root / "systemd" / "user"
+    previous = hierarchy / "tangleark-managed" / corrected.name
+    direct = hierarchy / corrected.name
+    previous.parent.mkdir(parents=True)
+    previous.write_bytes(b"prior grouped unit\n")
+    direct.symlink_to(previous)
+
+    assert upgrade_impl._snapshot_migratable_unit(corrected) == b"prior grouped unit\n"
+
+    direct.unlink()
+    direct.write_bytes(b"conflicting direct unit\n")
+    with pytest.raises(UpgradeError, match="ambiguous"):
+        upgrade_impl._snapshot_migratable_unit(corrected)
+
+
+def _install_unsafe_legacy_parent(
+    config_root: Path, outside: Path, parent_kind: str, unit_name: str
+) -> Path:
+    """Install one symlinked legacy parent and return its external unit trap."""
+    hierarchy = config_root / "systemd" / "user"
+    if parent_kind == "systemd-parent":
+        outside_hierarchy = outside / "user"
+        outside_hierarchy.mkdir(parents=True)
+        (config_root / "systemd").symlink_to(outside, target_is_directory=True)
+        trap = outside_hierarchy / "tangleark-managed" / unit_name
+    elif parent_kind == "hierarchy":
+        (config_root / "systemd").mkdir()
+        hierarchy.symlink_to(outside, target_is_directory=True)
+        trap = outside / "tangleark-managed" / unit_name
+    else:
+        hierarchy.mkdir(parents=True)
+        (hierarchy / "tangleark-managed").symlink_to(outside, target_is_directory=True)
+        trap = outside / unit_name
+    trap.parent.mkdir(parents=True, exist_ok=True)
+    trap.write_bytes(b"external trap\n")
+    return trap
+
+
+@pytest.mark.parametrize("parent_kind", ["systemd-parent", "hierarchy", "prior-group"])
+def test_unit_snapshot_rejects_symlinked_legacy_parent_before_external_read(
+    tmp_path: Path, parent_kind: str
+) -> None:
+    config_root = tmp_path / "config"
+    corrected = config_root / "tangleark-managed" / "tangleark-manager.service"
+    corrected.parent.mkdir(parents=True)
+    corrected.write_bytes(b"corrected unit\n")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    trap = _install_unsafe_legacy_parent(config_root, outside, parent_kind, corrected.name)
+
+    with pytest.raises(UpgradeError, match="unsafe"):
+        upgrade_impl._snapshot_unit_topology(corrected)
+
+    assert corrected.read_bytes() == b"corrected unit\n"
+    assert trap.read_bytes() == b"external trap\n"
+
+
+@pytest.mark.parametrize("parent_kind", ["systemd-parent", "hierarchy", "prior-group"])
+def test_unit_restore_rejects_symlinked_legacy_parent_before_any_mutation(
+    tmp_path: Path, parent_kind: str
+) -> None:
+    config_root = tmp_path / "config"
+    corrected = config_root / "tangleark-managed" / "tangleark-manager.service"
+    corrected.parent.mkdir(parents=True)
+    corrected.write_bytes(b"current unit\n")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    trap = _install_unsafe_legacy_parent(config_root, outside, parent_kind, corrected.name)
+
+    with pytest.raises(UpgradeError, match="unsafe"):
+        upgrade_impl._restore_unit_topology(
+            corrected,
+            b"previous unit\n",
+            {"source": "corrected", "direct": "absent", "target": ""},
+        )
+
+    assert corrected.read_bytes() == b"current unit\n"
+    assert trap.read_bytes() == b"external trap\n"
+
+
+def test_unit_snapshot_corrected_source_works_without_legacy_directories(
+    tmp_path: Path,
+) -> None:
+    corrected = tmp_path / "config" / "tangleark-managed" / "tangleark-manager.service"
+    corrected.parent.mkdir(parents=True)
+    corrected.write_bytes(b"corrected unit\n")
+
+    assert upgrade_impl._snapshot_unit_topology(corrected) == (
+        b"corrected unit\n",
+        {"source": "corrected", "direct": "absent", "target": ""},
+    )
+
+
+@pytest.mark.parametrize("unsafe_parent", ["config-root", "source-directory"])
+@pytest.mark.parametrize("operation", ["snapshot", "restore"])
+def test_unit_topology_rejects_symlinked_corrected_parent_without_external_access(
+    tmp_path: Path, unsafe_parent: str, operation: str
+) -> None:
+    config_root = tmp_path / "config"
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    if unsafe_parent == "config-root":
+        config_root.symlink_to(outside, target_is_directory=True)
+        external_source = outside / "tangleark-managed"
+    else:
+        config_root.mkdir()
+        (config_root / "tangleark-managed").symlink_to(outside, target_is_directory=True)
+        external_source = outside
+    external_source.mkdir(exist_ok=True)
+    trap = external_source / "tangleark-manager.service"
+    trap.write_bytes(b"external trap\n")
+    corrected = config_root / "tangleark-managed" / trap.name
+
+    with pytest.raises(UpgradeError, match="unsafe"):
+        if operation == "snapshot":
+            upgrade_impl._snapshot_unit_topology(corrected)
+        else:
+            upgrade_impl._restore_unit_topology(
+                corrected,
+                b"previous unit\n",
+                {"source": "corrected", "direct": "absent", "target": ""},
+            )
+
+    assert trap.read_bytes() == b"external trap\n"
+
+
+@pytest.mark.parametrize(
+    "layout",
+    [
+        {"source": "absent", "direct": "symlink", "target": "elsewhere"},
+        {"source": "corrected", "direct": "regular", "target": ""},
+        {"source": "direct", "direct": "absent", "target": ""},
+        {"source": "corrected", "direct": "symlink", "target": "wrong-unit"},
+        {"source": "prior-grouped", "direct": "symlink", "target": "/tmp/wrong"},
+    ],
+)
+def test_unit_restore_rejects_unemittable_layout_before_mutation(
+    tmp_path: Path, layout: dict[str, str]
+) -> None:
+    corrected = tmp_path / "config" / "tangleark-managed" / "tangleark-manager.service"
+    corrected.parent.mkdir(parents=True)
+    corrected.write_bytes(b"current unit\n")
+
+    with pytest.raises(UpgradeError, match="layout is invalid"):
+        upgrade_impl._restore_unit_topology(corrected, b"previous unit\n", layout)
+
+    assert corrected.read_bytes() == b"current unit\n"
+
+
+def test_unit_set_restore_rejects_duplicate_layout_key_before_mutation(
+    tmp_path: Path,
+) -> None:
+    corrected = tmp_path / "config" / "tangleark-managed" / "tangleark-manager.service"
+    corrected.parent.mkdir(parents=True)
+    corrected.write_bytes(b"current unit\n")
+    backup = tmp_path / "unit-backup"
+    backup.mkdir()
+    (backup / "unit-layout.json").write_text(
+        '{"tangleark-manager.service":{},"tangleark-manager.service":{},'
+        '"tangleark-software-update.service":{},'
+        '"tangleark-software-update.timer":{}}',
+        encoding="utf-8",
+    )
+
+    with pytest.raises(UpgradeError, match="layout is invalid"):
+        upgrade_impl._restore_unit_set(
+            corrected,
+            backup,
+            {name: False for name in upgrade_impl._TRANSACTION_UNIT_NAMES},
+        )
+
+    assert corrected.read_bytes() == b"current unit\n"
+
+
+@pytest.mark.parametrize("corruption", ["digest", "layout", "identity"])
+def test_unit_set_restore_rejects_malformed_ownership_before_mutation(
+    tmp_path: Path, corruption: str
+) -> None:
+    manager = tmp_path / "unit-root" / "tangleark-manager.service"
+    manager.parent.mkdir()
+    for name in upgrade_impl._TRANSACTION_UNIT_NAMES:
+        manager.with_name(name).write_bytes(f"previous {name}\n".encode())
+    backup = tmp_path / "unit-backup"
+    presence = upgrade_impl._snapshot_unit_set(manager, backup)
+    for name in upgrade_impl._TRANSACTION_UNIT_NAMES:
+        manager.with_name(name).write_bytes(f"target {name}\n".encode())
+    upgrade_impl._record_unit_set_ownership(manager, backup)
+    ownership_path = backup / "unit-owned.json"
+    ownership = json.loads(ownership_path.read_text(encoding="utf-8"))
+    entry = ownership[manager.name]
+    if corruption == "digest":
+        entry["sha256"] = "not-a-sha"
+    elif corruption == "layout":
+        entry["layout"] = {"source": "absent", "direct": "symlink", "target": "x"}
+    else:
+        entry["identities"]["corrected"]["device"] = True
+    ownership_path.write_text(json.dumps(ownership), encoding="utf-8")
+
+    with pytest.raises(UpgradeError, match="ownership is invalid"):
+        upgrade_impl._restore_unit_set(manager, backup, presence, enforce_ownership=True)
+
+    for name in upgrade_impl._TRANSACTION_UNIT_NAMES:
+        assert manager.with_name(name).read_bytes() == f"target {name}\n".encode()
+
+
+def test_descriptor_restore_write_rejects_zero_progress(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    directory = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    monkeypatch.setattr(upgrade_impl.os, "write", lambda *_args: 0)
+    try:
+        with pytest.raises(UpgradeError, match="no progress"):
+            upgrade_impl._write_regular_at(directory, "unit.service", b"content")
+    finally:
+        os.close(directory)
+
+    assert not (tmp_path / "unit.service").exists()
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_unit_set_restore_recovers_exact_prior_grouped_link_topology(
+    tmp_path: Path,
+) -> None:
+    config_root = tmp_path / "config"
+    corrected = config_root / "tangleark-managed" / "tangleark-manager.service"
+    hierarchy = config_root / "systemd" / "user"
+    previous = hierarchy / "tangleark-managed" / corrected.name
+    direct = hierarchy / corrected.name
+    previous.parent.mkdir(parents=True)
+    previous.write_bytes(b"prior grouped unit\n")
+    relative_target = Path("tangleark-managed") / corrected.name
+    direct.symlink_to(relative_target)
+    backup = tmp_path / "unit-backup"
+
+    presence = upgrade_impl._snapshot_unit_set(corrected, backup)
+    previous.unlink()
+    direct.unlink()
+    corrected.parent.mkdir(parents=True)
+    corrected.write_bytes(b"target unit\n")
+    direct.symlink_to(corrected)
+
+    upgrade_impl._restore_unit_set(corrected, backup, presence)
+
+    assert not corrected.exists()
+    assert previous.read_bytes() == b"prior grouped unit\n"
+    assert os.readlink(direct) == str(relative_target)
 
 
 def shutil_which(name: str) -> str | None:
@@ -1853,6 +2211,10 @@ set -eu
 printf '%s' "$(basename "$0")" >> "$TANGLEARK_TEST_COMMAND_LOG"
 printf ' %s' "$@" >> "$TANGLEARK_TEST_COMMAND_LOG"
 printf '\\n' >> "$TANGLEARK_TEST_COMMAND_LOG"
+if [ "$(basename "$0")" = systemctl ] && [ "${1-}" = --user ] && [ "${2-}" = link ]; then
+ mkdir -p "$XDG_CONFIG_HOME/systemd/user"
+ ln -sfn "$4" "$XDG_CONFIG_HOME/systemd/user/$(basename "$4")"
+fi
 if [ "$(basename "$0")" = docker ]; then
  case " $* " in *" up "*)
   marker="${TANGLEARK_TEST_FAIL_TARGET_ONCE-}"

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import importlib.util
 import json
@@ -29,6 +30,11 @@ from tangleark.setup import (
     SetupError,
     SetupPlan,
     _assert_compose_identity_available,
+    _legacy_user_systemd_unit_paths,
+    _link_user_units,
+    _open_directory_at,
+    _open_nofollow_directory,
+    _require_real_directory_if_present,
     atomic_write,
     compose_invocation,
     install_manager_service,
@@ -418,6 +424,7 @@ def upgrade_archive(
             config_path=config_path,
             installed_at=target_installed_at,
         )
+        _record_unit_set_ownership(unit_path, unit_backup)
         _deploy(
             destination,
             docker,
@@ -472,7 +479,7 @@ def upgrade_archive(
             previous_plan = _ensure_offline_images(docker, previous_images)
             if previous_plan:
                 _validate_offline_compose_plan(previous, previous_plan)
-            _restore_unit_set(unit_path, unit_backup, unit_presence)
+            _restore_unit_set(unit_path, unit_backup, unit_presence, enforce_ownership=True)
             _restore_current(current, previous_current)
             _deploy(
                 previous,
@@ -581,26 +588,114 @@ _TRANSACTION_UNIT_NAMES = (
 def _snapshot_unit_set(manager_path: Path, backup: Path) -> dict[str, bool]:
     backup.mkdir(parents=True, exist_ok=False, mode=0o700)
     presence: dict[str, bool] = {}
+    layouts: dict[str, dict[str, str]] = {}
     for name in _TRANSACTION_UNIT_NAMES:
         path = manager_path.parent / name
-        content = _snapshot_unit(path)
+        content, layout = _snapshot_unit_topology(path)
         presence[name] = content is not None
+        layouts[name] = layout
         if content is not None:
             _write_regular(backup / name, content)
+    _write_regular(
+        backup / "unit-layout.json",
+        (json.dumps(layouts, sort_keys=True) + "\n").encode(),
+    )
+    _write_regular(backup / "unit-owned.json", b'{"state":"pending"}\n')
     _fsync_directory(backup)
     _fsync_directory(backup.parent)
     return presence
 
 
-def _restore_unit_set(manager_path: Path, backup: Path, presence: dict[str, bool]) -> None:
+def _restore_unit_set(
+    manager_path: Path,
+    backup: Path,
+    presence: dict[str, bool],
+    *,
+    enforce_ownership: bool = False,
+) -> None:
     if set(presence) != set(_TRANSACTION_UNIT_NAMES) or any(
         type(value) is not bool for value in presence.values()
     ):
         raise UpgradeError("software update journal has invalid unit presence state")
-    for name in _TRANSACTION_UNIT_NAMES:
-        content = _read_regular(backup / name, f"previous {name}") if presence[name] else None
-        _restore_unit(manager_path.parent / name, content)
+    layout_path = backup / "unit-layout.json"
+    if layout_path.exists():
+        try:
+            layouts = json.loads(
+                _read_regular(layout_path, "unit layout"),
+                object_pairs_hook=_reject_duplicate_json_keys,
+            )
+        except (json.JSONDecodeError, ValueError) as error:
+            raise UpgradeError("software update unit layout is invalid") from error
+        if not isinstance(layouts, dict) or set(layouts) != set(_TRANSACTION_UNIT_NAMES):
+            raise UpgradeError("software update unit layout is invalid")
+        ownership = _read_unit_ownership(backup, manager_path)
+        for name in _TRANSACTION_UNIT_NAMES:
+            content = _read_regular(backup / name, f"previous {name}") if presence[name] else None
+            owned = ownership.get(name) if ownership.get("state") == "owned" else None
+            _restore_unit_topology(
+                manager_path.parent / name,
+                content,
+                layouts[name],
+                owned=owned,
+                enforce_ownership=enforce_ownership and bool(ownership),
+            )
+    else:
+        for name in _TRANSACTION_UNIT_NAMES:
+            content = _read_regular(backup / name, f"previous {name}") if presence[name] else None
+            _restore_unit(manager_path.parent / name, content)
+    try:
+        parent_info = manager_path.parent.lstat()
+    except FileNotFoundError:
+        return
+    if not stat.S_ISDIR(parent_info.st_mode):
+        raise UpgradeError("manager unit source directory is unsafe")
     _fsync_directory(manager_path.parent)
+
+
+def _record_unit_set_ownership(manager_path: Path, backup: Path) -> None:
+    """Seal the exact post-install unit state that rollback is allowed to remove."""
+    units: dict[str, object] = {"state": "owned"}
+    for name in _TRANSACTION_UNIT_NAMES:
+        path = manager_path.parent / name
+        content, layout = _snapshot_unit_topology_with(path, _snapshot_unit_actual)
+        if _legacy_user_systemd_unit_paths(path) and (
+            content is None or layout["source"] != "corrected" or layout["direct"] != "symlink"
+        ):
+            raise UpgradeError("installed manager unit topology is unsafe")
+        units[name] = {
+            "layout": layout,
+            "sha256": hashlib.sha256(content).hexdigest() if content is not None else None,
+            "identities": _unit_candidate_identities(path),
+        }
+    _write_regular(
+        backup / "unit-owned.json",
+        (json.dumps(units, sort_keys=True) + "\n").encode(),
+    )
+    _fsync_directory(backup)
+
+
+def _read_unit_ownership(backup: Path, manager_path: Path) -> dict[str, object]:
+    path = backup / "unit-owned.json"
+    try:
+        raw = _read_regular(path, "unit ownership")
+    except UpgradeError as error:
+        if isinstance(error.__cause__, FileNotFoundError):
+            return {}
+        raise
+    try:
+        value = json.loads(raw, object_pairs_hook=_reject_duplicate_json_keys)
+    except (json.JSONDecodeError, ValueError) as error:
+        raise UpgradeError("software update unit ownership is invalid") from error
+    if not isinstance(value, dict) or value.get("state") not in {"pending", "owned"}:
+        raise UpgradeError("software update unit ownership is invalid")
+    if value["state"] == "pending" and set(value) != {"state"}:
+        raise UpgradeError("software update unit ownership is invalid")
+    if value["state"] == "owned" and set(value) != {"state", *_TRANSACTION_UNIT_NAMES}:
+        raise UpgradeError("software update unit ownership is invalid")
+    if value["state"] == "owned":
+        for name in _TRANSACTION_UNIT_NAMES:
+            _validate_owned_unit_entry(manager_path.parent / name, value[name])
+    return value
 
 
 def _unit_state(systemctl: str, verb: str, unit: str, cwd: Path) -> bool:
@@ -742,7 +837,7 @@ def _recover_archive_transaction(
     previous_plan = _ensure_offline_images(docker, previous_images)
     if previous_plan:
         _validate_offline_compose_plan(previous, previous_plan)
-    _restore_unit_set(user_systemd_unit(), unit_backup, unit_presence)
+    _restore_unit_set(user_systemd_unit(), unit_backup, unit_presence, enforce_ownership=True)
     _restore_current(current, previous_current)
     _deploy(
         previous,
@@ -1303,6 +1398,7 @@ def rollback_archive_release(
         _install_archive_unit(
             target, commit, tag, config_path=config_path, installed_at=installed_at
         )
+        _record_unit_set_ownership(unit_path, unit_backup)
         _deploy(
             target,
             docker,
@@ -1317,7 +1413,7 @@ def rollback_archive_release(
     except (OSError, SetupError, UpgradeError) as error:
         # The old image plan was verified before changing the durable selection.
         _restore_current(current, old_target)
-        _restore_unit_set(unit_path, unit_backup, unit_presence)
+        _restore_unit_set(unit_path, unit_backup, unit_presence, enforce_ownership=True)
         _deploy(
             Path(old_target),
             docker,
@@ -1413,11 +1509,7 @@ def _install_archive_unit(
             release_installed_at=installed_at,
         )
         manager_unit = user_systemd_unit()
-        for name in _TRANSACTION_UNIT_NAMES:
-            _run(
-                ["systemctl", "--user", "link", "--force", str(manager_unit.parent / name)],
-                cwd=root,
-            )
+        _link_user_units(manager_unit, "systemctl", root, _run)
     except (SetupError, TypeError) as error:
         raise UpgradeError(f"target manager unit could not be installed: {error}") from error
 
@@ -1555,20 +1647,26 @@ def upgrade(
         )
 
     unit_path = user_systemd_unit()
-    previous_unit = _snapshot_unit(unit_path)
+    unit_presence = _snapshot_unit_set(unit_path, backup / "units")
     try:
         _run([git, "switch", "--detach", transition.target_commit], cwd=root)
         _write_regular(env_path, env_bytes)
         _install_target_unit(root, git, transition.target_commit)
+        _record_unit_set_ownership(unit_path, backup / "units")
         _deploy(root, docker, uv, systemctl)
     except (UpgradeError, SetupError, OSError) as error:
         try:
-            if previous_unit is None:
+            if not unit_presence["tangleark-manager.service"]:
                 _deactivate_target_unit(unit_path, systemctl, root)
             _run([git, "switch", "--detach", transition.previous_commit], cwd=root)
             _write_regular(env_path, env_bytes)
-            _restore_unit(unit_path, previous_unit)
-            if previous_unit is None:
+            _restore_unit_set(
+                unit_path,
+                backup / "units",
+                unit_presence,
+                enforce_ownership=True,
+            )
+            if not unit_presence["tangleark-manager.service"]:
                 _run([systemctl, "--user", "daemon-reload"], cwd=root)
             _deploy(root, docker, uv, systemctl)
         except (UpgradeError, SetupError, OSError) as rollback_error:
@@ -1794,11 +1892,7 @@ def _install_target_unit(root: Path, git: str, commit: str) -> None:
     try:
         manager_unit = installer(plan, release_commit=commit)
         if isinstance(manager_unit, Path):
-            for name in _TRANSACTION_UNIT_NAMES:
-                _run(
-                    ["systemctl", "--user", "link", "--force", str(manager_unit.parent / name)],
-                    cwd=root,
-                )
+            _link_user_units(manager_unit, "systemctl", root, _run)
     except SetupError as error:
         raise UpgradeError(str(error)) from error
 
@@ -2122,6 +2216,443 @@ def _snapshot_unit(path: Path) -> bytes | None:
         if isinstance(error.__cause__, FileNotFoundError):
             return None
         raise
+
+
+def _snapshot_migratable_unit(path: Path) -> bytes | None:
+    """Snapshot the corrected source or one unambiguous legacy source."""
+    return _snapshot_unit_topology(path)[0]
+
+
+def _snapshot_unit_topology(path: Path) -> tuple[bytes | None, dict[str, str]]:
+    """Snapshot one unit and its validated corrected/legacy source topology."""
+    return _snapshot_unit_topology_with(path, _snapshot_unit)
+
+
+def _snapshot_unit_topology_with(
+    path: Path, snapshotter: Callable[[Path], bytes | None]
+) -> tuple[bytes | None, dict[str, str]]:
+    """Inspect unit topology with an explicit regular-file reader."""
+    _preflight_corrected_unit_hierarchy(path)
+    corrected = snapshotter(path)
+    legacy_paths = _legacy_user_systemd_unit_paths(path)
+    if not legacy_paths:
+        source = "corrected" if corrected is not None else "absent"
+        return corrected, {"source": source, "direct": "absent", "target": ""}
+    previous_source, direct_unit = legacy_paths
+    _preflight_legacy_unit_hierarchy(previous_source, direct_unit)
+    previous = snapshotter(previous_source)
+    if corrected is not None and previous is not None:
+        raise UpgradeError("legacy manager unit sources are ambiguous")
+    try:
+        direct_info = direct_unit.lstat()
+    except FileNotFoundError:
+        direct_kind = "absent"
+        direct_target = ""
+        direct = None
+    else:
+        if stat.S_ISLNK(direct_info.st_mode):
+            direct_kind = "symlink"
+            direct_target = os.readlink(direct_unit)
+            direct = None
+        elif stat.S_ISREG(direct_info.st_mode):
+            direct_kind = "regular"
+            direct_target = ""
+            direct = snapshotter(direct_unit)
+        else:
+            raise UpgradeError("legacy manager unit entry is unsafe")
+    source_path = (
+        path if corrected is not None else previous_source if previous is not None else None
+    )
+    content = corrected if corrected is not None else previous
+    source = (
+        "corrected"
+        if corrected is not None
+        else "prior-grouped"
+        if previous is not None
+        else "absent"
+    )
+    if direct_kind == "regular":
+        if content is not None:
+            raise UpgradeError("legacy manager unit sources are ambiguous")
+        content = direct
+        source = "direct"
+        source_path = direct_unit
+    if direct_kind == "symlink":
+        try:
+            linked_source = direct_unit.resolve(strict=True)
+            expected_source = source_path.resolve(strict=True) if source_path is not None else None
+        except OSError as error:
+            raise UpgradeError("legacy manager unit link is unsafe") from error
+        if expected_source is None or linked_source != expected_source:
+            raise UpgradeError("legacy manager unit link is unsafe")
+    return content, {"source": source, "direct": direct_kind, "target": direct_target}
+
+
+def _restore_unit_topology(
+    path: Path,
+    content: bytes | None,
+    layout: object,
+    *,
+    owned: object = None,
+    enforce_ownership: bool = False,
+) -> None:
+    """Restore one previously validated unit source topology exactly."""
+    validated = _validate_unit_layout(path, content is not None, layout)
+    if validated is None:
+        raise UpgradeError("software update unit layout is invalid")
+    source, direct_kind, target, previous_source, direct_unit = validated
+    _preflight_corrected_unit_hierarchy(path)
+    if previous_source is not None and direct_unit is not None:
+        _preflight_legacy_unit_hierarchy(previous_source, direct_unit)
+    current_content, current_layout = _snapshot_unit_topology_with(path, _snapshot_unit_actual)
+    if current_content == content and current_layout == layout:
+        return
+    current_identities = _unit_candidate_identities(path)
+    if enforce_ownership and not _matches_owned_unit(
+        owned, current_content, current_layout, current_identities
+    ):
+        raise UpgradeError("manager unit restore found an unexpected replacement")
+    _replace_unit_topology_at(
+        path,
+        previous_source,
+        direct_unit,
+        content,
+        source,
+        direct_kind,
+        target,
+        current_identities,
+    )
+
+
+def _matches_owned_unit(
+    owned: object,
+    content: bytes | None,
+    layout: dict[str, str],
+    identities: dict[str, object],
+) -> bool:
+    """Return whether current state is exactly the sealed target-owned state."""
+    return bool(
+        isinstance(owned, dict)
+        and set(owned) == {"layout", "sha256", "identities"}
+        and owned["layout"] == layout
+        and owned["identities"] == identities
+        and (
+            (content is None and owned["sha256"] is None)
+            or (
+                content is not None
+                and isinstance(owned["sha256"], str)
+                and hashlib.sha256(content).hexdigest() == owned["sha256"]
+            )
+        )
+    )
+
+
+def _validate_unit_layout(
+    path: Path, content_present: bool, layout: object
+) -> tuple[str, str, str, Path | None, Path | None] | None:
+    """Validate exactly the topology states emitted by the snapshotter."""
+    if not isinstance(layout, dict) or set(layout) != {"source", "direct", "target"}:
+        return None
+    source = layout["source"]
+    direct_kind = layout["direct"]
+    target = layout["target"]
+    if not all(isinstance(value, str) for value in (source, direct_kind, target)):
+        return None
+    legacy = _legacy_user_systemd_unit_paths(path)
+    previous, direct = legacy if legacy else (None, None)
+    if (source, direct_kind, bool(target)) not in {
+        ("absent", "absent", False),
+        ("corrected", "absent", False),
+        ("corrected", "symlink", True),
+        ("prior-grouped", "absent", False),
+        ("prior-grouped", "symlink", True),
+        ("direct", "regular", False),
+    } or (source != "absent") != content_present:
+        return None
+    if not legacy and source not in {"absent", "corrected"}:
+        return None
+    if direct_kind == "symlink":
+        selected = path if source == "corrected" else previous
+        if direct is None or selected is None:
+            return None
+        linked = Path(target)
+        linked = linked if linked.is_absolute() else direct.parent / linked
+        if Path(os.path.abspath(linked)) != selected:
+            return None
+    return source, direct_kind, target, previous, direct
+
+
+def _validate_owned_unit_entry(path: Path, entry: object) -> None:
+    """Reject malformed ownership receipts before rollback considers mutation."""
+    invalid = "software update unit ownership is invalid"
+    if not isinstance(entry, dict) or set(entry) != {"layout", "sha256", "identities"}:
+        raise UpgradeError(invalid)
+    digest = entry["sha256"]
+    if digest is not None and (
+        not isinstance(digest, str) or re.fullmatch(r"[0-9a-f]{64}", digest) is None
+    ):
+        raise UpgradeError(invalid)
+    validated = _validate_unit_layout(path, digest is not None, entry["layout"])
+    identities = entry["identities"]
+    if (
+        validated is None
+        or not isinstance(identities, dict)
+        or set(identities)
+        != {
+            "corrected",
+            "prior-grouped",
+            "direct",
+        }
+    ):
+        raise UpgradeError(invalid)
+    for identity in identities.values():
+        _validate_unit_identity(identity)
+    source, direct_kind, target, _previous, _direct = validated
+    selected_key = {
+        "absent": None,
+        "corrected": "corrected",
+        "prior-grouped": "prior-grouped",
+        "direct": "direct",
+    }[source]
+    for key in ("corrected", "prior-grouped"):
+        identity = identities[key]
+        should_exist = key == selected_key
+        if should_exist != bool(isinstance(identity, dict) and stat.S_ISREG(identity["mode"])):
+            raise UpgradeError(invalid)
+    direct_identity = identities["direct"]
+    if direct_kind == "absent" and direct_identity is not None:
+        raise UpgradeError(invalid)
+    if direct_kind == "regular" and not (
+        isinstance(direct_identity, dict) and stat.S_ISREG(direct_identity["mode"])
+    ):
+        raise UpgradeError(invalid)
+    if direct_kind == "symlink" and not (
+        isinstance(direct_identity, dict)
+        and stat.S_ISLNK(direct_identity["mode"])
+        and direct_identity.get("target") == target
+    ):
+        raise UpgradeError(invalid)
+
+
+def _validate_unit_identity(identity: object) -> None:
+    invalid = "software update unit ownership is invalid"
+    if identity is None:
+        return
+    if not isinstance(identity, dict) or set(identity) not in (
+        {"device", "inode", "mode"},
+        {"device", "inode", "mode", "target"},
+    ):
+        raise UpgradeError(invalid)
+    for field in ("device", "inode", "mode"):
+        if type(identity[field]) is not int or identity[field] < 0:
+            raise UpgradeError(invalid)
+    is_link = stat.S_ISLNK(identity["mode"])
+    if is_link != ("target" in identity) or (is_link and not isinstance(identity["target"], str)):
+        raise UpgradeError(invalid)
+    if not (stat.S_ISREG(identity["mode"]) or is_link):
+        raise UpgradeError(invalid)
+
+
+def _unit_candidate_identities(path: Path) -> dict[str, object]:
+    """Capture no-follow identities for corrected, grouped, and direct entries."""
+    legacy = _legacy_user_systemd_unit_paths(path)
+    previous, direct = legacy if legacy else (None, None)
+    return {
+        "corrected": _path_identity(path),
+        "prior-grouped": _path_identity(previous) if previous is not None else None,
+        "direct": _path_identity(direct) if direct is not None else None,
+    }
+
+
+def _path_identity(path: Path) -> dict[str, object] | None:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    identity: dict[str, object] = {
+        "device": info.st_dev,
+        "inode": info.st_ino,
+        "mode": info.st_mode,
+    }
+    if stat.S_ISLNK(info.st_mode):
+        identity["target"] = os.readlink(path)
+    return identity
+
+
+def _snapshot_unit_actual(path: Path) -> bytes | None:
+    """Read current rollback state without test/backup snapshot indirection."""
+    try:
+        return _read_regular(path, "manager unit")
+    except UpgradeError as error:
+        if isinstance(error.__cause__, FileNotFoundError):
+            return None
+        raise
+
+
+def _replace_unit_topology_at(
+    path: Path,
+    previous_source: Path | None,
+    direct_unit: Path | None,
+    content: bytes | None,
+    source: str,
+    direct_kind: str,
+    target: str,
+    expected_identities: dict[str, object],
+) -> None:
+    """Restore topology through held no-follow directory descriptors."""
+    config_fd = source_fd = systemd_fd = hierarchy_fd = prior_fd = None
+    try:
+        try:
+            config_fd = _open_nofollow_directory(path.parent.parent, create=True)
+            source_fd = _open_optional_directory_at(config_fd, path.parent.name)
+            systemd_fd = _open_optional_directory_at(config_fd, "systemd")
+            if systemd_fd is not None:
+                hierarchy_fd = _open_optional_directory_at(systemd_fd, "user")
+            if hierarchy_fd is not None:
+                prior_fd = _open_optional_directory_at(hierarchy_fd, "tangleark-managed")
+        except (OSError, SetupError) as error:
+            raise UpgradeError("manager unit restore hierarchy is unsafe") from error
+        actual = {
+            "corrected": _identity_at(source_fd, path.name),
+            "prior-grouped": _identity_at(prior_fd, path.name),
+            "direct": _identity_at(hierarchy_fd, path.name),
+        }
+        if actual != expected_identities:
+            raise UpgradeError("manager unit restore found an unexpected replacement")
+        for descriptor, name in (
+            (source_fd, path.name),
+            (prior_fd, path.name),
+            (hierarchy_fd, path.name),
+        ):
+            if descriptor is not None and _identity_at(descriptor, name) is not None:
+                os.unlink(name, dir_fd=descriptor)
+                os.fsync(descriptor)
+        if content is not None:
+            if source == "corrected":
+                source_fd = source_fd or _create_directory_at(config_fd, path.parent.name)
+                destination_fd = source_fd
+            elif source == "prior-grouped":
+                systemd_fd = systemd_fd or _create_directory_at(config_fd, "systemd")
+                hierarchy_fd = hierarchy_fd or _create_directory_at(systemd_fd, "user")
+                prior_fd = prior_fd or _create_directory_at(hierarchy_fd, "tangleark-managed")
+                destination_fd = prior_fd
+            elif source == "direct":
+                systemd_fd = systemd_fd or _create_directory_at(config_fd, "systemd")
+                hierarchy_fd = hierarchy_fd or _create_directory_at(systemd_fd, "user")
+                destination_fd = hierarchy_fd
+            else:
+                raise UpgradeError("software update unit layout is invalid")
+            _write_regular_at(destination_fd, path.name, content)
+        if direct_kind == "symlink":
+            systemd_fd = systemd_fd or _create_directory_at(config_fd, "systemd")
+            hierarchy_fd = hierarchy_fd or _create_directory_at(systemd_fd, "user")
+            os.symlink(target, path.name, dir_fd=hierarchy_fd)
+            os.fsync(hierarchy_fd)
+        if prior_fd is not None and source != "prior-grouped":
+            os.close(prior_fd)
+            prior_fd = None
+            try:
+                os.rmdir("tangleark-managed", dir_fd=hierarchy_fd)
+            except OSError:
+                pass
+            else:
+                os.fsync(hierarchy_fd)
+    finally:
+        for descriptor in (prior_fd, hierarchy_fd, systemd_fd, source_fd, config_fd):
+            if descriptor is not None:
+                os.close(descriptor)
+
+
+def _open_optional_directory_at(parent: int, name: str) -> int | None:
+    try:
+        return _open_directory_at(parent, name)
+    except FileNotFoundError:
+        return None
+
+
+def _create_directory_at(parent: int, name: str) -> int:
+    with contextlib.suppress(FileExistsError):
+        os.mkdir(name, mode=0o700, dir_fd=parent)
+    try:
+        return _open_directory_at(parent, name)
+    except OSError as error:
+        raise UpgradeError("manager unit restore hierarchy is unsafe") from error
+
+
+def _identity_at(directory: int | None, name: str) -> dict[str, object] | None:
+    if directory is None:
+        return None
+    try:
+        info = os.stat(name, dir_fd=directory, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+    identity: dict[str, object] = {
+        "device": info.st_dev,
+        "inode": info.st_ino,
+        "mode": info.st_mode,
+    }
+    if stat.S_ISLNK(info.st_mode):
+        identity["target"] = os.readlink(name, dir_fd=directory)
+    return identity
+
+
+def _write_regular_at(directory: int, name: str, content: bytes) -> None:
+    """Atomically write one mode-0600 file relative to a trusted directory."""
+    temporary = f".{name}.restore-{secrets.token_hex(16)}"
+    descriptor = None
+    try:
+        descriptor = os.open(
+            temporary,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+            0o600,
+            dir_fd=directory,
+        )
+        view = memoryview(content)
+        while view:
+            written = os.write(descriptor, view)
+            if written <= 0:
+                raise UpgradeError("manager unit restore write made no progress")
+            view = view[written:]
+        os.fsync(descriptor)
+        os.close(descriptor)
+        descriptor = None
+        os.replace(temporary, name, src_dir_fd=directory, dst_dir_fd=directory)
+        os.fsync(directory)
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(temporary, dir_fd=directory)
+
+
+def _preflight_legacy_unit_hierarchy(previous_source: Path, direct_unit: Path) -> None:
+    """Reject unsafe legacy parents before reading or mutating their children."""
+    hierarchy = direct_unit.parent
+    try:
+        _require_real_directory_if_present(hierarchy.parent, "systemd configuration directory")
+        _require_real_directory_if_present(hierarchy, "user unit hierarchy")
+        _require_real_directory_if_present(previous_source.parent, "legacy grouped unit directory")
+    except SetupError as error:
+        raise UpgradeError(str(error)) from error
+
+
+def _preflight_corrected_unit_hierarchy(path: Path) -> None:
+    """Reject unsafe corrected-source parents before accessing the unit."""
+    try:
+        _require_real_directory_if_present(path.parent.parent, "user configuration directory")
+        _require_real_directory_if_present(path.parent, "manager unit source directory")
+    except SetupError as error:
+        raise UpgradeError(str(error)) from error
+
+
+def _reject_duplicate_json_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    """Build a JSON object while rejecting every duplicate member name."""
+    result: dict[str, object] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate JSON key")
+        result[key] = value
+    return result
 
 
 def _restore_unit(path: Path, previous: bytes | None) -> None:

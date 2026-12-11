@@ -890,6 +890,20 @@ def test_user_unit_source_is_outside_systemd_load_hierarchy(tmp_path: Path, monk
     assert config_root / "systemd" / "user" not in unit.parents
 
 
+def test_descriptor_link_verifier_rejects_relative_target(tmp_path: Path) -> None:
+    source = tmp_path / "source/tangleark-manager.service"
+    source.parent.mkdir()
+    source.write_text("unit\n", encoding="utf-8")
+    hierarchy = tmp_path / "systemd/user"
+    hierarchy.mkdir(parents=True)
+    (hierarchy / source.name).symlink_to(os.path.relpath(source, hierarchy))
+    directory = os.open(hierarchy, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        assert not setup_impl._is_expected_unit_link_at(directory, source.name, source)
+    finally:
+        os.close(directory)
+
+
 def test_user_unit_link_transaction_replaces_legacy_direct_file(tmp_path: Path) -> None:
     config_root = tmp_path / "config"
     source_root = config_root / "tangleark-managed"
@@ -945,25 +959,24 @@ def test_user_unit_link_transaction_restores_legacy_file_after_partial_failure(
     legacy.chmod(0o640)
     linked = 0
     events: list[str] = []
-    real_replace = os.replace
+    real_rename = os.rename
+    real_symlink = os.symlink
 
-    def replace(source, destination) -> None:
-        events.append(f"move:{Path(source).name}->{Path(destination).name}")
-        real_replace(source, destination)
+    def rename(source, destination, **kwargs) -> None:
+        events.append(f"move:{source}->{destination}")
+        real_rename(source, destination, **kwargs)
 
-    monkeypatch.setattr(setup_impl.os, "replace", replace)
+    monkeypatch.setattr(setup_impl.os, "rename", rename)
 
-    def fail_second_link(arguments: list[str], *, cwd: Path) -> None:
+    def fail_second_link(source, destination, **kwargs) -> None:
         nonlocal linked
-        del cwd
-        source = Path(arguments[-1])
-        destination = hierarchy / source.name
-        events.append(f"link:{source.name}")
-        assert not os.path.lexists(destination)
+        events.append(f"link:{destination}")
         if linked == links_before_failure:
             raise SetupError("simulated systemctl link failure")
-        destination.symlink_to(source)
+        real_symlink(source, destination, **kwargs)
         linked += 1
+
+    monkeypatch.setattr(setup_impl.os, "symlink", fail_second_link)
 
     with pytest.raises(SetupError, match="simulated"):
         setup_impl._link_user_units(source_root / names[0], "systemctl", tmp_path, fail_second_link)
@@ -1120,7 +1133,7 @@ def test_user_unit_link_rejects_symlinked_parents_without_external_mutation(
 
 
 def test_user_unit_link_rollback_does_not_clobber_unexpected_replacement(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     config_root = tmp_path / "config"
     source_root = config_root / "tangleark-managed"
@@ -1139,19 +1152,19 @@ def test_user_unit_link_rollback_does_not_clobber_unexpected_replacement(
     legacy = hierarchy / names[0]
     legacy.write_text("legacy direct unit\n", encoding="utf-8")
     calls = 0
+    real_symlink = os.symlink
 
-    def replace_then_fail(arguments: list[str], *, cwd: Path) -> None:
+    def replace_then_fail(source, destination, **kwargs) -> None:
         nonlocal calls
-        del cwd
-        source = Path(arguments[-1])
-        destination = hierarchy / source.name
         if calls == 1:
             manager_link = hierarchy / names[0]
             manager_link.unlink()
             manager_link.write_text("unexpected replacement\n", encoding="utf-8")
             raise SetupError("simulated concurrent replacement")
-        destination.symlink_to(source)
+        real_symlink(source, destination, **kwargs)
         calls += 1
+
+    monkeypatch.setattr(setup_impl.os, "symlink", replace_then_fail)
 
     with pytest.raises(SetupError, match="rollback failed"):
         setup_impl._link_user_units(
@@ -1166,6 +1179,68 @@ def test_user_unit_link_rollback_does_not_clobber_unexpected_replacement(
     )
     assert not os.path.lexists(hierarchy / names[1])
     assert not os.path.lexists(hierarchy / names[2])
+
+
+@pytest.mark.parametrize("swap_phase", ["before-first-move", "during-rollback"])
+def test_user_unit_link_parent_swap_never_mutates_external_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, swap_phase: str
+) -> None:
+    config_root = tmp_path / "config"
+    source_root = config_root / "tangleark-managed"
+    source_root.mkdir(parents=True)
+    names = (
+        "tangleark-manager.service",
+        "tangleark-software-update.service",
+        "tangleark-software-update.timer",
+    )
+    for name in names:
+        source = source_root / name
+        source.write_text(f"new {name}\n", encoding="utf-8")
+        source.chmod(0o600)
+    hierarchy = config_root / "systemd" / "user"
+    hierarchy.mkdir(parents=True)
+    (hierarchy / names[0]).write_text("legacy unit\n", encoding="utf-8")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    marker = outside / "marker"
+    marker.write_text("unchanged\n", encoding="utf-8")
+    displaced = config_root / "displaced-systemd"
+    real_rename = os.rename
+    real_symlink = os.symlink
+    swapped = False
+    link_calls = 0
+
+    def swap_parent() -> None:
+        nonlocal swapped
+        real_rename(config_root / "systemd", displaced)
+        real_symlink(outside, config_root / "systemd", target_is_directory=True)
+        swapped = True
+
+    def rename(source, destination, **kwargs) -> None:
+        if swap_phase == "before-first-move" and not swapped:
+            swap_parent()
+        real_rename(source, destination, **kwargs)
+
+    def symlink(source, destination, **kwargs) -> None:
+        nonlocal link_calls
+        if swap_phase == "during-rollback" and link_calls == 1:
+            swap_parent()
+            raise SetupError("simulated link failure after parent swap")
+        real_symlink(source, destination, **kwargs)
+        link_calls += 1
+
+    monkeypatch.setattr(setup_impl.os, "rename", rename)
+    monkeypatch.setattr(setup_impl.os, "symlink", symlink)
+
+    with pytest.raises(SetupError):
+        setup_impl._link_user_units(
+            source_root / names[0], "systemctl", tmp_path, lambda *_args, **_kwargs: None
+        )
+
+    assert marker.read_text(encoding="utf-8") == "unchanged\n"
+    assert list(outside.iterdir()) == [marker]
+    assert (displaced / "user" / names[0]).read_text(encoding="utf-8") == "legacy unit\n"
+    assert not any(source_root.glob(".link-backup-*"))
 
 
 def test_manager_unit_records_release_and_remains_loopback_only(tmp_path: Path) -> None:

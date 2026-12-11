@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import hashlib
 import ipaddress
 import json
@@ -525,6 +526,7 @@ def _legacy_user_systemd_unit_paths(unit_path: Path) -> tuple[Path, ...]:
 
 def _link_user_units(manager_unit: Path, systemctl: str, cwd: Path, runner) -> None:
     """Transactionally replace legacy direct entries with grouped-source links."""
+    del systemctl, cwd, runner
     if (
         not manager_unit.is_absolute()
         or manager_unit.name != "tangleark-manager.service"
@@ -535,100 +537,131 @@ def _link_user_units(manager_unit: Path, systemctl: str, cwd: Path, runner) -> N
         )
     ):
         raise SetupError("manager unit source path is unsafe")
-    try:
-        source_info = manager_unit.parent.lstat()
-    except OSError as error:
-        raise SetupError("manager unit source directory is unsafe") from error
-    if not stat.S_ISDIR(source_info.st_mode):
-        raise SetupError("manager unit source directory is unsafe")
-    for name in _MANAGED_USER_UNIT_NAMES:
-        source = manager_unit.parent / name
-        try:
-            info = source.lstat()
-        except OSError as error:
-            raise SetupError("manager unit source set is incomplete") from error
-        if not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o600:
-            raise SetupError("manager unit source set is unsafe")
     hierarchy = manager_unit.parent.parent / "systemd" / "user"
-    prior_group = hierarchy / "tangleark-managed"
-    _require_real_directory_if_present(hierarchy.parent, "systemd configuration directory")
-    _require_real_directory_if_present(hierarchy, "user unit hierarchy")
-    _require_real_directory_if_present(prior_group, "legacy grouped unit directory")
-    backup = manager_unit.parent / f".link-backup-{secrets.token_hex(16)}"
-    moved: list[tuple[Path, Path]] = []
-    created: list[tuple[Path, Path]] = []
+    backup_name = f".link-backup-{secrets.token_hex(16)}"
+    source_fd = hierarchy_fd = prior_fd = backup_fd = None
+    moved: list[tuple[int, str, str]] = []
+    created: list[str] = []
 
-    def move_existing(path: Path, prefix: str, *, allow_symlink: bool) -> None:
+    def move_existing(
+        directory_fd: int | None, name: str, prefix: str, *, allow_symlink: bool
+    ) -> None:
+        nonlocal backup_fd
+        if directory_fd is None:
+            return
         try:
-            info = path.lstat()
+            info = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
         except FileNotFoundError:
             return
         allowed = stat.S_ISREG(info.st_mode) or (allow_symlink and stat.S_ISLNK(info.st_mode))
         if not allowed:
             raise SetupError("legacy user unit entry is unsafe")
         if not moved:
-            backup.mkdir(mode=0o700)
-        saved = backup / f"{prefix}-{path.name}"
-        os.replace(path, saved)
-        moved.append((path, saved))
+            os.mkdir(backup_name, mode=0o700, dir_fd=source_fd)
+            backup_fd = _open_directory_at(source_fd, backup_name)
+        saved = f"{prefix}-{name}"
+        os.rename(name, saved, src_dir_fd=directory_fd, dst_dir_fd=backup_fd)
+        moved.append((directory_fd, name, saved))
 
     try:
+        source_fd = _open_nofollow_directory(manager_unit.parent, create=False)
         for name in _MANAGED_USER_UNIT_NAMES:
-            move_existing(prior_group / name, "grouped", allow_symlink=False)
-            move_existing(hierarchy / name, "direct", allow_symlink=True)
-        if moved:
-            _fsync_directory_nofollow(hierarchy)
-            _fsync_directory_nofollow(backup)
+            try:
+                info = os.stat(name, dir_fd=source_fd, follow_symlinks=False)
+            except OSError as error:
+                raise SetupError("manager unit source set is incomplete") from error
+            if not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o600:
+                raise SetupError("manager unit source set is unsafe")
+        hierarchy_fd = _open_nofollow_directory(hierarchy, create=True)
+        try:
+            prior_fd = _open_directory_at(hierarchy_fd, "tangleark-managed")
+        except FileNotFoundError:
+            prior_fd = None
+        except OSError as error:
+            raise SetupError("legacy grouped unit directory is unsafe") from error
         for name in _MANAGED_USER_UNIT_NAMES:
-            source = manager_unit.parent / name
-            destination = hierarchy / name
-            runner(
-                [systemctl, "--user", "link", "--force", str(source)],
-                cwd=cwd,
+            _require_same_open_directory(
+                manager_unit.parent, source_fd, "manager unit source directory"
             )
-            if not _is_expected_unit_link(destination, source):
+            _require_same_open_directory(hierarchy, hierarchy_fd, "user unit hierarchy")
+            move_existing(prior_fd, name, "grouped", allow_symlink=False)
+            move_existing(hierarchy_fd, name, "direct", allow_symlink=True)
+        if moved:
+            os.fsync(hierarchy_fd)
+            os.fsync(backup_fd)
+        for name in _MANAGED_USER_UNIT_NAMES:
+            _require_same_open_directory(
+                manager_unit.parent, source_fd, "manager unit source directory"
+            )
+            _require_same_open_directory(hierarchy, hierarchy_fd, "user unit hierarchy")
+            source = manager_unit.parent / name
+            os.symlink(str(source), name, dir_fd=hierarchy_fd)
+            if not _is_expected_unit_link_at(hierarchy_fd, name, source):
                 raise SetupError("systemctl did not create the expected user unit link")
-            created.append((destination, source))
-        _fsync_directory_nofollow(hierarchy)
+            created.append(name)
+        _require_same_open_directory(
+            manager_unit.parent, source_fd, "manager unit source directory"
+        )
+        _require_same_open_directory(hierarchy, hierarchy_fd, "user unit hierarchy")
+        os.fsync(hierarchy_fd)
     except Exception:
         rollback_failed = False
         try:
-            for destination, source in reversed(created):
-                if _is_expected_unit_link(destination, source):
-                    destination.unlink()
+            if hierarchy_fd is not None:
+                for name in reversed(created):
+                    source = manager_unit.parent / name
+                    if _is_expected_unit_link_at(hierarchy_fd, name, source):
+                        os.unlink(name, dir_fd=hierarchy_fd)
+                    else:
+                        rollback_failed = True
+            for destination_fd, name, saved in reversed(moved):
+                try:
+                    os.stat(name, dir_fd=destination_fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    os.rename(
+                        saved,
+                        name,
+                        src_dir_fd=backup_fd,
+                        dst_dir_fd=destination_fd,
+                    )
                 else:
                     rollback_failed = True
-            for destination, saved in reversed(moved):
-                if os.path.lexists(destination):
-                    rollback_failed = True
-                    continue
-                os.replace(saved, destination)
             if moved:
-                _fsync_directory_nofollow(hierarchy)
-                _fsync_directory_nofollow(backup)
-            if backup.exists() and not any(backup.iterdir()):
-                backup.rmdir()
-                _fsync_directory_nofollow(manager_unit.parent)
+                os.fsync(hierarchy_fd)
+                os.fsync(backup_fd)
+            if backup_fd is not None and not os.listdir(backup_fd):
+                os.close(backup_fd)
+                backup_fd = None
+                os.rmdir(backup_name, dir_fd=source_fd)
+                os.fsync(source_fd)
             if rollback_failed:
                 raise SetupError("user unit link rollback found an unexpected replacement")
         except (OSError, SetupError) as rollback_error:
             raise SetupError("legacy user unit link rollback failed") from rollback_error
         raise
-    for _destination, saved in moved:
-        saved.unlink()
-    if backup.exists():
-        _fsync_directory_nofollow(backup)
-        backup.rmdir()
-        _fsync_directory_nofollow(manager_unit.parent)
-    try:
-        prior_group.rmdir()
-    except FileNotFoundError:
-        pass
-    except OSError as error:
-        if not prior_group.is_dir() or prior_group.is_symlink():
-            raise SetupError("legacy grouped unit directory is unsafe") from error
     else:
-        _fsync_directory_nofollow(hierarchy)
+        for _destination_fd, _name, saved in moved:
+            os.unlink(saved, dir_fd=backup_fd)
+        if backup_fd is not None:
+            os.fsync(backup_fd)
+            os.close(backup_fd)
+            backup_fd = None
+            os.rmdir(backup_name, dir_fd=source_fd)
+            os.fsync(source_fd)
+        if prior_fd is not None:
+            os.close(prior_fd)
+            prior_fd = None
+            try:
+                os.rmdir("tangleark-managed", dir_fd=hierarchy_fd)
+            except OSError as error:
+                if error.errno not in {errno.ENOENT, errno.ENOTEMPTY}:
+                    raise SetupError("legacy grouped unit directory is unsafe") from error
+            else:
+                os.fsync(hierarchy_fd)
+    finally:
+        for descriptor in (backup_fd, prior_fd, hierarchy_fd, source_fd):
+            if descriptor is not None:
+                os.close(descriptor)
 
 
 def _is_expected_unit_link(destination: Path, source: Path) -> bool:
@@ -642,6 +675,43 @@ def _is_expected_unit_link(destination: Path, source: Path) -> bool:
         return False
     linked = target if target.is_absolute() else destination.parent / target
     return Path(os.path.abspath(linked)) == source
+
+
+def _is_expected_unit_link_at(directory: int, name: str, source: Path) -> bool:
+    """Check one link through an already trusted parent descriptor."""
+    try:
+        info = os.stat(name, dir_fd=directory, follow_symlinks=False)
+        target = Path(os.readlink(name, dir_fd=directory))
+    except (OSError, ValueError):
+        return False
+    if not stat.S_ISLNK(info.st_mode) or not target.is_absolute():
+        return False
+    return Path(os.path.abspath(target)) == source
+
+
+def _open_directory_at(parent: int, name: str) -> int:
+    """Open a child directory without following its final component."""
+    return os.open(
+        name,
+        os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0),
+        dir_fd=parent,
+    )
+
+
+def _require_same_open_directory(path: Path, descriptor: int, description: str) -> None:
+    """Require a path to still identify the directory held by a descriptor."""
+    reopened = None
+    try:
+        reopened = _open_nofollow_directory(path, create=False)
+        held = os.fstat(descriptor)
+        current = os.fstat(reopened)
+        if (held.st_dev, held.st_ino) != (current.st_dev, current.st_ino):
+            raise SetupError(f"{description} changed during unit linking")
+    except OSError as error:
+        raise SetupError(f"{description} changed during unit linking") from error
+    finally:
+        if reopened is not None:
+            os.close(reopened)
 
 
 def _require_real_directory_if_present(path: Path, description: str) -> None:

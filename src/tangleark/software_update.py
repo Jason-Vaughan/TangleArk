@@ -487,15 +487,15 @@ class SoftwareUpdater:
 
 
 def _download(url: str, limit: int) -> bytes:
-    request = Request(
-        url, headers={"Accept": "application/octet-stream", "User-Agent": "TangleArk"}
-    )
+    accept = "application/vnd.github+json" if url == _RELEASE_API else "application/octet-stream"
+    request = Request(url, headers={"Accept": accept, "User-Agent": "TangleArk"})
     with urlopen(request, timeout=30) as response:
         final = response.geturl()
         if not final.startswith(
             (
                 "https://api.github.com/",
                 "https://objects.githubusercontent.com/",
+                "https://release-assets.githubusercontent.com/",
                 "https://github.com/",
             )
         ):

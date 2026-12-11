@@ -10,6 +10,7 @@ import stat
 import subprocess
 import tarfile
 from pathlib import Path
+from urllib.error import HTTPError
 
 import pytest
 
@@ -35,6 +36,59 @@ def _updater(tmp_path: Path, transport, *, offline: bool = False) -> SoftwareUpd
         current_commit="2" * 40,
         transport=transport,
     )
+
+
+class _DownloadResponse:
+    def __init__(self, url: str, body: bytes) -> None:
+        self.url = url
+        self.body = body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args) -> None:
+        return None
+
+    def geturl(self) -> str:
+        return self.url
+
+    def read(self, limit: int) -> bytes:
+        return self.body[:limit]
+
+
+def test_release_discovery_negotiates_json_instead_of_rejected_octet_stream(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    body = b'{"tag_name":"v0.1.1"}'
+
+    def github(request, *, timeout: int):
+        assert timeout == 30
+        if request.get_header("Accept") == "application/octet-stream":
+            raise HTTPError(request.full_url, 415, "Unsupported Media Type", {}, None)
+        assert request.get_header("Accept") == "application/vnd.github+json"
+        assert request.get_header("User-agent") == "TangleArk"
+        return _DownloadResponse(request.full_url, body)
+
+    monkeypatch.setattr(software_module, "urlopen", github)
+
+    assert software_module._download(software_module._RELEASE_API, 1024) == body
+
+
+def test_release_asset_download_retains_octet_stream_negotiation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    url = "https://api.github.com/repos/Jason-Vaughan/TangleArk/releases/assets/123"
+    final_url = "https://release-assets.githubusercontent.com/github-production-release-asset/123"
+    body = b"authenticated release bytes"
+
+    def github(request, *, timeout: int):
+        assert timeout == 30
+        assert request.get_header("Accept") == "application/octet-stream"
+        return _DownloadResponse(final_url, body)
+
+    monkeypatch.setattr(software_module, "urlopen", github)
+
+    assert software_module._download(url, 1024) == body
 
 
 def test_saved_off_and_offline_make_zero_software_update_egress(tmp_path: Path) -> None:

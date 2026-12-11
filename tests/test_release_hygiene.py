@@ -1601,6 +1601,14 @@ def test_final_release_promotes_exact_attested_candidate_without_rebuilding() ->
     assert "pre-tag-tangleark-$GITHUB_REF_NAME-$RELEASE_COMMIT" in workflow
     assert workflow.count("gh attestation verify") >= 2
     assert "offline-manifest-digest.txt" in workflow
+    producer_step = _workflow_step_script(
+        PRE_TAG_ARTIFACT, "Build self-contained offline candidate"
+    )
+    assert 'build_log="$RUNNER_TEMP/offline-build.log"' in producer_step
+    assert 'tee "$build_log"' in producer_step
+    assert "> offline-manifest-digest.txt" in producer_step
+    assert 'test "$(wc -l < offline-manifest-digest.txt)" = 1' in producer_step
+    assert "| tee offline-manifest-digest.txt" not in producer_step
     assert "gh release upload" in workflow
     assert "--clobber" not in workflow
     assert "--draft" in workflow

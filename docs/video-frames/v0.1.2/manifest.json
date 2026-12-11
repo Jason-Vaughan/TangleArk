@@ -1,0 +1,33 @@
+{
+  "capture_commit": "d26eadc4c0f387ddd6966578bdefcda5ddbcb6eb",
+  "capture_commit_note": "Identical to public main at capture time (TangleArk PR #23: Document the v0.1.2 screenshot and video storyboard).",
+  "ui_version": "TangleArk v0.1.2",
+  "ui_version_source": "Observed live in 04-after.png's Help dialog, \"Available now\" section.",
+  "later_candidate_workflow_only_note": "If a later candidate commit touches only CI/workflow/build-tooling files with no change to deploy/ui/index.html, src/tangleark/manager.py's rendered UI strings, or the storyboard-relevant behavior captured here, these frames remain valid for that candidate and do not need to be re-shot.",
+  "skipped": [
+    {
+      "step": "02-before",
+      "rationale": "The storyboard's before-shot for this step is the browser address bar prior to navigation, which is browser chrome, not page content. A headless browser screenshot captures only the page viewport, never the surrounding browser chrome, so this specific frame cannot be honestly produced by this capture method. No placeholder was created."
+    }
+  ],
+  "sensitive_data_review": {
+    "performed": true,
+    "method": "Manual visual inspection of all 11 saved frames.",
+    "result": "clean",
+    "findings": "No passwords, access codes, tokens, cookies, CSRF values, real local filesystem paths, real IP addresses, or Wi-Fi/device names found in any frame. Password fields render as empty opaque boxes. The support-report preview (09-after.png) shows only synthetic operator-entered text plus the application's own \"no diagnostics were collected or sent\" notice. No cropping or redaction was required on any frame.",
+    "non_safety_note": "04-after.png and 09-before.png show the Help dialog open over the search-results view rather than the plain home landing, since the in-app back navigation returns to results rather than all the way to the home page. This is cosmetic only and not a safety or redaction issue."
+  },
+  "frames": [
+    {"filename": "02-after.png", "width": 1440, "height": 810, "sha256": "c9cbe0c7a8576ff755e1c8623c44ce815cc7ffd75bb4fa36e828f30e7fe37363", "depicts": "Search Wikipedia landing page, \"Offline · Wikipedia · Local\" status, 21,673,012 articles."},
+    {"filename": "03-before.png", "width": 1440, "height": 810, "sha256": "f902518e0967d06fde9eaa402336587ec48e10a4933a67da6ba4900894288953", "depicts": "25 search results for \"Photosynthesis\" in the local Wikipedia library."},
+    {"filename": "03-after.png", "width": 1440, "height": 810, "sha256": "a008d500a3c2efce731cc3fc38886c90039b90f801542bad6328812c1a01b819", "depicts": "Photosynthesis article open in the restricted article reader, \"← Results\" and \"Search library\" visible."},
+    {"filename": "04-before.png", "width": 1440, "height": 810, "sha256": "c9cbe0c7a8576ff755e1c8623c44ce815cc7ffd75bb4fa36e828f30e7fe37363", "depicts": "Same real moment as 02-after.png, honestly reused (byte-identical, verified by its matching SHA-256)."},
+    {"filename": "04-after.png", "width": 1440, "height": 810, "sha256": "94ea177c48020cd76f5c5173c7a85551c2a2f11429b1abacc67f301dceeadb8d", "depicts": "Help dialog open, \"Available now\" section showing \"TangleArk v0.1.2\"."},
+    {"filename": "05-before.png", "width": 1440, "height": 810, "sha256": "c9cbe0c7a8576ff755e1c8623c44ce815cc7ffd75bb4fa36e828f30e7fe37363", "depicts": "Same real moment as 02-after.png, honestly reused (byte-identical, verified by its matching SHA-256)."},
+    {"filename": "05-after.png", "width": 1440, "height": 810, "sha256": "9e69b97aa1bf9a3f865d9b18775199010af7d4d2cccafbcd0ab9822e44747b46", "depicts": "Library Manager \"Signed in to Settings for this browser session\" confirmation, password fields empty."},
+    {"filename": "06-before.png", "width": 1440, "height": 810, "sha256": "02c3fa707582d8a29913ff6696ee20551451f2226fba00feaeae573d7975bf63", "depicts": "Libraries card, \"Library: idle\", \"Check for updates\" control enabled, no operation running."},
+    {"filename": "06-after.png", "width": 1440, "height": 810, "sha256": "ae2781977a1b316fb8d912dd39cf07c23459da18def5398dc2feb4bfaf20d0e1", "depicts": "Real online catalog check result: \"You are up to date. No newer snapshot was found.\""},
+    {"filename": "09-before.png", "width": 1440, "height": 810, "sha256": "94ea177c48020cd76f5c5173c7a85551c2a2f11429b1abacc67f301dceeadb8d", "depicts": "Same real moment as 04-after.png, honestly reused (byte-identical, verified by its matching SHA-256)."},
+    {"filename": "09-after.png", "width": 1440, "height": 810, "sha256": "ef61e411fc939e60b7cde1b3d9fe0abb6c2e04c5e241736682234c3d0ba96046", "depicts": "Redacted support-report preview with synthetic operator-entered text only; \"Confirm and download\" visible but not clicked."}
+  ]
+}

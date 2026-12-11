@@ -494,7 +494,11 @@ def upgrade_archive(
             )
             if destination.exists():
                 shutil.rmtree(destination)
-            shutil.rmtree(release_base / "artifacts" / target_commit, ignore_errors=True)
+            artifacts = release_base / "artifacts"
+            target_artifact = artifacts / target_commit
+            if os.path.lexists(target_artifact):
+                _remove_published_artifact(target_artifact, artifacts, target_commit)
+                _fsync_directory(artifacts)
             journal.unlink(missing_ok=True)
             shutil.rmtree(unit_backup, ignore_errors=True)
             rollback_anchor.unlink(missing_ok=True)
@@ -886,6 +890,7 @@ def _store_release_evidence(
         raise UpgradeError("authenticated release tag evidence was not retained")
     artifacts = root / "artifacts"
     artifacts.mkdir(parents=True, exist_ok=True, mode=0o700)
+    _fsync_directory(root)
     artifact = artifacts / commit
     if os.path.lexists(artifact):
         raise UpgradeError("authenticated release evidence already exists")
@@ -893,6 +898,7 @@ def _store_release_evidence(
     staging = Path(tempfile.mkdtemp(prefix=f".staged-{commit}-", dir=artifacts))
     os.chmod(staging, 0o700)
     _fsync_directory(artifacts)
+    renamed = False
     published = False
     try:
         archive_digest, _archive_size = _durable_copy_regular(archive, staging / "release.tar.gz")
@@ -942,11 +948,15 @@ def _store_release_evidence(
         )
         _fsync_directory(staging)
         os.rename(staging, artifact)
-        published = True
+        renamed = True
         _fsync_directory(artifacts)
+        published = True
     finally:
         if not published:
-            _remove_artifact_stage(staging, artifacts, commit)
+            if renamed:
+                _remove_published_artifact(artifact, artifacts, commit)
+            else:
+                _remove_artifact_stage(staging, artifacts, commit)
             _fsync_directory(artifacts)
 
 
@@ -1022,6 +1032,20 @@ def _remove_artifact_stage(stage: Path, artifacts: Path, commit: str) -> None:
         shutil.rmtree(stage)
     else:
         stage.unlink()
+
+
+def _remove_published_artifact(artifact: Path, artifacts: Path, commit: str) -> None:
+    """Remove only the exact final evidence entry without following a replacement symlink."""
+    if artifact.parent != artifacts or artifact.name != commit or not _FULL_SHA.fullmatch(commit):
+        raise UpgradeError("refusing unsafe authenticated evidence cleanup")
+    try:
+        info = artifact.lstat()
+    except FileNotFoundError:
+        return
+    if stat.S_ISDIR(info.st_mode) and not stat.S_ISLNK(info.st_mode):
+        shutil.rmtree(artifact)
+    else:
+        artifact.unlink()
 
 
 def _offline_manifest_images(

@@ -48,6 +48,20 @@ def test_archive_success_uses_full_sha_slot_and_external_configuration(
     release_root = tmp_path / "software"
     evidence = tmp_path / "signed-tag.bundle"
     evidence.write_bytes(b"retained signed tag")
+    original_fsync_directory = upgrade_impl._fsync_directory
+    artifact_parent_order: list[tuple[bool, bool]] = []
+
+    def observe_fsync(path: Path) -> None:
+        if path == release_root and (release_root / "artifacts").is_dir():
+            artifact_parent_order.append(
+                (
+                    (release_root / "transaction.json").exists(),
+                    (release_root / "artifacts" / commit).exists(),
+                )
+            )
+        original_fsync_directory(path)
+
+    monkeypatch.setattr(upgrade_impl, "_fsync_directory", observe_fsync)
 
     result = upgrade_impl.upgrade_archive(
         previous,
@@ -65,6 +79,7 @@ def test_archive_success_uses_full_sha_slot_and_external_configuration(
     assert (release_root / "config" / "deploy.env").read_bytes() == env_bytes
     assert not (result / "deploy" / ".env").exists()
     assert not (release_root / "transaction.json").exists()
+    assert (True, False) in artifact_parent_order
     assert ["systemctl", "--user", "enable", "--now", "tangleark-software-update.timer"] in commands
 
 
@@ -235,6 +250,53 @@ def test_release_evidence_fault_is_unpublished_and_retry_cleans_stale_stage(
     assert len(marker_observed) == 1
     assert (artifacts / commit / "release.json").is_file()
     assert not list(artifacts.glob(f".staged-{commit}-*"))
+
+
+def test_post_rename_fsync_failure_removes_final_evidence_and_retry_succeeds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "software"
+    commit = "c" * 40
+    archive = tmp_path / "release.tar.gz"
+    archive.write_bytes(b"authenticated release")
+    evidence = tmp_path / "signed-tag.bundle"
+    evidence.write_bytes(b"signed tag")
+    artifacts = root / "artifacts"
+    original_fsync_directory = upgrade_impl._fsync_directory
+    artifact_fsyncs = 0
+
+    def fail_post_rename_fsync(path: Path) -> None:
+        nonlocal artifact_fsyncs
+        if path == artifacts:
+            artifact_fsyncs += 1
+            if artifact_fsyncs == 2:
+                raise OSError("simulated post-rename artifacts fsync failure")
+        original_fsync_directory(path)
+
+    monkeypatch.setattr(upgrade_impl, "_fsync_directory", fail_post_rename_fsync)
+    with pytest.raises(OSError, match="post-rename artifacts fsync failure"):
+        upgrade_impl._store_release_evidence(
+            root,
+            "v0.1.2",
+            commit,
+            archive,
+            evidence,
+            "2026-12-01T00:00:00+00:00",
+        )
+
+    assert not (artifacts / commit).exists()
+    assert not list(artifacts.glob(f".staged-{commit}-*"))
+
+    monkeypatch.setattr(upgrade_impl, "_fsync_directory", original_fsync_directory)
+    upgrade_impl._store_release_evidence(
+        root,
+        "v0.1.2",
+        commit,
+        archive,
+        evidence,
+        "2026-12-01T00:00:00+00:00",
+    )
+    assert (artifacts / commit / "release.json").is_file()
 
 
 def test_archive_upgrade_forced_health_failure_restores_previous_release(

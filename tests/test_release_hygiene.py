@@ -8,7 +8,6 @@ import importlib.util
 import io
 import json
 import os
-import secrets
 import shutil
 import subprocess
 import sys
@@ -30,6 +29,7 @@ RELEASE_FINGERPRINT = "FEA22F2ABAB00E7DB017556F139A02DEA33E9491"
 EVIDENCE_TAG = "v0.1.2"
 EVIDENCE_COMMIT = "b" * 40
 RESTORED_COMMIT = "a" * 40
+SYNTHETIC_HIGH_ENTROPY_VALUE = "aB3dE5fG7hJ9kL2mN4pQ6rS8tU0vW1xY"
 _SPEC = importlib.util.spec_from_file_location("release_hygiene", SCRIPT)
 assert _SPEC is not None and _SPEC.loader is not None
 hygiene = importlib.util.module_from_spec(_SPEC)
@@ -1187,7 +1187,7 @@ def test_high_entropy_env_values_are_secrets_and_placeholders_are_not() -> None:
     placeholder = "archive-manager-token-" + ("a" * 24)
     assert len(placeholder) >= 24
     assert hygiene.high_entropy_secret(placeholder) is False
-    assert hygiene.high_entropy_secret(secrets.token_urlsafe(32)) is True
+    assert hygiene.high_entropy_secret(SYNTHETIC_HIGH_ENTROPY_VALUE) is True
     assert hygiene.high_entropy_secret("short") is False
     example = ROOT / "deploy" / ".env.example"
     findings = hygiene.scan_paths(ROOT, [example])
@@ -1208,7 +1208,7 @@ def test_scanner_rejects_markers_without_printing_them(tmp_path: Path) -> None:
     env = root / "deploy"
     env.mkdir()
     (env / ".env.example").write_text(
-        "SAFE=../archive\nTOKEN=" + secrets.token_urlsafe(32) + "\n",
+        "SAFE=../archive\nTOKEN=" + SYNTHETIC_HIGH_ENTROPY_VALUE + "\n",
         encoding="utf-8",
     )
     (root / "notes.txt").write_text(
@@ -1916,6 +1916,84 @@ def test_docker_archive_rejects_duplicate_manifest_member(tmp_path: Path) -> Non
 
     assert rejected.returncode == 1
     assert "duplicate" in rejected.stderr
+
+
+@pytest.mark.parametrize("unsafe_name", ["./manifest.json", "a//b", "a/./b"])
+def test_docker_archive_rejects_raw_path_aliases(tmp_path: Path, unsafe_name: str) -> None:
+    archive = tmp_path / "image.tar"
+    with tarfile.open(archive, "w") as tar:
+        info = tarfile.TarInfo(unsafe_name)
+        info.size = 0
+        tar.addfile(info, io.BytesIO())
+
+    rejected = _verify_image_archive(archive, f"sha256:{'a' * 64}")
+
+    assert rejected.returncode == 1
+    assert "unsafe member" in rejected.stderr
+
+
+def test_docker_archive_rejects_canonical_member_alias_collision(
+    tmp_path: Path,
+) -> None:
+    archive = tmp_path / "image.tar"
+    with tarfile.open(archive, "w") as tar:
+        file_info = tarfile.TarInfo("alias")
+        file_info.size = 0
+        tar.addfile(file_info, io.BytesIO())
+        directory_info = tarfile.TarInfo("alias/")
+        directory_info.type = tarfile.DIRTYPE
+        tar.addfile(directory_info)
+
+    rejected = _verify_image_archive(archive, f"sha256:{'a' * 64}")
+
+    assert rejected.returncode == 1
+    assert "duplicate" in rejected.stderr
+
+
+def test_docker_archive_allows_canonical_trailing_directory_members(
+    tmp_path: Path,
+) -> None:
+    config = json.dumps({"architecture": "amd64", "os": "linux"}).encode()
+    config_hex = hashlib.sha256(config).hexdigest()
+    config_name = f"blobs/sha256/{config_hex}"
+    archive = tmp_path / "image.tar"
+    expected = _docker_archive(archive, config, config_name=config_name)
+    with tarfile.open(archive, "a") as tar:
+        for name in ("blobs/", "blobs/sha256/"):
+            info = tarfile.TarInfo(name)
+            info.type = tarfile.DIRTYPE
+            tar.addfile(info)
+
+    verified = _verify_image_archive(archive, expected)
+
+    assert verified.returncode == 0, verified.stderr
+
+
+@pytest.mark.parametrize("constant", [float("nan"), float("inf"), float("-inf")])
+def test_docker_archive_rejects_nonfinite_manifest_json(tmp_path: Path, constant: float) -> None:
+    config = json.dumps({"architecture": "amd64", "os": "linux"}).encode()
+    config_hex = hashlib.sha256(config).hexdigest()
+    config_name = f"{config_hex}.json"
+    manifest = [{"Config": config_name, "RepoTags": [constant], "Layers": ["layer.tar"]}]
+    archive = tmp_path / "image.tar"
+    expected = _docker_archive(archive, config, config_name=config_name, manifest=manifest)
+
+    rejected = _verify_image_archive(archive, expected)
+
+    assert rejected.returncode == 1
+    assert "non-finite JSON" in rejected.stderr
+
+
+@pytest.mark.parametrize("constant", [float("nan"), float("inf"), float("-inf")])
+def test_docker_archive_rejects_nonfinite_config_json(tmp_path: Path, constant: float) -> None:
+    config = json.dumps({"architecture": "amd64", "os": "linux", "created": constant}).encode()
+    archive = tmp_path / "image.tar"
+    expected = _docker_archive(archive, config)
+
+    rejected = _verify_image_archive(archive, expected)
+
+    assert rejected.returncode == 1
+    assert "non-finite JSON" in rejected.stderr
 
 
 def test_docker_archive_rejects_non_amd64_config(tmp_path: Path) -> None:

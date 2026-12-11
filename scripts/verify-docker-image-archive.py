@@ -8,7 +8,6 @@ import json
 import re
 import sys
 import tarfile
-from pathlib import PurePosixPath
 
 _DIGEST = re.compile(r"^sha256:([0-9a-f]{64})$")
 _CLASSIC_CONFIG = re.compile(r"^([0-9a-f]{64})\.json$")
@@ -30,21 +29,33 @@ def _json_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
     return result
 
 
+def _reject_json_constant(value: str) -> object:
+    raise InvalidArchive(f"non-finite JSON value: {value}")
+
+
 def _read_json(data: bytes, description: str) -> object:
     try:
-        return json.loads(data, object_pairs_hook=_json_object)
+        return json.loads(
+            data,
+            object_pairs_hook=_json_object,
+            parse_constant=_reject_json_constant,
+        )
     except (UnicodeDecodeError, json.JSONDecodeError) as error:
         raise InvalidArchive(f"malformed {description} JSON") from error
 
 
-def _safe_member_name(name: str) -> bool:
-    path = PurePosixPath(name)
-    return (
-        bool(name)
-        and not path.is_absolute()
-        and "\\" not in name
-        and all(part not in ("", ".", "..") for part in path.parts)
-    )
+def _canonical_path(name: str, *, directory: bool = False) -> str | None:
+    """Validate raw components before returning one canonical archive key."""
+    if not name or name.startswith("/") or "\\" in name:
+        return None
+    if name.endswith("/"):
+        if not directory or name.endswith("//"):
+            return None
+        name = name[:-1]
+    components = name.split("/")
+    if any(component in ("", ".", "..") for component in components):
+        return None
+    return "/".join(components)
 
 
 def _regular_bytes(archive: tarfile.TarFile, member: tarfile.TarInfo, limit: int) -> bytes:
@@ -69,11 +80,12 @@ def verify(path: str, expected: str) -> None:
         with tarfile.open(path, mode="r:*") as archive:
             members: dict[str, tarfile.TarInfo] = {}
             for member in archive.getmembers():
-                if not _safe_member_name(member.name) or member.name in members:
+                canonical_name = _canonical_path(member.name, directory=member.isdir())
+                if canonical_name is None or canonical_name in members:
                     raise InvalidArchive("archive contains duplicate or unsafe member names")
                 if not (member.isfile() or member.isdir()):
                     raise InvalidArchive(f"unsupported archive member: {member.name}")
-                members[member.name] = member
+                members[canonical_name] = member
 
             manifest_member = members.get("manifest.json")
             if manifest_member is None:
@@ -108,7 +120,8 @@ def verify(path: str, expected: str) -> None:
                 not isinstance(entry["Layers"], list)
                 or not entry["Layers"]
                 or not all(
-                    isinstance(layer, str) and _safe_member_name(layer) for layer in entry["Layers"]
+                    isinstance(layer, str) and _canonical_path(layer) is not None
+                    for layer in entry["Layers"]
                 )
             ):
                 raise InvalidArchive("manifest Layers are malformed")

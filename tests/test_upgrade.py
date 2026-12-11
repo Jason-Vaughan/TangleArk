@@ -50,6 +50,7 @@ def test_archive_success_uses_full_sha_slot_and_external_configuration(
     evidence.write_bytes(b"retained signed tag")
     original_fsync_directory = upgrade_impl._fsync_directory
     artifact_parent_order: list[tuple[bool, bool]] = []
+    success_slot_order: list[tuple[bool, bool]] = []
 
     def observe_fsync(path: Path) -> None:
         if path == release_root and (release_root / "artifacts").is_dir():
@@ -57,6 +58,13 @@ def test_archive_success_uses_full_sha_slot_and_external_configuration(
                 (
                     (release_root / "transaction.json").exists(),
                     (release_root / "artifacts" / commit).exists(),
+                )
+            )
+        if path == release_root / "releases":
+            success_slot_order.append(
+                (
+                    not list(path.glob(".staged-*")),
+                    (release_root / "transaction.json").exists(),
                 )
             )
         original_fsync_directory(path)
@@ -80,6 +88,7 @@ def test_archive_success_uses_full_sha_slot_and_external_configuration(
     assert not (result / "deploy" / ".env").exists()
     assert not (release_root / "transaction.json").exists()
     assert (True, False) in artifact_parent_order
+    assert (True, True) in success_slot_order
     assert ["systemctl", "--user", "enable", "--now", "tangleark-software-update.timer"] in commands
 
 
@@ -353,18 +362,26 @@ def test_archive_upgrade_forced_health_failure_restores_previous_release(
     release_root = tmp_path / "status" / "software-releases"
     destination = release_root / "releases" / ("3" * 40)
     original_fsync_directory = upgrade_impl._fsync_directory
-    rollback_slot_order: list[tuple[bool, bool]] = []
+    rollback_slot_order: list[tuple[bool, bool, bool]] = []
+    rollback_fsync_failed = False
 
     def observe_rollback_slot_fsync(path: Path) -> None:
+        nonlocal rollback_fsync_failed
         if path == release_root / "releases":
-            rollback_slot_order.append(
-                (destination.exists(), (release_root / "transaction.json").exists())
+            state = (
+                destination.exists(),
+                bool(list(path.glob(".staged-*"))),
+                (release_root / "transaction.json").exists(),
             )
+            rollback_slot_order.append(state)
+            if state == (False, False, True) and not rollback_fsync_failed:
+                rollback_fsync_failed = True
+                raise OSError("simulated ordinary rollback releases fsync failure")
         original_fsync_directory(path)
 
     monkeypatch.setattr(upgrade_impl, "_fsync_directory", observe_rollback_slot_fsync)
 
-    with pytest.raises(UpgradeError, match="previous release was restored"):
+    with pytest.raises(UpgradeError, match="rollback also failed"):
         upgrade_impl.upgrade_archive(
             previous,
             archive,
@@ -375,14 +392,19 @@ def test_archive_upgrade_forced_health_failure_restores_previous_release(
             previous_installed_at="2026-12-01T00:00:00+00:00",
         )
 
+    assert (release_root / "transaction.json").is_file()
+    recovered = upgrade_impl.recover_archive_upgrade(release_root, initial_root=previous)
+
     assert unit.read_bytes() == b"old unit"
     assert helper_unit.read_bytes() == b"old helper --current-version v0.1.1"
     assert timer_unit.read_bytes() == b"old timer"
-    assert restored_timer == [(True, True)]
+    assert restored_timer == [(True, True), (True, True)]
     assert deployments[-1] == previous
     assert not destination.exists()
     assert not (release_root / "current").exists()
-    assert (False, True) in rollback_slot_order
+    assert not (release_root / "transaction.json").exists()
+    assert recovered["commit"] == "1" * 40
+    assert rollback_slot_order.count((False, False, True)) == 2
 
 
 def test_archive_offline_install_failure_restores_prior_slot_without_reinstall(
@@ -610,22 +632,34 @@ def test_interrupted_archive_transaction_recovers_prior_pointer_and_unit(
     )
     original_fsync_directory = upgrade_impl._fsync_directory
     recovery_slot_order: list[tuple[bool, bool, bool, bool]] = []
+    recovery_fsync_failed = False
 
     def observe_recovery_slot_fsync(path: Path) -> None:
+        nonlocal recovery_fsync_failed
         if path == release_root / "releases":
-            recovery_slot_order.append(
-                (
-                    bad_slot.exists(),
-                    interrupted_stage.exists(),
-                    journal.exists(),
-                    (release_root / "rollback-root.json").exists(),
-                )
+            state = (
+                bad_slot.exists(),
+                interrupted_stage.exists(),
+                journal.exists(),
+                (release_root / "rollback-root.json").exists(),
             )
+            recovery_slot_order.append(state)
+            if not recovery_fsync_failed:
+                recovery_fsync_failed = True
+                raise OSError("simulated interrupted recovery releases fsync failure")
         original_fsync_directory(path)
 
     monkeypatch.setattr(upgrade_impl, "_fsync_directory", observe_recovery_slot_fsync)
 
     monkeypatch.setattr(upgrade_impl, "_upgrade_tools", lambda: ("docker", "uv", "systemctl"))
+    with pytest.raises(OSError, match="recovery releases fsync failure"):
+        upgrade_impl.recover_archive_upgrade(release_root)
+
+    assert journal.is_file()
+    assert (release_root / "rollback-root.json").is_file()
+    assert not bad_slot.exists()
+    assert not interrupted_stage.exists()
+
     recovered = upgrade_impl.recover_archive_upgrade(release_root)
 
     assert current.resolve() == old_slot
@@ -635,7 +669,7 @@ def test_interrupted_archive_transaction_recovers_prior_pointer_and_unit(
         == b"old helper --current-version v0.1.1"
     )
     assert unit.with_name("tangleark-software-update.timer").read_bytes() == b"old timer"
-    assert restored_timer == [(True, False)]
+    assert restored_timer == [(True, False), (True, False)]
     assert deployments[0][0] == old_slot
     assert deployments[0][1]["offline_image_plan"] == {"app": image_id}
     assert recovered_images and recovered_images[0][0].path == retained_image
@@ -647,7 +681,7 @@ def test_interrupted_archive_transaction_recovers_prior_pointer_and_unit(
     assert not journal.exists()
     assert not bad_slot.exists()
     assert not interrupted_stage.exists()
-    assert (False, False, True, True) in recovery_slot_order
+    assert recovery_slot_order.count((False, False, True, True)) == 2
 
 
 def test_corrupt_recovery_journal_cannot_delete_outside_release_slots(

@@ -464,6 +464,8 @@ def upgrade_archive(
                 release_base / "last-known-good.json",
                 (json.dumps(previous_record, sort_keys=True) + "\n").encode(),
             )
+        _remove_release_stage(temporary, slots)
+        _fsync_directory(slots)
         journal.unlink()
         shutil.rmtree(unit_backup, ignore_errors=True)
         rollback_anchor.unlink(missing_ok=True)
@@ -494,7 +496,8 @@ def upgrade_archive(
             )
             if destination.exists():
                 shutil.rmtree(destination)
-                _fsync_directory(slots)
+            _remove_release_stage(temporary, slots)
+            _fsync_directory(slots)
             artifacts = release_base / "artifacts"
             target_artifact = artifacts / target_commit
             if os.path.lexists(target_artifact):
@@ -522,6 +525,19 @@ def _write_journal(path: Path, **record: object) -> None:
         (json.dumps({"schema": 1, **record}, sort_keys=True) + "\n").encode(),
         mode=0o600,
     )
+
+
+def _remove_release_stage(stage: Path, slots: Path) -> None:
+    """Remove only this transaction's private release stage before journal retirement."""
+    if stage.parent != slots or not stage.name.startswith(".staged-"):
+        raise UpgradeError("refusing unsafe release staging cleanup")
+    try:
+        info = stage.lstat()
+    except FileNotFoundError:
+        return
+    if not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode):
+        raise UpgradeError("release staging path is unsafe")
+    shutil.rmtree(stage)
 
 
 def _replace_symlink(current: Path, target: Path) -> None:
@@ -730,10 +746,8 @@ def _recover_archive_transaction(
         cwd=previous,
     )
     slots = journal.parent / "releases"
-    slots_changed = False
     if target.exists() and (previous_current is None or target != Path(previous_current)):
         shutil.rmtree(target)
-        slots_changed = True
     target_artifact = journal.parent / "artifacts" / target.name
     if os.path.lexists(target_artifact):
         info = target_artifact.lstat()
@@ -745,9 +759,7 @@ def _recover_archive_transaction(
         for staged in slots.glob(".staged-*"):
             if staged.is_dir() and not staged.is_symlink():
                 shutil.rmtree(staged)
-                slots_changed = True
-    if slots_changed:
-        _fsync_directory(slots)
+    _fsync_directory(slots)
     journal.unlink()
     shutil.rmtree(unit_backup)
     (journal.parent / "rollback-root.json").unlink()

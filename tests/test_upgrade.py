@@ -51,8 +51,23 @@ def test_archive_success_uses_full_sha_slot_and_external_configuration(
     original_fsync_directory = upgrade_impl._fsync_directory
     artifact_parent_order: list[tuple[bool, bool]] = []
     success_slot_order: list[tuple[bool, bool]] = []
+    retirement_fsyncs = 0
+    post_barrier_failure_seen = False
+    retirement_active = False
+    original_retire = upgrade_impl._retire_archive_transaction
+
+    def observe_retirement(*args) -> None:
+        nonlocal retirement_active
+        retirement_active = True
+        try:
+            original_retire(*args)
+        finally:
+            retirement_active = False
+
+    monkeypatch.setattr(upgrade_impl, "_retire_archive_transaction", observe_retirement)
 
     def observe_fsync(path: Path) -> None:
+        nonlocal retirement_fsyncs, post_barrier_failure_seen
         if path == release_root and (release_root / "artifacts").is_dir():
             artifact_parent_order.append(
                 (
@@ -67,6 +82,11 @@ def test_archive_success_uses_full_sha_slot_and_external_configuration(
                     (release_root / "transaction.json").exists(),
                 )
             )
+        if retirement_active and path == release_root:
+            retirement_fsyncs += 1
+            if retirement_fsyncs == 2:
+                post_barrier_failure_seen = True
+                raise OSError("simulated post-barrier success cleanup fsync failure")
         original_fsync_directory(path)
 
     monkeypatch.setattr(upgrade_impl, "_fsync_directory", observe_fsync)
@@ -89,6 +109,7 @@ def test_archive_success_uses_full_sha_slot_and_external_configuration(
     assert not (release_root / "transaction.json").exists()
     assert (True, False) in artifact_parent_order
     assert (True, True) in success_slot_order
+    assert post_barrier_failure_seen
     assert ["systemctl", "--user", "enable", "--now", "tangleark-software-update.timer"] in commands
 
 
@@ -135,6 +156,71 @@ def test_journal_retirement_barrier_preserves_prerequisites_until_durable(
     assert not journal.exists()
     assert not unit_backup.exists()
     assert not rollback_anchor.exists()
+
+
+def test_public_recovery_finishes_pending_retirement_without_a_live_journal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "software"
+    root.mkdir()
+    unit_backup = root / "unit-backup"
+    unit_backup.mkdir()
+    (unit_backup / "unit").write_bytes(b"backup")
+    rollback_anchor = root / "rollback-root.json"
+    rollback_anchor.write_bytes(b"anchor")
+    original_fsync_directory = upgrade_impl._fsync_directory
+    barriers: list[tuple[bool, bool, bool]] = []
+
+    def observe_retirement(path: Path) -> None:
+        if path == root:
+            barriers.append(
+                (
+                    (root / "transaction.json").exists(),
+                    unit_backup.exists(),
+                    rollback_anchor.exists(),
+                )
+            )
+        original_fsync_directory(path)
+
+    monkeypatch.setattr(upgrade_impl, "_fsync_directory", observe_retirement)
+
+    assert upgrade_impl.recover_archive_upgrade(root) is None
+    assert barriers == [(False, True, True), (False, False, False)]
+    assert not unit_backup.exists()
+    assert not rollback_anchor.exists()
+
+
+def test_upgrade_preflight_refuses_new_transaction_when_retirement_cleanup_persists(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "software"
+    root.mkdir()
+    unit_backup = root / "unit-backup"
+    unit_backup.write_bytes(b"unsafe non-directory backup")
+    rollback_anchor = root / "rollback-root.json"
+    rollback_anchor.write_bytes(b"anchor")
+    deploy_calls: list[Path] = []
+    monkeypatch.setattr(upgrade_impl, "_upgrade_tools", lambda: ("docker", "uv", "systemctl"))
+    monkeypatch.setattr(
+        upgrade_impl,
+        "_deploy",
+        lambda path, *_args, **_kwargs: deploy_calls.append(path),
+    )
+
+    with pytest.raises(UpgradeError, match="retirement cleanup is still pending"):
+        upgrade_impl.upgrade_archive(
+            tmp_path / "previous",
+            tmp_path / "unused.tar.gz",
+            "v0.1.2",
+            "d" * 40,
+            release_root=root,
+        )
+
+    assert unit_backup.is_file()
+    assert rollback_anchor.is_file()
+    assert not (root / "transaction.json").exists()
+    assert not list((root / "releases").glob(".staged-*"))
+    assert deploy_calls == []
 
 
 def test_v2_release_retains_hash_bound_oci_and_reloads_a_pruned_id(
@@ -485,6 +571,32 @@ def test_archive_offline_install_failure_restores_prior_slot_without_reinstall(
 
     monkeypatch.setattr(upgrade_impl, "_deploy", deploy)
     release_root = tmp_path / "software"
+    original_fsync_directory = upgrade_impl._fsync_directory
+    rollback_retirement_fsyncs = 0
+    rollback_post_barrier_failure_seen = False
+    rollback_retirement_active = False
+    original_retire = upgrade_impl._retire_archive_transaction
+
+    def observe_rollback_retirement(*args) -> None:
+        nonlocal rollback_retirement_active
+        rollback_retirement_active = True
+        try:
+            original_retire(*args)
+        finally:
+            rollback_retirement_active = False
+
+    monkeypatch.setattr(upgrade_impl, "_retire_archive_transaction", observe_rollback_retirement)
+
+    def fail_rollback_cleanup_fsync(path: Path) -> None:
+        nonlocal rollback_retirement_fsyncs, rollback_post_barrier_failure_seen
+        if rollback_retirement_active and path == release_root:
+            rollback_retirement_fsyncs += 1
+            if rollback_retirement_fsyncs == 2:
+                rollback_post_barrier_failure_seen = True
+                raise OSError("simulated post-barrier rollback cleanup fsync failure")
+        original_fsync_directory(path)
+
+    monkeypatch.setattr(upgrade_impl, "_fsync_directory", fail_rollback_cleanup_fsync)
     image_archive = tmp_path / "image.tar"
     image_archive.write_bytes(b"oci")
     manifest = json.dumps(
@@ -529,6 +641,7 @@ def test_archive_offline_install_failure_restores_prior_slot_without_reinstall(
     assert "install_offline" not in deployments[1][1]
     assert not (release_root / "releases" / ("7" * 40)).exists()
     assert not (release_root / "current").exists()
+    assert rollback_post_barrier_failure_seen
 
 
 def test_archive_upgrade_is_idempotent_for_the_current_full_sha_slot(
@@ -678,9 +791,25 @@ def test_interrupted_archive_transaction_recovers_prior_pointer_and_unit(
     original_fsync_directory = upgrade_impl._fsync_directory
     recovery_slot_order: list[tuple[bool, bool, bool, bool]] = []
     recovery_fsync_failed = False
+    recovery_retirement_fsyncs = 0
+    recovery_post_barrier_failure_seen = False
+    recovery_retirement_active = False
+    original_retire = upgrade_impl._retire_archive_transaction
+
+    def observe_recovery_retirement(*args) -> None:
+        nonlocal recovery_retirement_active
+        recovery_retirement_active = True
+        try:
+            original_retire(*args)
+        finally:
+            recovery_retirement_active = False
+
+    monkeypatch.setattr(upgrade_impl, "_retire_archive_transaction", observe_recovery_retirement)
 
     def observe_recovery_slot_fsync(path: Path) -> None:
         nonlocal recovery_fsync_failed
+        nonlocal recovery_retirement_fsyncs
+        nonlocal recovery_post_barrier_failure_seen
         if path == release_root / "releases":
             state = (
                 bad_slot.exists(),
@@ -692,6 +821,11 @@ def test_interrupted_archive_transaction_recovers_prior_pointer_and_unit(
             if not recovery_fsync_failed:
                 recovery_fsync_failed = True
                 raise OSError("simulated interrupted recovery releases fsync failure")
+        if recovery_retirement_active and path == release_root:
+            recovery_retirement_fsyncs += 1
+            if recovery_retirement_fsyncs == 2:
+                recovery_post_barrier_failure_seen = True
+                raise OSError("simulated post-barrier recovery cleanup fsync failure")
         original_fsync_directory(path)
 
     monkeypatch.setattr(upgrade_impl, "_fsync_directory", observe_recovery_slot_fsync)
@@ -727,6 +861,7 @@ def test_interrupted_archive_transaction_recovers_prior_pointer_and_unit(
     assert not bad_slot.exists()
     assert not interrupted_stage.exists()
     assert recovery_slot_order.count((False, False, True, True)) == 2
+    assert recovery_post_barrier_failure_seen
 
 
 def test_corrupt_recovery_journal_cannot_delete_outside_release_slots(

@@ -310,10 +310,10 @@ def upgrade_archive(
         _recover_archive_transaction(
             journal, current, unit_backup, docker, uv, systemctl, expected_initial_root=previous
         )
-    elif unit_backup.exists():
-        shutil.rmtree(unit_backup)
-    if not journal.exists():
-        rollback_anchor.unlink(missing_ok=True)
+    elif (
+        os.path.lexists(unit_backup) or os.path.lexists(rollback_anchor)
+    ) and not _retire_archive_transaction(journal, unit_backup, rollback_anchor):
+        raise UpgradeError("software update retirement cleanup is still pending")
     try:
         if (
             current.is_symlink()
@@ -521,20 +521,26 @@ def _write_journal(path: Path, **record: object) -> None:
     )
 
 
-def _retire_archive_transaction(journal: Path, unit_backup: Path, rollback_anchor: Path) -> None:
+def _retire_archive_transaction(journal: Path, unit_backup: Path, rollback_anchor: Path) -> bool:
     """Durably retire the journal before removing recovery prerequisites."""
     root = journal.parent
     if unit_backup.parent != root or rollback_anchor.parent != root:
         raise UpgradeError("software update recovery paths are unsafe")
     journal.unlink(missing_ok=True)
     _fsync_directory(root)
-    if os.path.lexists(unit_backup):
-        info = unit_backup.lstat()
-        if not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode):
-            raise UpgradeError("software update unit backup path is unsafe")
-        shutil.rmtree(unit_backup)
-    rollback_anchor.unlink(missing_ok=True)
-    _fsync_directory(root)
+    try:
+        if os.path.lexists(unit_backup):
+            info = unit_backup.lstat()
+            if not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode):
+                raise UpgradeError("software update unit backup path is unsafe")
+            shutil.rmtree(unit_backup)
+        rollback_anchor.unlink(missing_ok=True)
+        _fsync_directory(root)
+    except (OSError, UpgradeError):
+        # The journal retirement is already durable. Cleanup is retryable and
+        # must not reverse or misreport the committed transaction outcome.
+        return False
+    return True
 
 
 def _remove_release_stage(stage: Path, slots: Path) -> None:
@@ -835,6 +841,12 @@ def recover_archive_upgrade(
     root = release_input.resolve()
     journal = root / "transaction.json"
     if not journal.exists():
+        unit_backup = root / "unit-backup"
+        rollback_anchor = root / "rollback-root.json"
+        if (
+            os.path.lexists(unit_backup) or os.path.lexists(rollback_anchor)
+        ) and not _retire_archive_transaction(journal, unit_backup, rollback_anchor):
+            raise UpgradeError("software update retirement cleanup is still pending")
         return None
     docker, uv, systemctl = _upgrade_tools()
     return _recover_archive_transaction(

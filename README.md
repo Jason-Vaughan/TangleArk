@@ -102,8 +102,9 @@ and separate signed-tag evidence. The
 `tangleark-TAG-offline.tar.gz` is built with its final public name and promoted byte-for-byte from
 the pre-tag workflow. It contains the exact release archive and checksum, candidate provenance, a
 complete `wheels/`
-wheelhouse, and `images/*.tar` containing every digest-pinned OCI image named by the signed Compose
-file. Its precomputed `.sha256` file is promoted unchanged. The separately attested
+wheelhouse, the exported hash-locked `requirements.lock` used to select only those local wheels,
+and `images/*.tar` containing every digest-pinned OCI image named by the signed Compose file. Its
+precomputed `.sha256` file is promoted unchanged. The separately attested
 `tangleark-TAG.signed-tag.bundle` supplies the signed tag evidence and must remain outside the
 extracted payload directory. The payload manifest digest must appear once as
 `TangleArk-Offline-Manifest-SHA256` in that signed tag annotation.
@@ -123,10 +124,13 @@ The release workflows reproducibly build and attest the unchanged payload with
 signer must put in the tag. The final workflow does not extract or repack the published payload; it
 publishes the signed-tag bundle as separate evidence. Import authenticates both assets together,
 rejects signed evidence inserted into the payload directory and any missing/extra/changed payload
-file, and lets `uv` verify all locked wheel hashes with
-`--offline --no-cache --no-index`, loads the OCI archives, and verifies every signed image digest before
-activation. It never pulls or uses a package cache. Ordinary import rejects replay, downgrade, and
-prerelease tags. A prior authenticated release is restored separately with
+file. It creates a fresh target virtual environment, installs only binary dependencies selected by
+the manifested `requirements.lock` with required hashes from the wheelhouse, installs the
+authenticated local source without dependency resolution or build isolation, and checks its
+dependencies and installed version. Every installation step uses
+`--offline --no-cache --no-index --no-python-downloads`; activation then loads the OCI archives and
+verifies every signed image digest. It never pulls or uses a package cache. Ordinary import rejects
+replay, downgrade, and prerelease tags. A prior authenticated release is restored separately with
 `software-update-rollback`; the manager Settings page exposes the same explicit action when a
 durable last-known-good selection exists.
 

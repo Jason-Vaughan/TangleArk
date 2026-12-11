@@ -739,7 +739,7 @@ def _import_local_release_locked(
         raise SoftwareUpdateError("ordinary local import rejects replay or downgrade releases")
     if bundle_root is None:
         raise SoftwareUpdateError("a self-contained offline bundle is required")
-    wheelhouse, image_archives, manifest_sha = _validate_offline_bundle(
+    wheelhouse, requirements, image_archives, manifest_sha = _validate_offline_bundle(
         bundle_root, archive, checksum, provenance, tag
     )
     if source_repo.is_symlink() or not source_repo.is_file():
@@ -798,6 +798,7 @@ def _import_local_release_locked(
             previous_installed_at=current_installed_at,
             evidence_bundle=retained_bundle,
             offline_wheelhouse=wheelhouse,
+            offline_requirements=requirements,
             installed_at=installed_at,
         )
     except (OSError, json.JSONDecodeError, UpgradeError) as error:
@@ -825,14 +826,17 @@ def _validate_offline_bundle(
     checksum: Path,
     provenance: Path,
     tag: str,
-) -> tuple[Path, tuple[Path, ...], str]:
+) -> tuple[Path, Path, tuple[Path, ...], str]:
     root = bundle_root.resolve()
     if bundle_root.is_symlink() or not root.is_dir():
         raise SoftwareUpdateError("offline bundle root must be a local directory")
     wheelhouse = root / "wheels"
+    requirements = root / "requirements.lock"
     images = root / "images"
     if wheelhouse.is_symlink() or not wheelhouse.is_dir():
         raise SoftwareUpdateError("offline bundle wheelhouse is missing")
+    if requirements.is_symlink() or not requirements.is_file():
+        raise SoftwareUpdateError("offline bundle requirements are missing")
     expected = root / f"tangleark-{tag}.tar.gz"
     if archive.resolve() != expected.resolve() or archive.is_symlink():
         raise SoftwareUpdateError("release archive must be the exact offline bundle member")
@@ -867,14 +871,15 @@ def _validate_offline_bundle(
             or set(entry) < {"path", "sha256", "size", "role"}
             or not isinstance(entry.get("path"), str)
             or not re.fullmatch(
-                r"(?:wheels|images)/[A-Za-z0-9._+-]+|"
+                r"(?:wheels|images)/[A-Za-z0-9._+-]+|requirements\.lock|"
                 r"tangleark-v[^/]+(?:\.tar\.gz(?:\.sha256)?|\.provenance\.json)",
                 entry["path"],
             )
             or not _SHA256.fullmatch(str(entry.get("sha256", "")))
             or not isinstance(entry.get("size"), int)
             or entry["size"] < 1
-            or entry.get("role") not in {"archive", "checksum", "provenance", "wheel", "image"}
+            or entry.get("role")
+            not in {"archive", "checksum", "provenance", "requirements", "wheel", "image"}
             or entry["path"] in declared
         ):
             raise SoftwareUpdateError("offline bundle manifest entry is invalid")
@@ -885,6 +890,7 @@ def _validate_offline_bundle(
             else "image"
             if relative.startswith("images/")
             else {
+                requirements.name: "requirements",
                 expected.name: "archive",
                 expected_checksum.name: "checksum",
                 expected_provenance.name: "provenance",
@@ -909,6 +915,7 @@ def _validate_offline_bundle(
         if path.stat().st_size != entry["size"] or _sha256(path) != entry["sha256"]:
             raise SoftwareUpdateError("offline bundle payload changed after manifest creation")
     expected_roles = {
+        requirements.name: "requirements",
         expected.name: "archive",
         expected_checksum.name: "checksum",
         expected_provenance.name: "provenance",
@@ -936,7 +943,7 @@ def _validate_offline_bundle(
         or any(declared[str(path.relative_to(root))]["role"] != "image" for path in image_archives)
     ):
         raise SoftwareUpdateError("offline bundle OCI payloads are incomplete")
-    return wheelhouse, image_archives, hashlib.sha256(manifest_bytes).hexdigest()
+    return wheelhouse, requirements, image_archives, hashlib.sha256(manifest_bytes).hexdigest()
 
 
 def _archive_member_bytes(archive: Path, member_name: str, limit: int) -> bytes:

@@ -142,6 +142,56 @@ def test_archive_upgrade_forced_health_failure_restores_previous_release(
     assert not (release_root / "current").exists()
 
 
+def test_archive_offline_install_failure_restores_prior_slot_without_reinstall(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    previous = tmp_path / "previous"
+    (previous / "deploy").mkdir(parents=True)
+    (previous / "deploy/.env").write_text("TANGLEARK_PORT=8080\n", encoding="utf-8")
+    source = tmp_path / "source/tangleark-v0.1.2"
+    (source / "deploy").mkdir(parents=True)
+    archive = tmp_path / "release.tar.gz"
+    with tarfile.open(archive, "w:gz") as bundle:
+        bundle.add(source, arcname=source.name)
+    unit = tmp_path / "tangleark-manager.service"
+    unit.write_bytes(b"old unit")
+    monkeypatch.setattr(upgrade_impl, "user_systemd_unit", lambda: unit)
+    monkeypatch.setattr(upgrade_impl, "_upgrade_tools", lambda: ("docker", "uv", "systemctl"))
+    monkeypatch.setattr(upgrade_impl, "_unit_state", lambda *_args: False)
+    monkeypatch.setattr(upgrade_impl, "_install_archive_unit", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(upgrade_impl, "_restore_timer_state", lambda *_args, **_kwargs: None)
+    deployments: list[tuple[Path, dict[str, object]]] = []
+
+    def deploy(root: Path, _docker: str, _uv: str, _systemctl: str, **kwargs) -> None:
+        deployments.append((root, kwargs))
+        if kwargs.get("install_offline"):
+            raise UpgradeError("forced offline dependency install failure")
+
+    monkeypatch.setattr(upgrade_impl, "_deploy", deploy)
+    release_root = tmp_path / "software"
+
+    with pytest.raises(UpgradeError, match="previous release was restored"):
+        upgrade_impl.upgrade_archive(
+            previous,
+            archive,
+            "v0.1.2",
+            "7" * 40,
+            release_root=release_root,
+            offline=True,
+            offline_wheelhouse=tmp_path / "bundle/wheels",
+            offline_requirements=tmp_path / "bundle/requirements.lock",
+            previous_commit="1" * 40,
+            previous_installed_at="2026-12-01T00:00:00+00:00",
+        )
+
+    assert deployments[0][1]["install_offline"] is True
+    assert deployments[1][0] == previous
+    assert deployments[1][1]["allow_pull"] is False
+    assert "install_offline" not in deployments[1][1]
+    assert not (release_root / "releases" / ("7" * 40)).exists()
+    assert not (release_root / "current").exists()
+
+
 def test_archive_upgrade_is_idempotent_for_the_current_full_sha_slot(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -430,38 +480,84 @@ def test_offline_deploy_uses_only_bundle_wheelhouse_and_forbids_pull(
     wheelhouse = tmp_path / "bundle/wheels"
     wheelhouse.mkdir(parents=True)
     (wheelhouse / "locked.whl").write_bytes(b"locked wheel")
-    tools = tmp_path / "tools"
-    tools.mkdir()
-    log = tmp_path / "commands.log"
-    for name in ("docker", "uv", "systemctl"):
-        tool = tools / name
-        tool.write_text(
-            '#!/bin/sh\nprintf \'%s\\n\' "$(basename "$0") $*" >> "$TANGLEARK_TEST_COMMAND_LOG"\n',
-            encoding="utf-8",
-        )
-        tool.chmod(0o755)
-    monkeypatch.setenv("TANGLEARK_TEST_COMMAND_LOG", str(log))
-    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "empty-config"))
+    requirements = tmp_path / "bundle/requirements.lock"
+    requirements.write_text("locked==1 --hash=sha256:abc\n", encoding="utf-8")
+    (root / "pyproject.toml").write_text(
+        '[project]\nname = "tangleark"\nversion = "0.1.2"\n', encoding="utf-8"
+    )
+    commands: list[list[str]] = []
+    monkeypatch.setattr(upgrade_impl, "_run", lambda arguments, *, cwd: commands.append(arguments))
+    monkeypatch.setattr(upgrade_impl, "_assert_compose_identity_available", lambda *_a, **_k: None)
+    monkeypatch.setattr(upgrade_impl, "_manager_unit_installed", lambda: False)
+    monkeypatch.setattr(upgrade_impl.sys, "executable", str(tmp_path / "trusted-python"))
 
     upgrade_impl._deploy(
         root,
-        str(tools / "docker"),
-        str(tools / "uv"),
-        str(tools / "systemctl"),
+        "docker",
+        "uv",
+        "systemctl",
         env_path=env,
         allow_pull=False,
         install_offline=True,
         offline_wheelhouse=wheelhouse,
+        offline_requirements=requirements,
     )
 
-    commands = log.read_text(encoding="utf-8")
-    assert (
-        f"uv sync --locked --offline --no-cache --no-index --find-links {wheelhouse.resolve()}"
-        in commands
+    environment_python = str(root / ".venv/bin/python")
+    assert commands[0] == [
+        "uv",
+        "venv",
+        "--python",
+        str((tmp_path / "trusted-python").resolve()),
+        "--no-python-downloads",
+        "--offline",
+        "--no-cache",
+        "--no-index",
+        str(root / ".venv"),
+    ]
+    assert commands[1][:6] == [
+        "uv",
+        "pip",
+        "install",
+        "--python",
+        environment_python,
+        "--no-python-downloads",
+    ]
+    assert "--require-hashes" in commands[1]
+    assert commands[1][commands[1].index("--only-binary") + 1] == ":all:"
+    assert commands[1][-2:] == ["--requirements", str(requirements.resolve())]
+    assert "--no-deps" in commands[2]
+    assert "--no-build-isolation" in commands[2]
+    assert commands[3][:3] == ["uv", "pip", "check"]
+    assert commands[4][0] == environment_python
+    assert all("--offline" in command for command in commands[:4])
+    assert all("--no-cache" in command for command in commands[:4])
+    assert not any(command[:2] == ["uv", "sync"] for command in commands)
+    assert not any(command[-1] == "pull" for command in commands)
+    assert commands[-1][-4:] == ["-d", "--wait", "--pull", "never"]
+
+
+def test_online_deploy_keeps_locked_sync_and_compose_pull(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "release"
+    deploy = root / "deploy"
+    deploy.mkdir(parents=True)
+    (deploy / "compose.yaml").write_bytes(
+        (Path(__file__).parents[1] / "deploy/compose.yaml").read_bytes()
     )
-    assert "docker compose" in commands
-    assert " pull" not in commands
-    assert "up -d --wait --pull never" in commands
+    env = tmp_path / "deploy.env"
+    env.write_text("TANGLEARK_PORT=8080\n", encoding="utf-8")
+    commands: list[list[str]] = []
+    monkeypatch.setattr(upgrade_impl, "_run", lambda arguments, *, cwd: commands.append(arguments))
+    monkeypatch.setattr(upgrade_impl, "_assert_compose_identity_available", lambda *_a, **_k: None)
+    monkeypatch.setattr(upgrade_impl, "_manager_unit_installed", lambda: False)
+
+    upgrade_impl._deploy(root, "docker", "uv", "systemctl", env_path=env)
+
+    assert commands[0] == ["uv", "sync", "--locked"]
+    assert any(command[-1] == "pull" for command in commands)
+    assert commands[-1][-4:] == ["-d", "--wait", "--pull", "never"]
 
 
 @pytest.mark.parametrize("failed_verb", ["disable", "stop"])

@@ -4,6 +4,11 @@ All notable changes to this project are documented here. Format: [Keep a Changel
 
 ## [Unreleased]
 
+### Fixed
+- Install authenticated offline updates from the manifested hash-locked requirements and local
+  wheelhouse without following registry URLs from `uv.lock`, while preserving online updates and
+  prior-slot rollback behavior.
+
 ## [0.1.2] - 2026-12-10
 
 ### Added

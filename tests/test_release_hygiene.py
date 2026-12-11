@@ -1511,8 +1511,8 @@ def test_pre_tag_producer_has_minimal_permissions_and_cannot_publish() -> None:
         assert forbidden not in lowered
 
 
-def test_release_runtime_sync_keeps_lock_and_runtime_only_offline_proofs() -> None:
-    """uv 0.7.3 must not resolve omitted dev extras against the runtime wheelhouse."""
+def test_release_runtime_install_uses_manifested_requirements_without_network() -> None:
+    """Release proofs must exercise the same hashed wheelhouse interface as the updater."""
     for workflow, release_name in (
         (PRE_TAG_ARTIFACT, "$RELEASE_TAG"),
         (RELEASE_ATTESTATION, "$GITHUB_REF_NAME"),
@@ -1523,11 +1523,20 @@ def test_release_runtime_sync_keeps_lock_and_runtime_only_offline_proofs() -> No
         lock_check = '"$uv_bin" lock --check --project "$project"'
         assert lock_check in script
         assert script.index(lock_check) < script.index("for version in 3.11 3.12 3.13 3.14")
-        assert '"$uv_bin" sync --project "$project" --python "$python"' in script
-        assert "--frozen --no-default-groups --offline --no-cache --no-index" in script
+        assert 'OFFLINE_REQUIREMENTS="$PWD/dist/tangleark-' in script
+        assert f"tangleark-{release_name}-offline/requirements.lock" in script
         assert "sudo unshare --net env" in script
-        assert f'--find-links "$PWD/dist/tangleark-{release_name}-offline/wheels"' in script
+        assert '"$OFFLINE_UV" venv --python "$OFFLINE_PYTHON" --no-python-downloads' in script
+        assert script.count('"$OFFLINE_UV" pip install') == 2
+        assert "--require-hashes --strict --only-binary :all:" in script
+        assert '--find-links "$OFFLINE_WHEELS"' in script
+        assert '--requirements "$OFFLINE_REQUIREMENTS"' in script
+        assert '--no-deps --no-build-isolation "$OFFLINE_PROJECT"' in script
+        assert '"$OFFLINE_UV" pip check' in script
+        assert "import importlib.metadata, tangleark" in script
+        assert "--offline --no-cache --no-index" in script
         assert 'test -z "$(find "$cache_root/$version" -mindepth 1 -print -quit)"' in script
+        assert '"$uv_bin" sync' not in script
         assert "--locked --offline" not in script
         assert "--extra dev" not in script
         assert "--all-extras" not in script
@@ -1574,6 +1583,9 @@ def test_final_release_promotes_exact_attested_candidate_without_rebuilding() ->
     builder = (ROOT / "scripts/build-offline-update-bundle.sh").read_text(encoding="utf-8")
     assert "for python_version in 3.11 3.12 3.13 3.14" in builder
     assert "--platform manylinux2014_x86_64" in builder
+    assert 'requirements="$bundle/requirements.lock"' in builder
+    assert '"requirements.lock": "requirements"' in builder
+    assert 'rm "$requirements"' not in builder
 
 
 def test_ci_requires_real_systemd_updater_confinement_proof() -> None:

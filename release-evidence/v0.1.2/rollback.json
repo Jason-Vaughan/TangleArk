@@ -1,0 +1,30 @@
+{
+  "schema": "tangleark.rollback-receipt/1",
+  "repository": "Jason-Vaughan/TangleArk",
+  "run_id": "rollback-v012-20261211",
+  "target_commit": "d9b20f528496476ad84b0c60fe62be98e5dd1ef2",
+  "restored_commit": "2e6a3d02e6a6eccee27697989ae1c762647b3060",
+  "signing_fingerprint": "FEA22F2ABAB00E7DB017556F139A02DEA33E9491",
+  "forced_failure": true,
+  "failure_boundary": "target compose activation",
+  "automatic_previous_release_restore": true,
+  "status": "passed",
+  "health": "healthy",
+  "checks": {
+    "previous_signature_verified": true,
+    "target_signature_verified": true,
+    "target_switch_observed": true,
+    "interrupted_journal_retained": true,
+    "interrupted_recovery_previous_commit": true,
+    "interrupted_recovery_unit_reload": true,
+    "one_shot_failure_observed": true,
+    "previous_commit_restored": true,
+    "manager_unit_need_daemon_reload_false": true,
+    "stale_target_execstart_absent": true,
+    "containers_healthy": true,
+    "manager_active": true,
+    "browser_healthy": true,
+    "attested_target_redeployed_after_rehearsal": true
+  },
+  "note": "The signed public v0.1.1 baseline was upgraded to the signed v0.1.2 rehearsal tag in the disposable host; the final v0.1.2 public tag had not yet been published."
+}

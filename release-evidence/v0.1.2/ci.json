@@ -1,0 +1,22 @@
+{
+  "schema": "tangleark.ci-receipt/1",
+  "repository": "Jason-Vaughan/TangleArk",
+  "commit": "d9b20f528496476ad84b0c60fe62be98e5dd1ef2",
+  "tree": "62024602c6fc997167daaaf4205fc0f05844005a",
+  "conclusion": "success",
+  "evidence": {
+    "exact_main_run": "https://github.com/Jason-Vaughan/TangleArk/actions/runs/48735942513/attempts/1",
+    "exact_main_checks": "9 of 9 succeeded",
+    "pr_39_exact_head_run": "https://github.com/Jason-Vaughan/TangleArk/actions/runs/48731576213/attempts/1",
+    "pr_39_exact_head_checks": "9 of 9 succeeded",
+    "pr_41_exact_head_run": "https://github.com/Jason-Vaughan/TangleArk/actions/runs/48735408513/attempts/1",
+    "pr_41_exact_head_checks": "9 of 9 succeeded",
+    "pre_tag_run": "https://github.com/Jason-Vaughan/TangleArk/actions/runs/48736202492/attempts/1",
+    "source_artifact_sha256": "d57beb4a8e38fbfe4728bbe6835e9af31d071d70adcaa0450e55f68816e32c31",
+    "offline_artifact_sha256": "ca5359ec82e4dd8f380cc75c755d82b2ec7c20e74c069d81fd16f182a747b826",
+    "offline_manifest_sha256": "bc86b4e2aac74628ec3c9577fdbc5e9be716bd6721402ab5de535a04e20b560f",
+    "source_attestation": "https://github.com/Jason-Vaughan/TangleArk/attestations/79700636",
+    "offline_attestation": "https://github.com/Jason-Vaughan/TangleArk/attestations/79700651",
+    "deterministic_source_rebuild_matched": true
+  }
+}

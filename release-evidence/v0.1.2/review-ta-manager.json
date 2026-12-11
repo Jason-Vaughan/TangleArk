@@ -1,0 +1,20 @@
+{
+  "schema": "tangleark.review-receipt/1",
+  "repository": "Jason-Vaughan/TangleArk",
+  "identity": "ta-manager",
+  "commit": "d9b20f528496476ad84b0c60fe62be98e5dd1ef2",
+  "tree": "62024602c6fc997167daaaf4205fc0f05844005a",
+  "decision": "approved",
+  "basis": {
+    "pr_39_exact_head": "6abefab0273b5eceb2090cb57ee73b46220815e1",
+    "pr_41_exact_head": "a09ebeb149bc8ab051948bedb3b01adb93a6f26e",
+    "pr_41_exact_base": "053ef80d8ee5d5aca37e06386040badaf05244f2",
+    "candidate_tree_identical": true,
+    "legacy_compose_rollback_reviewed": true,
+    "health_host_header_reviewed": true,
+    "manager_unit_loadability_topology_reviewed": true,
+    "exact_head_ci": "9 of 9 succeeded",
+    "exact_main_ci": "9 of 9 succeeded"
+  },
+  "status": "passed"
+}

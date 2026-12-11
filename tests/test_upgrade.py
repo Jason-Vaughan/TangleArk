@@ -92,6 +92,51 @@ def test_archive_success_uses_full_sha_slot_and_external_configuration(
     assert ["systemctl", "--user", "enable", "--now", "tangleark-software-update.timer"] in commands
 
 
+@pytest.mark.parametrize("flow", ["success", "ordinary-rollback", "recovery"])
+def test_journal_retirement_barrier_preserves_prerequisites_until_durable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, flow: str
+) -> None:
+    root = tmp_path / flow
+    root.mkdir()
+    journal = root / "transaction.json"
+    journal.write_bytes(b"journal")
+    unit_backup = root / "unit-backup"
+    unit_backup.mkdir()
+    (unit_backup / "unit").write_bytes(b"backup")
+    rollback_anchor = root / "rollback-root.json"
+    rollback_anchor.write_bytes(b"anchor")
+    original_fsync_directory = upgrade_impl._fsync_directory
+    barriers: list[tuple[bool, bool, bool]] = []
+    fail_first = True
+
+    def fail_first_retirement_barrier(path: Path) -> None:
+        nonlocal fail_first
+        if path == root:
+            barriers.append((journal.exists(), unit_backup.exists(), rollback_anchor.exists()))
+            if fail_first:
+                fail_first = False
+                raise OSError("simulated journal retirement fsync failure")
+        original_fsync_directory(path)
+
+    monkeypatch.setattr(upgrade_impl, "_fsync_directory", fail_first_retirement_barrier)
+    with pytest.raises(OSError, match="retirement fsync failure"):
+        upgrade_impl._retire_archive_transaction(journal, unit_backup, rollback_anchor)
+
+    assert not journal.exists()
+    assert unit_backup.is_dir()
+    assert rollback_anchor.is_file()
+    assert barriers == [(False, True, True)]
+
+    # Model a crash that preserved the uncommitted journal deletion, then retry.
+    journal.write_bytes(b"journal")
+    upgrade_impl._retire_archive_transaction(journal, unit_backup, rollback_anchor)
+
+    assert barriers[-2:] == [(False, True, True), (False, False, False)]
+    assert not journal.exists()
+    assert not unit_backup.exists()
+    assert not rollback_anchor.exists()
+
+
 def test_v2_release_retains_hash_bound_oci_and_reloads_a_pruned_id(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

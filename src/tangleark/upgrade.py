@@ -466,10 +466,7 @@ def upgrade_archive(
             )
         _remove_release_stage(temporary, slots)
         _fsync_directory(slots)
-        journal.unlink()
-        shutil.rmtree(unit_backup, ignore_errors=True)
-        rollback_anchor.unlink(missing_ok=True)
-        _fsync_directory(release_base)
+        _retire_archive_transaction(journal, unit_backup, rollback_anchor)
     except (UpgradeError, SetupError, OSError) as error:
         try:
             previous_plan = _ensure_offline_images(docker, previous_images)
@@ -503,10 +500,7 @@ def upgrade_archive(
             if os.path.lexists(target_artifact):
                 _remove_published_artifact(target_artifact, artifacts, target_commit)
                 _fsync_directory(artifacts)
-            journal.unlink(missing_ok=True)
-            shutil.rmtree(unit_backup, ignore_errors=True)
-            rollback_anchor.unlink(missing_ok=True)
-            _fsync_directory(release_base)
+            _retire_archive_transaction(journal, unit_backup, rollback_anchor)
         except (UpgradeError, SetupError, OSError) as rollback_error:
             raise UpgradeError(
                 f"archive upgrade failed ({error}); rollback also failed ({rollback_error})"
@@ -525,6 +519,22 @@ def _write_journal(path: Path, **record: object) -> None:
         (json.dumps({"schema": 1, **record}, sort_keys=True) + "\n").encode(),
         mode=0o600,
     )
+
+
+def _retire_archive_transaction(journal: Path, unit_backup: Path, rollback_anchor: Path) -> None:
+    """Durably retire the journal before removing recovery prerequisites."""
+    root = journal.parent
+    if unit_backup.parent != root or rollback_anchor.parent != root:
+        raise UpgradeError("software update recovery paths are unsafe")
+    journal.unlink(missing_ok=True)
+    _fsync_directory(root)
+    if os.path.lexists(unit_backup):
+        info = unit_backup.lstat()
+        if not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode):
+            raise UpgradeError("software update unit backup path is unsafe")
+        shutil.rmtree(unit_backup)
+    rollback_anchor.unlink(missing_ok=True)
+    _fsync_directory(root)
 
 
 def _remove_release_stage(stage: Path, slots: Path) -> None:
@@ -760,10 +770,7 @@ def _recover_archive_transaction(
             if staged.is_dir() and not staged.is_symlink():
                 shutil.rmtree(staged)
     _fsync_directory(slots)
-    journal.unlink()
-    shutil.rmtree(unit_backup)
-    (journal.parent / "rollback-root.json").unlink()
-    _fsync_directory(journal.parent)
+    _retire_archive_transaction(journal, unit_backup, journal.parent / "rollback-root.json")
     return {
         "version": previous_version,
         "commit": previous_commit,

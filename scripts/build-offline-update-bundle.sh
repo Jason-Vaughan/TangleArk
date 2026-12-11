@@ -40,7 +40,6 @@ for python_version in 3.11 3.12 3.13 3.14; do
     --python-version "$python_version" --abi "cp3${python_version#3.}" \
     --dest "$bundle/wheels" --requirement "$requirements"
 done
-rm "$requirements"
 
 # Save each digest-pinned image separately so the signed manifest can reject
 # missing, substituted, or extra payloads deterministically.
@@ -79,6 +78,7 @@ for line in pathlib.Path(sys.argv[3]).read_text(encoding="utf-8").splitlines():
     path, identity = line.split("\t", 1)
     identities[path] = identity
 roles = {
+    "requirements.lock": "requirements",
     f"tangleark-{tag}.tar.gz": "archive",
     f"tangleark-{tag}.tar.gz.sha256": "checksum",
     f"tangleark-{tag}.provenance.json": "provenance",

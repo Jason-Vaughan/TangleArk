@@ -149,10 +149,33 @@ jobs:
             sudo rm -rf "$project/.venv" "$cache_root/$version"
             mkdir "$cache_root/$version"
             python=$(uv python find "$version")
-            sudo unshare --net env UV_CACHE_DIR="$cache_root/$version" \
-              "$uv_bin" sync --project "$project" --python "$python" \
-                --frozen --no-default-groups --offline --no-cache --no-index \
-                --find-links "$PWD/dist/tangleark-$RELEASE_TAG-offline/wheels"
+            expected_version=$(python3 -c \
+              'import pathlib, sys, tomllib; print(tomllib.loads(pathlib.Path(sys.argv[1]).read_text())["project"]["version"])' \
+              "$project/pyproject.toml")
+            sudo unshare --net env \
+              UV_CACHE_DIR="$cache_root/$version" \
+              OFFLINE_UV="$uv_bin" \
+              OFFLINE_PYTHON="$python" \
+              OFFLINE_PROJECT="$project" \
+              OFFLINE_WHEELS="$PWD/dist/tangleark-$RELEASE_TAG-offline/wheels" \
+              OFFLINE_REQUIREMENTS="$PWD/dist/tangleark-$RELEASE_TAG-offline/requirements.lock" \
+              OFFLINE_VERSION="$expected_version" \
+              bash -euxo pipefail <<'OFFLINE_INSTALL'
+          "$OFFLINE_UV" venv --python "$OFFLINE_PYTHON" --no-python-downloads \
+            --offline --no-cache --no-index "$OFFLINE_PROJECT/.venv"
+          "$OFFLINE_UV" pip install --python "$OFFLINE_PROJECT/.venv/bin/python" \
+            --no-python-downloads --require-hashes --strict --only-binary :all: \
+            --offline --no-cache --no-index --find-links "$OFFLINE_WHEELS" \
+            --requirements "$OFFLINE_REQUIREMENTS"
+          "$OFFLINE_UV" pip install --python "$OFFLINE_PROJECT/.venv/bin/python" \
+            --no-python-downloads --strict --offline --no-cache --no-index \
+            --find-links "$OFFLINE_WHEELS" --no-deps --no-build-isolation "$OFFLINE_PROJECT"
+          "$OFFLINE_UV" pip check --python "$OFFLINE_PROJECT/.venv/bin/python" \
+            --no-python-downloads --offline --no-cache
+          test "$("$OFFLINE_PROJECT/.venv/bin/python" -c \
+            'import importlib.metadata, tangleark; print(importlib.metadata.version("tangleark"))')" \
+            = "$OFFLINE_VERSION"
+          OFFLINE_INSTALL
             test -z "$(find "$cache_root/$version" -mindepth 1 -print -quit)"
             touch "$completed/$version"
           done

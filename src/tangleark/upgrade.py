@@ -16,6 +16,7 @@ import sys
 import tarfile
 import tempfile
 import time
+import tomllib
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -247,6 +248,7 @@ def upgrade_archive(
     previous_installed_at: str = "Unknown",
     evidence_bundle: Path | None = None,
     offline_wheelhouse: Path | None = None,
+    offline_requirements: Path | None = None,
     installed_at: str | None = None,
 ) -> Path:
     """Activate an authenticated immutable SHA slot and restore the prior slot on failure."""
@@ -378,6 +380,7 @@ def upgrade_archive(
             allow_pull=not offline,
             install_offline=offline,
             offline_wheelhouse=offline_wheelhouse,
+            offline_requirements=offline_requirements,
             allowed_roots={destination, previous},
         )
         _health_check_release(destination, target_tag, target_commit, env_path=config_path)
@@ -1451,6 +1454,7 @@ def _deploy(
     allow_pull: bool = True,
     install_offline: bool = False,
     offline_wheelhouse: Path | None = None,
+    offline_requirements: Path | None = None,
     allowed_roots: set[Path] | None = None,
 ) -> None:
     deploy = root / "deploy"
@@ -1477,18 +1481,112 @@ def _deploy(
     if allow_pull:
         _run([uv, "sync", "--locked"], cwd=root)
     elif install_offline:
-        if offline_wheelhouse is None or not offline_wheelhouse.is_dir():
+        if (
+            offline_wheelhouse is None
+            or offline_wheelhouse.is_symlink()
+            or not offline_wheelhouse.is_dir()
+        ):
             raise UpgradeError("offline bundle wheelhouse is missing")
+        if (
+            offline_requirements is None
+            or offline_requirements.is_symlink()
+            or not offline_requirements.is_file()
+        ):
+            raise UpgradeError("offline bundle requirements are missing")
+        environment = root / ".venv"
+        if os.path.lexists(environment):
+            raise UpgradeError("offline target virtual environment must be new")
+        interpreter = Path(sys.executable).resolve()
+        environment_python = environment / "bin" / "python"
+        wheelhouse = offline_wheelhouse.resolve()
+        requirements = offline_requirements.resolve()
         _run(
             [
                 uv,
-                "sync",
-                "--locked",
+                "venv",
+                "--python",
+                str(interpreter),
+                "--no-python-downloads",
+                "--offline",
+                "--no-cache",
+                "--no-index",
+                str(environment),
+            ],
+            cwd=root,
+        )
+        _run(
+            [
+                uv,
+                "pip",
+                "install",
+                "--python",
+                str(environment_python),
+                "--no-python-downloads",
+                "--require-hashes",
+                "--strict",
+                "--only-binary",
+                ":all:",
                 "--offline",
                 "--no-cache",
                 "--no-index",
                 "--find-links",
-                str(offline_wheelhouse.resolve()),
+                str(wheelhouse),
+                "--requirements",
+                str(requirements),
+            ],
+            cwd=root,
+        )
+        _run(
+            [
+                uv,
+                "pip",
+                "install",
+                "--python",
+                str(environment_python),
+                "--no-python-downloads",
+                "--strict",
+                "--offline",
+                "--no-cache",
+                "--no-index",
+                "--find-links",
+                str(wheelhouse),
+                "--no-deps",
+                "--no-build-isolation",
+                str(root.resolve()),
+            ],
+            cwd=root,
+        )
+        _run(
+            [
+                uv,
+                "pip",
+                "check",
+                "--python",
+                str(environment_python),
+                "--no-python-downloads",
+                "--offline",
+                "--no-cache",
+            ],
+            cwd=root,
+        )
+        try:
+            expected_version = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))[
+                "project"
+            ]["version"]
+        except (OSError, KeyError, TypeError, tomllib.TOMLDecodeError) as error:
+            raise UpgradeError("offline target project version is invalid") from error
+        if not isinstance(expected_version, str) or not expected_version:
+            raise UpgradeError("offline target project version is invalid")
+        _run(
+            [
+                str(environment_python),
+                "-c",
+                (
+                    "import importlib.metadata, tangleark, sys; "
+                    "raise SystemExit(0 if importlib.metadata.version('tangleark') == sys.argv[1] "
+                    "else 1)"
+                ),
+                expected_version,
             ],
             cwd=root,
         )

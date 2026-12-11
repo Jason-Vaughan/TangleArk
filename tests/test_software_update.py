@@ -439,24 +439,32 @@ def test_authenticated_local_import_needs_no_network(tmp_path: Path, monkeypatch
         return commit, fingerprint
 
     monkeypatch.setattr(upgrade_module, "authenticate_release_archive", authenticate)
-    activated: list[str] = []
-    monkeypatch.setattr(
-        upgrade_module,
-        "upgrade_archive",
-        lambda _root, _archive, _tag, authenticated_commit, **_kwargs: activated.append(
-            authenticated_commit
-        ),
-    )
+    activated: list[tuple[str, Path, Path]] = []
+
+    def activate(_root, _archive, _tag, authenticated_commit, **kwargs) -> None:
+        activated.append(
+            (
+                authenticated_commit,
+                kwargs["offline_wheelhouse"],
+                kwargs["offline_requirements"],
+            )
+        )
+
+    monkeypatch.setattr(upgrade_module, "upgrade_archive", activate)
     source_repo = tmp_path / "signed-tag.bundle"
     source_repo.write_bytes(b"signed tag bundle")
     (bundle_root / "wheels").mkdir()
     (bundle_root / "wheels/dependency.whl").write_bytes(wheel_bytes)
+    requirements = bundle_root / "requirements.lock"
+    requirements_bytes = b"dependency==1 --hash=sha256:" + wheel_sha.encode() + b"\n"
+    requirements.write_bytes(requirements_bytes)
     (bundle_root / "images").mkdir()
     (bundle_root / "images/runtime.tar").write_bytes(b"oci")
     roles = {
         archive.name: ("archive", None),
         checksum.name: ("checksum", None),
         provenance.name: ("provenance", None),
+        requirements.name: ("requirements", None),
         "wheels/dependency.whl": ("wheel", None),
         "images/runtime.tar": ("image", image),
     }
@@ -500,10 +508,38 @@ def test_authenticated_local_import_needs_no_network(tmp_path: Path, monkeypatch
         bundle_root=bundle_root,
     )
 
-    assert activated == [commit]
+    assert activated == [(commit, bundle_root / "wheels", requirements)]
     assert events == ["authenticated", "images-loaded"]
     status = json.loads((tmp_path / "status/software-update-status.json").read_text())
     assert status["state"] == "installed"
+    manifest_path = bundle_root / "offline-bundle.manifest.json"
+    manifest_bytes = manifest_path.read_bytes()
+
+    requirements.write_bytes(b"changed after manifest creation")
+    with pytest.raises(SoftwareUpdateError, match="payload changed"):
+        software_module._validate_offline_bundle(bundle_root, archive, checksum, provenance, tag)
+    requirements.write_bytes(requirements_bytes)
+
+    manifest = json.loads(manifest_bytes)
+    next(entry for entry in manifest["files"] if entry["path"] == requirements.name)["role"] = (
+        "wheel"
+    )
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    with pytest.raises(SoftwareUpdateError, match="role is invalid"):
+        software_module._validate_offline_bundle(bundle_root, archive, checksum, provenance, tag)
+    manifest_path.write_bytes(manifest_bytes)
+
+    requirements.unlink()
+    with pytest.raises(SoftwareUpdateError, match="requirements are missing"):
+        software_module._validate_offline_bundle(bundle_root, archive, checksum, provenance, tag)
+    external_requirements = tmp_path / "external-requirements.lock"
+    external_requirements.write_bytes(requirements_bytes)
+    requirements.symlink_to(external_requirements)
+    with pytest.raises(SoftwareUpdateError, match="requirements are missing"):
+        software_module._validate_offline_bundle(bundle_root, archive, checksum, provenance, tag)
+    requirements.unlink()
+    requirements.write_bytes(requirements_bytes)
+
     with pytest.raises(SoftwareUpdateError, match="outside the offline payload"):
         import_local_release(
             project_root=tmp_path,

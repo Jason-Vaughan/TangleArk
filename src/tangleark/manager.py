@@ -1033,7 +1033,10 @@ continues to support amd64 and arm64; authenticated arm64 offline bundles are co
 separately published signed-tag evidence.</p>
 </section>
 </div>
-</main></body></html>"""
+</main>
+<footer class="creator-credit">Brought to you by <a href="https://visualworksllc.com/"
+target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer">Visual Works, LLC</a></footer>
+</body></html>"""
 
 _MANAGER_CSS = """
 :root{color-scheme:dark;--bg:#0c1210;--panel:#17211c;--line:#2b3d33;--ink:#edf5ef;
@@ -1050,6 +1053,8 @@ outline-offset:4px;border-radius:3px}
 [hidden]{display:none!important}.preview-watermark{position:fixed;z-index:10;top:18px;right:18px;
 padding:7px 12px;border:1px solid var(--accent);border-radius:999px;background:#17211cee;
 color:var(--accent);font-size:.78rem;font-weight:850;letter-spacing:.08em;text-transform:uppercase}
+.creator-credit{margin:32px 0 8px;color:var(--muted);font-size:.82rem;text-align:center}
+.creator-credit a{color:var(--accent);font-weight:700}
 .auth-field{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin:10px 0}
 label{color:var(--muted)}button,input{font:inherit;padding:10px 12px;border-radius:8px}
 button{background:var(--accent);color:#07110b;border:0;font-weight:750;cursor:pointer}

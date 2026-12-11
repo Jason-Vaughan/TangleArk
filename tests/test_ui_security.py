@@ -95,6 +95,11 @@ def test_header_and_offline_help_keep_the_mvp_contract_local() -> None:
         assert future_capability in INDEX
     assert 'aria-label="Coming soon Help sections"' not in INDEX
     assert '<a href="#help-software-updates">Software updates</a>' in INDEX
+    assert '<a href="#help-about">About TangleArk</a>' in INDEX
+    assert "Brought to you by" in INDEX
+    assert INDEX.count('href="https://visualworksllc.com/"') == 2
+    assert INDEX.count('rel="noopener noreferrer"') >= 3
+    assert INDEX.count('referrerpolicy="no-referrer"') >= 3
     assert "Offline snapshots may be incomplete, outdated, or inaccurate." in INDEX
     for risk in ("medical", "navigation", "emergency", "legal", "safety-critical"):
         assert risk in INDEX
@@ -109,8 +114,9 @@ def test_header_and_offline_help_keep_the_mvp_contract_local() -> None:
     assert 'settingsLink.removeAttribute("href")' in INDEX
     assert "Manager available locally" not in INDEX
     assert 'fetch("/status/manager.json"' in INDEX
+    without_approved_credit = INDEX.replace('href="https://visualworksllc.com/"', "")
     for remote_asset in ('src="http://', 'src="https://', 'href="http://', 'href="https://'):
-        assert remote_asset not in INDEX
+        assert remote_asset not in without_approved_credit
 
 
 def test_help_keyboard_focus_and_responsive_header_contracts() -> None:
@@ -550,7 +556,8 @@ def test_help_and_settings_link_behavior_in_a_real_browser() -> None:
         "help-safety",
         "help-troubleshooting",
         "help-support",
-        "help-software-updates"
+        "help-software-updates",
+        "help-about"
       ];
       document.body.dataset.everyHelpSubmenu = String(helpRoutes.every((route) => {
         const link = document.querySelector(`.help-nav a[href="#${route}"]`);
@@ -571,7 +578,7 @@ def test_help_and_settings_link_behavior_in_a_real_browser() -> None:
       }));
       const helpDialog = document.querySelector("#help-dialog");
       const helpLastControl = document.querySelector(
-        '.help-nav a[href="#help-software-updates"]'
+        '.help-nav a[href="#help-about"]'
       );
       helpLastControl.focus();
       helpDialog.dispatchEvent(new KeyboardEvent("keydown", {key: "Tab", bubbles: true}));
@@ -957,6 +964,7 @@ def test_help_deep_link_and_back_work_from_the_offline_local_shell() -> None:
         "help-troubleshooting",
         "help-support",
         "help-software-updates",
+        "help-about",
     )
     completed = {route: run_target(f"#{route}") for route in help_routes}
     unknown = run_target("#help-unknown")

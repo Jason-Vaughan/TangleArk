@@ -67,6 +67,16 @@ def test_settings_explains_complete_software_update_and_rollback_status() -> Non
     assert "Offline mode overrides the saved Automatic" in manager_module._MANAGER_JS
 
 
+def test_settings_credits_visual_works_with_a_safe_external_link() -> None:
+    html = manager_module._MANAGER_HTML
+
+    assert "Brought to you by" in html
+    assert 'href="https://visualworksllc.com/"' in html
+    assert 'target="_blank"' in html
+    assert 'rel="noopener noreferrer"' in html
+    assert 'referrerpolicy="no-referrer"' in html
+
+
 def test_settings_links_back_to_the_public_https_library(tmp_path: Path) -> None:
     config = _manager_config(
         tmp_path,

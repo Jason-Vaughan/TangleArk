@@ -706,6 +706,19 @@
         text-align: center;
       }
 
+      .creator-credit {
+        margin: 38px 0 0;
+        color: var(--muted);
+        font-size: 0.82rem;
+        text-align: center;
+      }
+
+      .creator-credit a,
+      .help-section a {
+        color: var(--brand);
+        font-weight: 650;
+      }
+
       .reader[hidden],
       .hero[hidden] {
         display: none;
@@ -954,6 +967,7 @@
               <a href="#help-troubleshooting">Troubleshooting</a>
               <a href="#help-support">Support report</a>
               <a href="#help-software-updates">Software updates</a>
+              <a href="#help-about">About TangleArk</a>
             </nav>
 
             <h3>Coming soon</h3>
@@ -1032,8 +1046,19 @@
               <pre class="support-preview" id="support-preview" tabindex="-1" hidden></pre>
             </form>
           </section>
+
+          <section class="help-section help-view" id="help-about" tabindex="-1" hidden>
+            <h3>About TangleArk</h3>
+            <p>TangleArk was created by <a href="https://visualworksllc.com/" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer">Visual Works, LLC</a> to help keep useful knowledge available when an internet connection is unavailable.</p>
+            <p>The company website requires an internet connection. TangleArk does not contact it unless you choose the link.</p>
+          </section>
         </div>
       </dialog>
+
+      <footer class="creator-credit">
+        Brought to you by <a href="https://visualworksllc.com/" target="_blank"
+        rel="noopener noreferrer" referrerpolicy="no-referrer">Visual Works, LLC</a>
+      </footer>
     </main>
 
     <script>

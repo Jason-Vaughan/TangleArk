@@ -136,6 +136,7 @@ jobs:
           tar -xzf "dist/tangleark-$GITHUB_REF_NAME.tar.gz" -C "$install_root"
           project="$install_root/tangleark-$GITHUB_REF_NAME"
           uv_bin=$(command -v uv)
+          "$uv_bin" lock --check --project "$project"
           completed="$RUNNER_TEMP/offline-python-completed"
           mkdir "$completed"
           for version in 3.11 3.12 3.13 3.14; do
@@ -144,7 +145,7 @@ jobs:
             python=$(uv python find "$version")
             sudo unshare --net env UV_CACHE_DIR="$cache_root/$version" \
               "$uv_bin" sync --project "$project" --python "$python" \
-                --locked --offline --no-cache --no-index \
+                --frozen --no-default-groups --offline --no-cache --no-index \
                 --find-links "$PWD/dist/tangleark-$GITHUB_REF_NAME-offline/wheels"
             test -z "$(find "$cache_root/$version" -mindepth 1 -print -quit)"
             touch "$completed/$version"

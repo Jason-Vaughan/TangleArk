@@ -12,6 +12,7 @@ test -f "$offline/offline-bundle.manifest.json"
 test -f "$source_root/deploy/compose.yaml"
 
 temporary=$(mktemp -d)
+daemon_root=/tangleark-proof
 name="tangleark-offline-proof-$$"
 cleanup() {
   docker rm -f "$name" >/dev/null 2>&1 || true
@@ -24,17 +25,17 @@ cat >"$temporary/deploy.env" <<EOF
 TANGLEARK_DANGEROUS_BIND_ADDRESS_OVERRIDE=127.0.0.1
 TANGLEARK_PORT=18080
 TANGLEARK_HOSTNAME=localhost
-TANGLEARK_ARCHIVE_PATH=$temporary/archive
-TANGLEARK_STAGING_PATH=$temporary/staging
-TANGLEARK_STATUS_PATH=$temporary/status
+TANGLEARK_ARCHIVE_PATH=$daemon_root/archive
+TANGLEARK_STAGING_PATH=$daemon_root/staging
+TANGLEARK_STATUS_PATH=$daemon_root/status
 TANGLEARK_COMPOSE_PROJECT=tangleark-offline-proof
 EOF
 
 docker pull "$dind_image"
-docker run --detach --rm --privileged --network none --name "$name" \
-  --volume "$temporary:$temporary" \
+docker run --detach --privileged --network none --name "$name" \
+  --volume "$temporary:$daemon_root" \
   --volume "$source_root:$source_root:ro" \
-  "$dind_image" dockerd --host="unix://$temporary/socket/docker.sock" --storage-driver=vfs \
+  "$dind_image" dockerd --host="unix://$daemon_root/socket/docker.sock" --storage-driver=vfs \
   >"$temporary/container-id"
 socket="unix://$temporary/socket/docker.sock"
 attempt=0

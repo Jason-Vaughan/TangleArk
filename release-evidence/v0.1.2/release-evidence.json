@@ -6,41 +6,41 @@
   "author_identity": "Jason-Vaughan",
   "producer": {
     "identity": "github-actions-pretag",
-    "run_id": "48736202492",
+    "run_id": "48739051497",
     "commit": "d9b20f528496476ad84b0c60fe62be98e5dd1ef2",
-    "evidence_url": "https://github.com/Jason-Vaughan/TangleArk/actions/runs/48736202492/attempts/1"
+    "evidence_url": "https://github.com/Jason-Vaughan/TangleArk/actions/runs/48739051497/attempts/1"
   },
   "artifact": {
     "name": "tangleark-v0.1.2.tar.gz",
     "commit": "d9b20f528496476ad84b0c60fe62be98e5dd1ef2",
     "sha256": "d57beb4a8e38fbfe4728bbe6835e9af31d071d70adcaa0450e55f68816e32c31",
     "attestation": {
-      "identity": "github-attestations-79700636",
+      "identity": "github-attestations-79707147",
       "repository": "Jason-Vaughan/TangleArk",
       "commit": "d9b20f528496476ad84b0c60fe62be98e5dd1ef2",
       "status": "verified",
       "subject_sha256": "d57beb4a8e38fbfe4728bbe6835e9af31d071d70adcaa0450e55f68816e32c31",
-      "url": "https://github.com/Jason-Vaughan/TangleArk/attestations/79700636"
+      "url": "https://github.com/Jason-Vaughan/TangleArk/attestations/79707147"
     }
   },
   "ci": {
     "identity": "composite-ci-48735942513",
     "commit": "d9b20f528496476ad84b0c60fe62be98e5dd1ef2",
     "conclusion": "success",
-    "url": "https://github.com/Jason-Vaughan/TangleArk/raw/9809abb568a6b2b1f6d46037099c95647d80c758/release-evidence/v0.1.2/ci.json"
+    "url": "https://github.com/Jason-Vaughan/TangleArk/raw/0eac39e2ce0fd2c0184694c3ea20f6c8dce8ea7f/release-evidence/v0.1.2/ci.json"
   },
   "reviews": [
     {
       "identity": "ta-manager",
       "commit": "d9b20f528496476ad84b0c60fe62be98e5dd1ef2",
       "decision": "approved",
-      "url": "https://github.com/Jason-Vaughan/TangleArk/raw/9809abb568a6b2b1f6d46037099c95647d80c758/release-evidence/v0.1.2/review-ta-manager.json"
+      "url": "https://github.com/Jason-Vaughan/TangleArk/raw/0eac39e2ce0fd2c0184694c3ea20f6c8dce8ea7f/release-evidence/v0.1.2/review-ta-manager.json"
     },
     {
       "identity": "ta-lane-a",
       "commit": "d9b20f528496476ad84b0c60fe62be98e5dd1ef2",
       "decision": "approved",
-      "url": "https://github.com/Jason-Vaughan/TangleArk/raw/9809abb568a6b2b1f6d46037099c95647d80c758/release-evidence/v0.1.2/review-ta-lane-a.json"
+      "url": "https://github.com/Jason-Vaughan/TangleArk/raw/0eac39e2ce0fd2c0184694c3ea20f6c8dce8ea7f/release-evidence/v0.1.2/review-ta-lane-a.json"
     }
   ],
   "clean_host": {
@@ -55,7 +55,7 @@
       "browse": true,
       "search": true
     },
-    "evidence_url": "https://github.com/Jason-Vaughan/TangleArk/raw/9809abb568a6b2b1f6d46037099c95647d80c758/release-evidence/v0.1.2/clean-host.json"
+    "evidence_url": "https://github.com/Jason-Vaughan/TangleArk/raw/0eac39e2ce0fd2c0184694c3ea20f6c8dce8ea7f/release-evidence/v0.1.2/clean-host.json"
   },
   "rollback": {
     "run_id": "rollback-v012-20261211",
@@ -64,6 +64,6 @@
     "forced_failure": true,
     "status": "passed",
     "health": "healthy",
-    "evidence_url": "https://github.com/Jason-Vaughan/TangleArk/raw/9809abb568a6b2b1f6d46037099c95647d80c758/release-evidence/v0.1.2/rollback.json"
+    "evidence_url": "https://github.com/Jason-Vaughan/TangleArk/raw/0eac39e2ce0fd2c0184694c3ea20f6c8dce8ea7f/release-evidence/v0.1.2/rollback.json"
   }
 }

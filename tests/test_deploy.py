@@ -156,8 +156,9 @@ def test_custom_index_supports_offline_multi_library_browser() -> None:
     assert 'updatePanel.hidden = state === "ready"' in index
     assert "fetch(`/search?${params}`" in index
     assert '"books.name": selectedLibrary.bookId' in index
-    assert "http://" not in index
-    assert "https://" not in index
+    index_without_approved_credit = index.replace("https://visualworksllc.com/", "")
+    assert "http://" not in index_without_approved_credit
+    assert "https://" not in index_without_approved_credit
 
 
 def test_reserved_routes_cannot_fall_through_to_kiwix() -> None:

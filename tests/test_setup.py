@@ -262,14 +262,25 @@ def test_start_uses_only_images_pulled_during_the_validated_phase(
             (hierarchy / source.name).symlink_to(source)
 
     monkeypatch.setattr(setup_impl, "_run", run)
-    monkeypatch.setattr(
-        setup_impl,
-        "install_manager_service",
-        lambda plan: manager_unit,
-    )
+    installed: list[str | None] = []
+
+    def install_service(plan, *, release_commit=None):
+        installed.append(release_commit)
+        return manager_unit
+
+    monkeypatch.setattr(setup_impl, "install_manager_service", install_service)
     monkeypatch.setattr(setup_impl, "_assert_compose_identity_available", lambda *_args: None)
 
     setup_impl.start(plan)
+
+    expected_commit = subprocess.run(
+        ["git", "rev-parse", "--verify", "HEAD^{commit}"],
+        cwd=tmp_path,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    assert installed == [expected_commit]
 
     compose = [
         "docker",
@@ -297,6 +308,20 @@ def test_start_uses_only_images_pulled_during_the_validated_phase(
         ["systemctl", "--user", "is-active", "--quiet", "tangleark-manager.service"],
         tmp_path,
     )
+
+
+def test_checkout_release_commit_fails_closed_without_valid_identity(
+    tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.setattr(setup_impl.shutil, "which", lambda _name: "/usr/bin/git")
+    monkeypatch.setattr(
+        setup_impl.subprocess,
+        "run",
+        lambda *_args, **_kwargs: SimpleNamespace(stdout="0" * 40 + "\n"),
+    )
+
+    with pytest.raises(SetupError, match="valid nonzero release commit"):
+        setup_impl._checkout_release_commit(tmp_path)
 
 
 def test_manager_service_uses_loopback_and_only_required_write_paths(tmp_path: Path) -> None:

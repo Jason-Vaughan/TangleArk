@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import importlib.util
+import io
 import json
 import os
 import secrets
 import shutil
 import subprocess
 import sys
+import tarfile
 from pathlib import Path
 
 import pytest
@@ -18,6 +21,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts" / "release_hygiene.py"
 BUNDLE = ROOT / "scripts" / "build-release-bundle.sh"
 IMAGE_IDENTITY = ROOT / "scripts" / "verify-docker-image-identity.py"
+IMAGE_ARCHIVE = ROOT / "scripts" / "verify-docker-image-archive.py"
 CI = ROOT / ".github" / "workflows" / "ci.yml"
 RELEASE_ATTESTATION = ROOT / ".github" / "workflows" / "release-attestation.yml"
 PRE_TAG_ARTIFACT = ROOT / ".github" / "workflows" / "pre-tag-artifact.yml"
@@ -89,6 +93,41 @@ def _verify_image_identity(expected: str, repo_digests: object) -> subprocess.Co
     return subprocess.run(
         [sys.executable, str(IMAGE_IDENTITY), expected],
         input=json.dumps(repo_digests),
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def _docker_archive(
+    path: Path,
+    config: bytes,
+    *,
+    config_name: str | None = None,
+    manifest: object | None = None,
+) -> str:
+    """Create one minimal Docker save archive and return its config ID."""
+    config_id = hashlib.sha256(config).hexdigest()
+    config_name = config_name or f"{config_id}.json"
+    if manifest is None:
+        manifest = [{"Config": config_name, "RepoTags": [], "Layers": ["layer.tar"]}]
+    with tarfile.open(path, "w") as archive:
+        for name, data in (
+            ("manifest.json", json.dumps(manifest).encode()),
+            (config_name, config),
+            ("layer.tar", b"layer"),
+        ):
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            archive.addfile(info, io.BytesIO(data))
+    return f"sha256:{config_id}"
+
+
+def _verify_image_archive(path: Path, expected: str) -> subprocess.CompletedProcess[str]:
+    """Run the strict Docker save archive verifier."""
+    return subprocess.run(
+        [sys.executable, str(IMAGE_ARCHIVE), str(path), expected],
         cwd=ROOT,
         capture_output=True,
         text=True,
@@ -1608,13 +1647,20 @@ def test_final_release_promotes_exact_attested_candidate_without_rebuilding() ->
     assert "{{.State.Health.Status}}" in proof
     builder = (ROOT / "scripts/build-offline-update-bundle.sh").read_text(encoding="utf-8")
     assert "tangleark.offline-update-bundle/2" in builder
-    assert "{{json .RepoDigests}}" in builder
+    assert "docker image inspect --platform linux/amd64 --format '{{.Architecture}}'" in builder
+    assert "docker image inspect --platform linux/amd64 --format '{{json .RepoDigests}}'" in builder
     assert 'python3 scripts/verify-docker-image-identity.py "$image"' in builder
-    assert "image_id=$(docker image inspect --format '{{.Id}}'" in builder
-    assert 'docker image save --output "$bundle/$relative" "$image_id"' in builder
+    assert "image_id=$(docker image inspect --format '{{.Id}}'" not in builder
+    assert (
+        'docker image save --platform linux/amd64 --output "$bundle/$relative" "$image"' in builder
+    )
+    assert (
+        'python3 scripts/verify-docker-image-archive.py "$bundle/$relative" "$expected_id"'
+    ) in builder
     assert 'entry["service"], entry["identity"], entry["image_id"]' in builder
     assert '".compose.offline.json"' in builder
-    assert 'test "$image_id" = "$expected_id"' in builder
+    assert 'test "$image_id" = "$expected_id"' not in builder
+    assert '"$image" "$expected_id" >>"$resolved_tsv"' in builder
     assert "for python_version in 3.11 3.12 3.13 3.14" in builder
     assert "--platform manylinux2014_x86_64" in builder
     assert 'requirements="$bundle/requirements.lock"' in builder
@@ -1678,6 +1724,36 @@ def test_docker_repo_digest_identity_accepts_only_reviewed_canonical_spelling(
     verified = _verify_image_identity(expected, [observed])
 
     assert verified.returncode == 0, verified.stderr
+
+
+def test_docker_archive_accepts_null_repo_tags_from_containerd_save(
+    tmp_path: Path,
+) -> None:
+    config = json.dumps({"architecture": "amd64", "os": "linux"}).encode()
+    config_hex = hashlib.sha256(config).hexdigest()
+    config_name = f"blobs/sha256/{config_hex}"
+    manifest = [{"Config": config_name, "RepoTags": None, "Layers": ["layer.tar"]}]
+    archive = tmp_path / "image.tar"
+    expected = _docker_archive(archive, config, config_name=config_name, manifest=manifest)
+
+    verified = _verify_image_archive(archive, expected)
+
+    assert verified.returncode == 0, verified.stderr
+
+
+@pytest.mark.parametrize("repo_tags", [123, {}, ["valid:tag", 123]])
+def test_docker_archive_rejects_malformed_repo_tags(tmp_path: Path, repo_tags: object) -> None:
+    config = json.dumps({"architecture": "amd64", "os": "linux"}).encode()
+    config_hex = hashlib.sha256(config).hexdigest()
+    config_name = f"{config_hex}.json"
+    manifest = [{"Config": config_name, "RepoTags": repo_tags, "Layers": ["layer.tar"]}]
+    archive = tmp_path / "image.tar"
+    expected = _docker_archive(archive, config, config_name=config_name, manifest=manifest)
+
+    rejected = _verify_image_archive(archive, expected)
+
+    assert rejected.returncode == 1
+    assert "RepoTags" in rejected.stderr
 
 
 @pytest.mark.parametrize(
@@ -1747,6 +1823,123 @@ def test_docker_repo_digest_identity_rejects_malformed_inspection(
     rejected = _verify_image_identity(expected, repo_digests)
 
     assert rejected.returncode == 1
+
+
+@pytest.mark.parametrize("style", ["classic", "blob"])
+def test_docker_archive_accepts_canonical_reviewed_amd64_config(tmp_path: Path, style: str) -> None:
+    config = json.dumps({"architecture": "amd64", "os": "linux"}).encode()
+    config_hex = hashlib.sha256(config).hexdigest()
+    config_name = f"{config_hex}.json" if style == "classic" else f"blobs/sha256/{config_hex}"
+    archive = tmp_path / "image.tar"
+    expected = _docker_archive(archive, config, config_name=config_name)
+
+    verified = _verify_image_archive(archive, expected)
+
+    assert verified.returncode == 0, verified.stderr
+
+
+def test_docker_archive_rejects_config_bytes_that_do_not_match_reviewed_id(
+    tmp_path: Path,
+) -> None:
+    reviewed = json.dumps({"architecture": "amd64", "value": "reviewed"}).encode()
+    substituted = json.dumps({"architecture": "amd64", "value": "substituted"}).encode()
+    reviewed_hex = hashlib.sha256(reviewed).hexdigest()
+    archive = tmp_path / "image.tar"
+    _docker_archive(archive, substituted, config_name=f"{reviewed_hex}.json")
+
+    rejected = _verify_image_archive(archive, f"sha256:{reviewed_hex}")
+
+    assert rejected.returncode == 1
+    assert "config bytes" in rejected.stderr
+
+
+@pytest.mark.parametrize(
+    "config_name",
+    [
+        "../config.json",
+        "/config.json",
+        "blobs/sha256/not-a-digest",
+        "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    ],
+)
+def test_docker_archive_rejects_noncanonical_config_references(
+    tmp_path: Path, config_name: str
+) -> None:
+    config = json.dumps({"architecture": "amd64"}).encode()
+    archive = tmp_path / "image.tar"
+    expected = f"sha256:{hashlib.sha256(config).hexdigest()}"
+    safe_member = f"{expected.removeprefix('sha256:')}.json"
+    manifest = [{"Config": config_name, "RepoTags": [], "Layers": ["layer.tar"]}]
+    _docker_archive(archive, config, config_name=safe_member, manifest=manifest)
+
+    rejected = _verify_image_archive(archive, expected)
+
+    assert rejected.returncode == 1
+    assert "manifest Config" in rejected.stderr
+
+
+@pytest.mark.parametrize(
+    "manifest",
+    [
+        {},
+        [],
+        [
+            {"Config": "a.json", "RepoTags": [], "Layers": ["layer.tar"]},
+            {"Config": "b.json", "RepoTags": [], "Layers": ["layer.tar"]},
+        ],
+        [{"Config": 123, "RepoTags": [], "Layers": ["layer.tar"]}],
+        [{"Config": "a.json", "RepoTags": [], "Layers": []}],
+    ],
+)
+def test_docker_archive_rejects_malformed_or_multiple_manifest_entries(
+    tmp_path: Path, manifest: object
+) -> None:
+    config = json.dumps({"architecture": "amd64"}).encode()
+    archive = tmp_path / "image.tar"
+    expected = _docker_archive(archive, config, manifest=manifest)
+
+    rejected = _verify_image_archive(archive, expected)
+
+    assert rejected.returncode == 1
+
+
+def test_docker_archive_rejects_duplicate_manifest_member(tmp_path: Path) -> None:
+    archive = tmp_path / "image.tar"
+    payload = b"[]"
+    with tarfile.open(archive, "w") as tar:
+        for _ in range(2):
+            info = tarfile.TarInfo("manifest.json")
+            info.size = len(payload)
+            tar.addfile(info, io.BytesIO(payload))
+
+    rejected = _verify_image_archive(archive, f"sha256:{'a' * 64}")
+
+    assert rejected.returncode == 1
+    assert "duplicate" in rejected.stderr
+
+
+def test_docker_archive_rejects_non_amd64_config(tmp_path: Path) -> None:
+    archive = tmp_path / "image.tar"
+    expected = _docker_archive(
+        archive, json.dumps({"architecture": "arm64", "os": "linux"}).encode()
+    )
+
+    rejected = _verify_image_archive(archive, expected)
+
+    assert rejected.returncode == 1
+    assert "platform" in rejected.stderr
+
+
+def test_docker_archive_rejects_non_linux_config(tmp_path: Path) -> None:
+    archive = tmp_path / "image.tar"
+    expected = _docker_archive(
+        archive, json.dumps({"architecture": "amd64", "os": "windows"}).encode()
+    )
+
+    rejected = _verify_image_archive(archive, expected)
+
+    assert rejected.returncode == 1
+    assert "platform" in rejected.stderr
 
 
 def test_release_public_key_and_fingerprint_are_reviewable(tmp_path: Path) -> None:

@@ -102,19 +102,15 @@ resolved_tsv="$bundle/.images.resolved.tsv"
 : >"$resolved_tsv"
 while IFS="$(printf '\t')" read -r relative service image expected_id; do
   docker pull --platform linux/amd64 "$image"
-  test "$(docker image inspect --format '{{.Architecture}}' "$image")" = amd64 || {
+  test "$(docker image inspect --platform linux/amd64 --format '{{.Architecture}}' "$image")" = amd64 || {
     echo "offline-update image is not amd64: $image" >&2
     exit 1
   }
-  docker image inspect --format '{{json .RepoDigests}}' "$image" |
+  docker image inspect --platform linux/amd64 --format '{{json .RepoDigests}}' "$image" |
     python3 scripts/verify-docker-image-identity.py "$image"
-  image_id=$(docker image inspect --format '{{.Id}}' "$image")
-  test "$image_id" = "$expected_id" || {
-    echo "pulled image config ID does not match deploy/compose.offline.yaml: $image" >&2
-    exit 1
-  }
-  docker image save --output "$bundle/$relative" "$image_id"
-  printf '%s\t%s\t%s\t%s\n' "$relative" "$service" "$image" "$image_id" >>"$resolved_tsv"
+  docker image save --platform linux/amd64 --output "$bundle/$relative" "$image"
+  python3 scripts/verify-docker-image-archive.py "$bundle/$relative" "$expected_id"
+  printf '%s\t%s\t%s\t%s\n' "$relative" "$service" "$image" "$expected_id" >>"$resolved_tsv"
 done < "$images_tsv"
 
 python3 - "$bundle" "$tag" "$resolved_tsv" <<'PY'

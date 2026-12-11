@@ -35,16 +35,16 @@ requirements="$bundle/requirements.lock"
 uv export --locked --no-dev --group offline-build --no-emit-project --format requirements-txt \
   --output-file "$requirements"
 for python_version in 3.11 3.12 3.13 3.14; do
-  target_python=$(uv python find --no-project --managed-python --no-python-downloads \
-    "$python_version")
-  download_environment="$bundle/.pip-download-$python_version"
-  rm -rf "$download_environment"
+  download_root=$(mktemp -d "${TMPDIR:-/tmp}/tangleark-pip-$python_version.XXXXXX")
+  target_python=$(uv --directory "$download_root" python find \
+    --no-project --managed-python --no-python-downloads "$python_version")
+  download_environment="$download_root/venv"
   "$target_python" -m venv "$download_environment"
   "$download_environment/bin/python" -m pip download --require-hashes --only-binary=:all: \
     --platform manylinux2014_x86_64 --implementation cp \
     --python-version "$python_version" --abi "cp3${python_version#3.}" \
     --dest "$bundle/wheels" --requirement "$requirements"
-  rm -rf "$download_environment"
+  rm -rf "$download_root"
 done
 
 # Save each digest-pinned image separately so the signed manifest can reject

@@ -1588,14 +1588,16 @@ def test_final_release_promotes_exact_attested_candidate_without_rebuilding() ->
     assert 'rm "$requirements"' not in builder
     assert "python3 -m pip download" not in builder
     assert (
-        "target_python=$(uv python find --no-project --managed-python --no-python-downloads \\\n"
-        '    "$python_version")'
-    ) in builder
-    assert 'download_environment="$bundle/.pip-download-$python_version"' in builder
+        'download_root=$(mktemp -d "${TMPDIR:-/tmp}/tangleark-pip-$python_version.XXXXXX")'
+        in builder
+    )
+    assert 'target_python=$(uv --directory "$download_root" python find' in builder
+    assert '--no-project --managed-python --no-python-downloads "$python_version")' in builder
+    assert 'download_environment="$download_root/venv"' in builder
     assert '"$target_python" -m venv "$download_environment"' in builder
     assert '"$download_environment/bin/python" -m pip download --require-hashes' in builder
-    assert builder.count('rm -rf "$download_environment"') == 2
-    assert builder.rindex('rm -rf "$download_environment"') < builder.index(
+    assert builder.count('rm -rf "$download_root"') == 1
+    assert builder.index('rm -rf "$download_root"') < builder.index(
         "# Save each digest-pinned image separately"
     )
 

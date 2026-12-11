@@ -474,6 +474,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         "TANGLEARK_RELEASE_INSTALLED_AT", "Unknown"
                     ),
                     auth_path=args.auth_state.resolve(),
+                    preview_label=os.environ.get("TANGLEARK_PREVIEW_LABEL") or None,
                 ),
                 host=args.host,
                 port=args.port,

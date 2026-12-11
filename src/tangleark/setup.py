@@ -34,6 +34,11 @@ _ZIMCHECK_VERSION = re.compile(r"(?<!\S)zim-tools\s+3\.8\.0(?=\s|$)")
 _FIXTURE_SHA256 = "a36bd6cbca9227b8f2428aa542b0c3f5e5c919d797d0bdcd346287a4bbe70b4c"
 _RELEASE_COMPOSE_SHA256 = "cf64e59f7acf3c160071d57f3aa669cdde38da3dbb19a95fd1c0775aa4e47486"
 _RELEASE_OFFLINE_COMPOSE_SHA256 = "57aad1b5b64616f5db06dd0f330ec9136f153d081ecc9e2fe419c0c60d64d3f8"
+_ROLLBACK_COMPOSE_SHA256 = {
+    "2e6a3d02e6a6eccee27697989ae1c762647b3060": (
+        "916f09fd8b0b08499f3017903a3653e2a83add9139ca64f8313b06c9d9f39c90"
+    )
+}
 _COMPOSE_PROJECT = re.compile(r"^[a-z0-9][a-z0-9_-]{0,62}$")
 _MANAGED_USER_UNIT_NAMES = (
     "tangleark-manager.service",
@@ -807,13 +812,18 @@ def compose_invocation(
     *,
     env_path: Path | None = None,
     offline_amd64: bool = False,
+    authenticated_rollback_commit: str | None = None,
 ) -> tuple[str, ...]:
     """Return a Compose prefix bound to the tracked file and explicit environment."""
     root = project_root.resolve()
     deploy = root / "deploy"
     env_file = (env_path or deploy / ".env").resolve()
     _require_regular_file(env_file, "deploy/.env")
-    compose_files = validate_compose_files(root, offline_amd64=offline_amd64)
+    compose_files = validate_compose_files(
+        root,
+        offline_amd64=offline_amd64,
+        authenticated_rollback_commit=authenticated_rollback_commit,
+    )
     _reject_compose_injection(prefix)
     environment = _ensure_deployment_authorities(env_file)
     project_name = environment.get("TANGLEARK_COMPOSE_PROJECT")
@@ -835,13 +845,25 @@ def compose_invocation(
     )
 
 
-def validate_compose_files(project_root: Path, *, offline_amd64: bool = False) -> tuple[Path, ...]:
+def validate_compose_files(
+    project_root: Path,
+    *,
+    offline_amd64: bool = False,
+    authenticated_rollback_commit: str | None = None,
+) -> tuple[Path, ...]:
     """Authenticate the exact tracked or compiled Compose files selected for deployment."""
     root = project_root.resolve()
     deploy = root / "deploy"
     if deploy.is_symlink():
         raise SetupError("deploy directory must not be a symlink")
-    selected = [(deploy / "compose.yaml", "deploy/compose.yaml", _RELEASE_COMPOSE_SHA256)]
+    if authenticated_rollback_commit is None:
+        compose_digest = _RELEASE_COMPOSE_SHA256
+    else:
+        try:
+            compose_digest = _ROLLBACK_COMPOSE_SHA256[authenticated_rollback_commit]
+        except KeyError as error:
+            raise SetupError("authenticated rollback commit is not Compose-compatible") from error
+    selected = [(deploy / "compose.yaml", "deploy/compose.yaml", compose_digest)]
     if offline_amd64:
         selected.append(
             (

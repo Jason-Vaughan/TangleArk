@@ -19,6 +19,8 @@ _REAL_GIT = upgrade_impl.shutil.which("git")
 _PREVIOUS = "a" * 40
 _TARGET = "b" * 40
 _TRUSTED = {"A1B2C3"}
+_LEGACY_COMPOSE_COMMIT = "2e6a3d02e6a6eccee27697989ae1c762647b3060"
+_LEGACY_COMPOSE = Path(__file__).parent / "fixtures" / "v0.1.1-compose.yaml"
 
 
 def test_archive_success_uses_full_sha_slot_and_external_configuration(
@@ -445,6 +447,7 @@ def test_archive_upgrade_forced_health_failure_restores_previous_release(
     previous = tmp_path / "previous"
     (previous / "deploy").mkdir(parents=True)
     (previous / "deploy" / ".env").write_text("TANGLEARK_PORT=8080\n", encoding="utf-8")
+    (previous / "deploy" / "compose.yaml").write_bytes(_LEGACY_COMPOSE.read_bytes())
     source = tmp_path / "source" / "tangleark-v0.1.2"
     (source / "deploy").mkdir(parents=True)
     (source / "src" / "tangleark").mkdir(parents=True)
@@ -477,12 +480,25 @@ def test_archive_upgrade_forced_health_failure_restores_previous_release(
         timer_unit.write_bytes(b"new timer")
 
     deployments: list[Path] = []
+    compose_commands: list[list[str]] = []
+    real_deploy = upgrade_impl._deploy
 
     def deploy(root: Path, _docker: str, _uv: str, _systemctl: str, **_kwargs) -> None:
         deployments.append(root)
+        if root == previous:
+            real_deploy(root, _docker, _uv, _systemctl, **_kwargs)
 
     monkeypatch.setattr(upgrade_impl, "_install_archive_unit", install_target)
     monkeypatch.setattr(upgrade_impl, "_deploy", deploy)
+    monkeypatch.setattr(
+        upgrade_impl, "_assert_compose_identity_available", lambda *_args, **_kwargs: None
+    )
+    monkeypatch.setattr(upgrade_impl, "_manager_unit_installed", lambda: False)
+    monkeypatch.setattr(
+        upgrade_impl,
+        "_run",
+        lambda arguments, *, cwd: compose_commands.append(arguments),
+    )
     monkeypatch.setattr(
         upgrade_impl,
         "_health_check_release",
@@ -519,7 +535,7 @@ def test_archive_upgrade_forced_health_failure_restores_previous_release(
             "v0.1.2",
             "3" * 40,
             release_root=release_root,
-            previous_commit="1" * 40,
+            previous_commit=_LEGACY_COMPOSE_COMMIT,
             previous_installed_at="2026-12-01T00:00:00+00:00",
         )
 
@@ -534,7 +550,8 @@ def test_archive_upgrade_forced_health_failure_restores_previous_release(
     assert not destination.exists()
     assert not (release_root / "current").exists()
     assert not (release_root / "transaction.json").exists()
-    assert recovered["commit"] == "1" * 40
+    assert recovered["commit"] == _LEGACY_COMPOSE_COMMIT
+    assert any("--project-name" in command for command in compose_commands)
     assert rollback_slot_order.count((False, False, True)) == 2
 
 

@@ -799,6 +799,44 @@ def test_extracted_release_uses_exact_digest_and_explicit_compose_paths(tmp_path
         setup_impl.compose_invocation(root, ("docker", "compose", "--file", "hostile.yml"))
 
 
+def test_legacy_compose_is_accepted_only_for_exact_authenticated_rollback_commit(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "legacy-release"
+    deploy = root / "deploy"
+    deploy.mkdir(parents=True)
+    legacy = Path(__file__).parent / "fixtures" / "v0.1.1-compose.yaml"
+    assert hashlib.sha256(legacy.read_bytes()).hexdigest() == (
+        "916f09fd8b0b08499f3017903a3653e2a83add9139ca64f8313b06c9d9f39c90"
+    )
+    (deploy / "compose.yaml").write_bytes(legacy.read_bytes())
+    (deploy / ".env").write_text("TANGLEARK_COMPOSE_PROJECT=tangleark-legacy\n", encoding="utf-8")
+    commit = "2e6a3d02e6a6eccee27697989ae1c762647b3060"
+
+    command = setup_impl.compose_invocation(
+        root,
+        ("docker", "compose"),
+        authenticated_rollback_commit=commit,
+    )
+
+    assert command[command.index("--project-name") + 1] == "tangleark-legacy"
+    with pytest.raises(SetupError, match="does not match the authenticated release"):
+        setup_impl.compose_invocation(root, ("docker", "compose"))
+    with pytest.raises(SetupError, match="commit is not Compose-compatible"):
+        setup_impl.compose_invocation(
+            root,
+            ("docker", "compose"),
+            authenticated_rollback_commit="3" * 40,
+        )
+    (deploy / "compose.yaml").write_bytes(legacy.read_bytes() + b"\n")
+    with pytest.raises(SetupError, match="does not match the authenticated release"):
+        setup_impl.compose_invocation(
+            root,
+            ("docker", "compose"),
+            authenticated_rollback_commit=commit,
+        )
+
+
 def test_offline_compose_invocation_uses_only_reviewed_tracked_override(tmp_path: Path) -> None:
     root, deploy = _extracted_release_tree(tmp_path)
 

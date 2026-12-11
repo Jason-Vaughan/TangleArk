@@ -5,7 +5,7 @@
   "run_id": "clean-host-v012-20261211",
   "commit": "d9b20f528496476ad84b0c60fe62be98e5dd1ef2",
   "artifact_sha256": "d57beb4a8e38fbfe4728bbe6835e9af31d071d70adcaa0450e55f68816e32c31",
-  "attestation": "https://github.com/Jason-Vaughan/TangleArk/attestations/79700636",
+  "attestation": "https://github.com/Jason-Vaughan/TangleArk/attestations/79707147",
   "install_source": "release-artifact",
   "status": "passed",
   "checks": {

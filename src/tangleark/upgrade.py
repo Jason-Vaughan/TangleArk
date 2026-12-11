@@ -2258,10 +2258,13 @@ def _deploy(
 
 def _manager_unit_installed() -> bool:
     try:
-        content, _layout = _snapshot_unit_topology(user_systemd_unit())
+        content, layout = _snapshot_unit_topology(user_systemd_unit())
     except SetupError as error:
         raise UpgradeError("manager unit topology could not be inspected") from error
-    return content is not None
+    return content is not None and (
+        (layout["source"] == "direct" and layout["direct"] == "regular")
+        or (layout["source"] in {"corrected", "prior-grouped"} and layout["direct"] == "symlink")
+    )
 
 
 def _snapshot_unit(path: Path) -> bytes | None:

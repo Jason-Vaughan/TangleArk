@@ -1446,6 +1446,59 @@ def test_restored_legacy_direct_units_reload_and_restart_previous_manager(
     ] in commands
 
 
+@pytest.mark.parametrize(
+    ("source", "linked"),
+    [
+        pytest.param("corrected", False, id="disconnected-corrected"),
+        pytest.param("prior-grouped", False, id="disconnected-prior-grouped"),
+        pytest.param("corrected", True, id="linked-corrected"),
+        pytest.param("prior-grouped", True, id="linked-prior-grouped"),
+    ],
+)
+def test_deploy_restarts_only_validated_linked_grouped_manager_unit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    source: str,
+    linked: bool,
+) -> None:
+    config_root = tmp_path / "config"
+    grouped_manager = upgrade_impl.user_systemd_unit(config_root)
+    direct_root = config_root / "systemd" / "user"
+    prior_grouped = direct_root / "tangleark-managed" / grouped_manager.name
+    selected = grouped_manager if source == "corrected" else prior_grouped
+    selected.parent.mkdir(parents=True)
+    selected.write_text("[Service]\nExecStart=/authenticated-slot/manager\n", encoding="utf-8")
+    direct_root.mkdir(parents=True, exist_ok=True)
+    if linked:
+        (direct_root / grouped_manager.name).symlink_to(selected)
+
+    root = tmp_path / "release"
+    (root / "deploy").mkdir(parents=True)
+    (root / "deploy/.env").write_text("TANGLEARK_PORT=8080\n", encoding="utf-8")
+    commands: list[list[str]] = []
+    monkeypatch.setattr(upgrade_impl, "user_systemd_unit", lambda: grouped_manager)
+    monkeypatch.setattr(upgrade_impl, "compose_invocation", lambda _root, prefix, **_kwargs: prefix)
+    monkeypatch.setattr(
+        upgrade_impl, "_assert_compose_identity_available", lambda *_args, **_kwargs: None
+    )
+    monkeypatch.setattr(upgrade_impl, "_run", lambda arguments, *, cwd: commands.append(arguments))
+
+    upgrade_impl._deploy(root, "docker", "uv", "systemctl", allow_pull=False)
+
+    reload_command = ["systemctl", "--user", "daemon-reload"]
+    restart_command = ["systemctl", "--user", "restart", "tangleark-manager.service"]
+    active_command = [
+        "systemctl",
+        "--user",
+        "is-active",
+        "--quiet",
+        "tangleark-manager.service",
+    ]
+    assert (reload_command in commands) is linked
+    assert (restart_command in commands) is linked
+    assert (active_command in commands) is linked
+
+
 def _upgrade(root: Path, *, execute: bool = False, backup_root: Path | None = None):
     return upgrade(
         root,

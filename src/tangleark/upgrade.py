@@ -27,6 +27,7 @@ from urllib.request import Request, urlopen
 import yaml
 
 from tangleark.setup import (
+    _HOSTNAME,
     SetupError,
     SetupPlan,
     _assert_compose_identity_available,
@@ -1470,6 +1471,9 @@ def _health_check_release(
         archive_port = int(env.get("TANGLEARK_PORT", "8080"))
     except ValueError as error:
         raise UpgradeError("deploy/.env contains an invalid TANGLEARK_PORT") from error
+    archive_host = env.get("TANGLEARK_HOSTNAME", "localhost")
+    if not _HOSTNAME.fullmatch(archive_host):
+        raise UpgradeError("deploy/.env contains an invalid TANGLEARK_HOSTNAME")
     if len(token) < 32:
         raise UpgradeError("manager credential is unavailable for post-update health checking")
     last_error = "manager did not become healthy"
@@ -1484,9 +1488,11 @@ def _health_check_release(
             release = status.get("release", {})
             if release.get("version") != tag or release.get("commit") != commit:
                 raise UpgradeError("manager health identity does not match the activated release")
-            with urlopen(
-                f"http://127.0.0.1:{archive_port}/search?pattern=Wikipedia", timeout=2
-            ) as response:
+            archive_request = Request(
+                f"http://127.0.0.1:{archive_port}/search?pattern=Wikipedia",
+                headers={"Host": archive_host},
+            )
+            with urlopen(archive_request, timeout=2) as response:
                 body = response.read(1024 * 1024)
                 if response.status != 200 or b"wikipedia" not in body.lower():
                     raise UpgradeError("local Wikipedia browser/search health check failed")
@@ -2252,10 +2258,13 @@ def _deploy(
 
 def _manager_unit_installed() -> bool:
     try:
-        info = user_systemd_unit().lstat()
-    except (OSError, SetupError):
-        return False
-    return stat.S_ISREG(info.st_mode)
+        content, layout = _snapshot_unit_topology(user_systemd_unit())
+    except SetupError as error:
+        raise UpgradeError("manager unit topology could not be inspected") from error
+    return content is not None and (
+        (layout["source"] == "direct" and layout["direct"] == "regular")
+        or (layout["source"] in {"corrected", "prior-grouped"} and layout["direct"] == "symlink")
+    )
 
 
 def _snapshot_unit(path: Path) -> bytes | None:

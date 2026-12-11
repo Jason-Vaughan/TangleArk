@@ -242,8 +242,31 @@ def test_start_uses_only_images_pulled_during_the_validated_phase(
         docker="docker",
         systemctl="systemctl",
     )
-    monkeypatch.setattr(setup_impl, "_run", lambda argv, cwd: observed.append((argv, cwd)))
-    monkeypatch.setattr(setup_impl, "install_manager_service", lambda plan: tmp_path / "unit")
+    manager_unit = tmp_path / "config" / "tangleark-managed" / "tangleark-manager.service"
+    manager_unit.parent.mkdir(parents=True)
+    for name in (
+        "tangleark-manager.service",
+        "tangleark-software-update.service",
+        "tangleark-software-update.timer",
+    ):
+        source = manager_unit.parent / name
+        source.write_text("unit\n", encoding="utf-8")
+        source.chmod(0o600)
+    hierarchy = tmp_path / "config" / "systemd" / "user"
+    hierarchy.mkdir(parents=True)
+
+    def run(argv: list[str], cwd: Path) -> None:
+        observed.append((argv, cwd))
+        if argv[1:3] == ["--user", "link"]:
+            source = Path(argv[-1])
+            (hierarchy / source.name).symlink_to(source)
+
+    monkeypatch.setattr(setup_impl, "_run", run)
+    monkeypatch.setattr(
+        setup_impl,
+        "install_manager_service",
+        lambda plan: manager_unit,
+    )
     monkeypatch.setattr(setup_impl, "_assert_compose_identity_available", lambda *_args: None)
 
     setup_impl.start(plan)
@@ -331,6 +354,8 @@ def test_manager_service_uses_loopback_and_only_required_write_paths(tmp_path: P
     assert "ReadWritePaths=" in helper_content
     assert str(service.parent) in helper_content
     assert service.parent.name == "tangleark-managed"
+    assert service.parent == tmp_path / "config root" / "tangleark-managed"
+    assert tmp_path / "config root" / "systemd" / "user" not in service.parents
     assert str(service.parent.parent / "unrelated.service") not in helper_content
     assert str(status.parent / "software") not in content
     assert "OnUnitActiveSec=24h" in timer.read_text(encoding="utf-8")
@@ -846,6 +871,301 @@ def test_env_reader_rejects_symlink_and_relative_xdg(tmp_path: Path, monkeypatch
     monkeypatch.setenv("XDG_CONFIG_HOME", "relative")
     with pytest.raises(SetupError, match="absolute"):
         setup_impl.user_systemd_unit()
+    real_config = tmp_path / "real-config"
+    real_config.mkdir()
+    linked_config = tmp_path / "linked-config"
+    linked_config.symlink_to(real_config, target_is_directory=True)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(linked_config))
+    with pytest.raises(SetupError, match="symlink"):
+        setup_impl.user_systemd_unit()
+
+
+def test_user_unit_source_is_outside_systemd_load_hierarchy(tmp_path: Path, monkeypatch) -> None:
+    config_root = tmp_path / "config"
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(config_root))
+
+    unit = setup_impl.user_systemd_unit()
+
+    assert unit == config_root / "tangleark-managed" / "tangleark-manager.service"
+    assert config_root / "systemd" / "user" not in unit.parents
+
+
+def test_user_unit_link_transaction_replaces_legacy_direct_file(tmp_path: Path) -> None:
+    config_root = tmp_path / "config"
+    source_root = config_root / "tangleark-managed"
+    source_root.mkdir(parents=True)
+    names = (
+        "tangleark-manager.service",
+        "tangleark-software-update.service",
+        "tangleark-software-update.timer",
+    )
+    for name in names:
+        source = source_root / name
+        source.write_text(f"new {name}\n", encoding="utf-8")
+        source.chmod(0o600)
+    hierarchy = config_root / "systemd" / "user"
+    hierarchy.mkdir(parents=True)
+    legacy = hierarchy / names[0]
+    legacy.write_text("legacy direct unit\n", encoding="utf-8")
+
+    def link(arguments: list[str], *, cwd: Path) -> None:
+        assert cwd == tmp_path
+        source = Path(arguments[-1])
+        destination = hierarchy / source.name
+        assert not os.path.lexists(destination)
+        destination.symlink_to(source)
+
+    setup_impl._link_user_units(source_root / names[0], "systemctl", tmp_path, link)
+
+    assert all((hierarchy / name).resolve() == source_root / name for name in names)
+    assert all((source_root / name).stat().st_mode & 0o777 == 0o600 for name in names)
+    assert not any(source_root.glob(".link-backup-*"))
+
+
+@pytest.mark.parametrize("links_before_failure", [1, 2])
+def test_user_unit_link_transaction_restores_legacy_file_after_partial_failure(
+    tmp_path: Path, monkeypatch, links_before_failure: int
+) -> None:
+    config_root = tmp_path / "config"
+    source_root = config_root / "tangleark-managed"
+    source_root.mkdir(parents=True)
+    names = (
+        "tangleark-manager.service",
+        "tangleark-software-update.service",
+        "tangleark-software-update.timer",
+    )
+    for name in names:
+        source = source_root / name
+        source.write_text(f"new {name}\n", encoding="utf-8")
+        source.chmod(0o600)
+    hierarchy = config_root / "systemd" / "user"
+    hierarchy.mkdir(parents=True)
+    legacy = hierarchy / names[0]
+    legacy.write_text("legacy direct unit\n", encoding="utf-8")
+    legacy.chmod(0o640)
+    linked = 0
+    events: list[str] = []
+    real_replace = os.replace
+
+    def replace(source, destination) -> None:
+        events.append(f"move:{Path(source).name}->{Path(destination).name}")
+        real_replace(source, destination)
+
+    monkeypatch.setattr(setup_impl.os, "replace", replace)
+
+    def fail_second_link(arguments: list[str], *, cwd: Path) -> None:
+        nonlocal linked
+        del cwd
+        source = Path(arguments[-1])
+        destination = hierarchy / source.name
+        events.append(f"link:{source.name}")
+        assert not os.path.lexists(destination)
+        if linked == links_before_failure:
+            raise SetupError("simulated systemctl link failure")
+        destination.symlink_to(source)
+        linked += 1
+
+    with pytest.raises(SetupError, match="simulated"):
+        setup_impl._link_user_units(source_root / names[0], "systemctl", tmp_path, fail_second_link)
+
+    assert legacy.read_text(encoding="utf-8") == "legacy direct unit\n"
+    assert legacy.stat().st_mode & 0o777 == 0o640
+    assert not os.path.lexists(hierarchy / names[1])
+    assert not os.path.lexists(hierarchy / names[2])
+    assert not any(source_root.glob(".link-backup-*"))
+    assert events[0].startswith(f"move:{names[0]}->")
+    assert events[1 : links_before_failure + 2] == [
+        *(f"link:{name}" for name in names[: links_before_failure + 1])
+    ]
+    assert events[-1].endswith(f"->{names[0]}")
+
+
+def test_user_unit_link_transaction_retires_expected_legacy_symlink(
+    tmp_path: Path,
+) -> None:
+    config_root = tmp_path / "config"
+    source_root = config_root / "tangleark-managed"
+    source_root.mkdir(parents=True)
+    names = (
+        "tangleark-manager.service",
+        "tangleark-software-update.service",
+        "tangleark-software-update.timer",
+    )
+    for name in names:
+        source = source_root / name
+        source.write_text(f"new {name}\n", encoding="utf-8")
+        source.chmod(0o600)
+    hierarchy = config_root / "systemd" / "user"
+    prior_source = hierarchy / "tangleark-managed" / names[0]
+    prior_source.parent.mkdir(parents=True)
+    prior_source.write_text("prior unit\n", encoding="utf-8")
+    direct = hierarchy / names[0]
+    direct.symlink_to(prior_source)
+
+    def link(arguments: list[str], *, cwd: Path) -> None:
+        del cwd
+        source = Path(arguments[-1])
+        destination = hierarchy / source.name
+        assert not os.path.lexists(destination)
+        destination.symlink_to(source)
+
+    setup_impl._link_user_units(source_root / names[0], "systemctl", tmp_path, link)
+
+    assert direct.resolve() == source_root / names[0]
+    assert not prior_source.exists()
+    assert not prior_source.parent.exists()
+    assert not any(source_root.glob(".link-backup-*"))
+
+
+def test_user_unit_link_transaction_rejects_unsafe_direct_entry(tmp_path: Path) -> None:
+    source_root = tmp_path / "config" / "tangleark-managed"
+    source_root.mkdir(parents=True)
+    for name in (
+        "tangleark-manager.service",
+        "tangleark-software-update.service",
+        "tangleark-software-update.timer",
+    ):
+        source = source_root / name
+        source.write_text("new unit\n", encoding="utf-8")
+        source.chmod(0o600)
+    manager = source_root / "tangleark-manager.service"
+    unsafe = source_root.parent / "systemd" / "user" / manager.name
+    unsafe.mkdir(parents=True)
+
+    with pytest.raises(SetupError, match="unsafe"):
+        setup_impl._link_user_units(
+            manager,
+            "systemctl",
+            tmp_path,
+            lambda *_args, **_kwargs: pytest.fail("must reject before link"),
+        )
+
+    assert unsafe.is_dir()
+
+
+def test_user_unit_link_rejects_source_inside_systemd_hierarchy(tmp_path: Path) -> None:
+    source_root = tmp_path / "config" / "systemd" / "user" / "tangleark-managed"
+    source_root.mkdir(parents=True)
+    for name in (
+        "tangleark-manager.service",
+        "tangleark-software-update.service",
+        "tangleark-software-update.timer",
+    ):
+        source = source_root / name
+        source.write_text("old forbidden source\n", encoding="utf-8")
+        source.chmod(0o600)
+    invoked = False
+
+    def must_not_run(*_args, **_kwargs) -> None:
+        nonlocal invoked
+        invoked = True
+
+    with pytest.raises(SetupError, match="source path is unsafe"):
+        setup_impl._link_user_units(
+            source_root / "tangleark-manager.service",
+            "systemctl",
+            tmp_path,
+            must_not_run,
+        )
+
+    assert invoked is False
+
+
+@pytest.mark.parametrize("symlink_parent", ["systemd-parent", "hierarchy", "prior-group"])
+def test_user_unit_link_rejects_symlinked_parents_without_external_mutation(
+    tmp_path: Path, symlink_parent: str
+) -> None:
+    config_root = tmp_path / "config"
+    source_root = config_root / "tangleark-managed"
+    source_root.mkdir(parents=True)
+    for name in (
+        "tangleark-manager.service",
+        "tangleark-software-update.service",
+        "tangleark-software-update.timer",
+    ):
+        source = source_root / name
+        source.write_text("new unit\n", encoding="utf-8")
+        source.chmod(0o600)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    marker = outside / "must-survive"
+    marker.write_text("unchanged\n", encoding="utf-8")
+    hierarchy = config_root / "systemd" / "user"
+    config_root.mkdir(exist_ok=True)
+    if symlink_parent == "systemd-parent":
+        hierarchy.parent.symlink_to(outside, target_is_directory=True)
+    elif symlink_parent == "hierarchy":
+        hierarchy.parent.mkdir()
+        hierarchy.symlink_to(outside, target_is_directory=True)
+    else:
+        hierarchy.mkdir(parents=True)
+        (hierarchy / "tangleark-managed").symlink_to(outside, target_is_directory=True)
+    invoked = False
+
+    def must_not_run(*_args, **_kwargs) -> None:
+        nonlocal invoked
+        invoked = True
+
+    with pytest.raises(SetupError, match="unsafe"):
+        setup_impl._link_user_units(
+            source_root / "tangleark-manager.service",
+            "systemctl",
+            tmp_path,
+            must_not_run,
+        )
+
+    assert invoked is False
+    assert marker.read_text(encoding="utf-8") == "unchanged\n"
+    assert list(outside.iterdir()) == [marker]
+
+
+def test_user_unit_link_rollback_does_not_clobber_unexpected_replacement(
+    tmp_path: Path,
+) -> None:
+    config_root = tmp_path / "config"
+    source_root = config_root / "tangleark-managed"
+    source_root.mkdir(parents=True)
+    names = (
+        "tangleark-manager.service",
+        "tangleark-software-update.service",
+        "tangleark-software-update.timer",
+    )
+    for name in names:
+        source = source_root / name
+        source.write_text(f"new {name}\n", encoding="utf-8")
+        source.chmod(0o600)
+    hierarchy = config_root / "systemd" / "user"
+    hierarchy.mkdir(parents=True)
+    legacy = hierarchy / names[0]
+    legacy.write_text("legacy direct unit\n", encoding="utf-8")
+    calls = 0
+
+    def replace_then_fail(arguments: list[str], *, cwd: Path) -> None:
+        nonlocal calls
+        del cwd
+        source = Path(arguments[-1])
+        destination = hierarchy / source.name
+        if calls == 1:
+            manager_link = hierarchy / names[0]
+            manager_link.unlink()
+            manager_link.write_text("unexpected replacement\n", encoding="utf-8")
+            raise SetupError("simulated concurrent replacement")
+        destination.symlink_to(source)
+        calls += 1
+
+    with pytest.raises(SetupError, match="rollback failed"):
+        setup_impl._link_user_units(
+            source_root / names[0], "systemctl", tmp_path, replace_then_fail
+        )
+
+    assert legacy.read_text(encoding="utf-8") == "unexpected replacement\n"
+    backups = list(source_root.glob(".link-backup-*"))
+    assert len(backups) == 1
+    assert (backups[0] / f"direct-{names[0]}").read_text(encoding="utf-8") == (
+        "legacy direct unit\n"
+    )
+    assert not os.path.lexists(hierarchy / names[1])
+    assert not os.path.lexists(hierarchy / names[2])
 
 
 def test_manager_unit_records_release_and_remains_loopback_only(tmp_path: Path) -> None:

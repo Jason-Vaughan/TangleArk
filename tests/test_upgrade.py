@@ -1300,7 +1300,7 @@ def _tools(monkeypatch, observed: list[tuple[list[str], Path]]) -> None:
     monkeypatch.setattr(upgrade_impl, "_manager_unit_installed", lambda: False)
     monkeypatch.setattr(upgrade_impl, "_install_target_unit", lambda *_args: None)
     monkeypatch.setattr(upgrade_impl, "_snapshot_unit", lambda _path: None)
-    monkeypatch.setattr(upgrade_impl, "user_systemd_unit", lambda: Path("/tmp/unit"))
+    monkeypatch.setattr(upgrade_impl, "user_systemd_unit", lambda: Path("/private/tmp/unit"))
     monkeypatch.setattr(upgrade_impl, "compose_invocation", lambda _root, prefix, **_kwargs: prefix)
     monkeypatch.setattr(
         upgrade_impl, "_assert_compose_identity_available", lambda *_args, **_kwargs: None
@@ -1368,7 +1368,7 @@ def test_failed_upgrade_redeploys_previous_exact_commit(tmp_path: Path, monkeypa
     monkeypatch.setattr(upgrade_impl, "_validate_checkout", lambda root, git: None)
     monkeypatch.setattr(upgrade_impl, "_install_target_unit", lambda *_args: None)
     monkeypatch.setattr(upgrade_impl, "_snapshot_unit", lambda _path: None)
-    monkeypatch.setattr(upgrade_impl, "user_systemd_unit", lambda: Path("/tmp/unit"))
+    monkeypatch.setattr(upgrade_impl, "user_systemd_unit", lambda: tmp_path / "unit")
     monkeypatch.setattr(upgrade_impl, "_restore_unit", lambda *_args: None)
     monkeypatch.setattr(upgrade_impl, "compose_invocation", lambda _root, prefix, **_kwargs: prefix)
     monkeypatch.setattr(
@@ -1622,7 +1622,7 @@ def test_clean_host_upgrade_executes_exact_origin_tag_and_systemd(
     assert "systemctl --user daemon-reload" in commands
     assert "systemctl --user restart tangleark-manager.service" in commands
     assert "systemctl --user is-active --quiet tangleark-manager.service" in commands
-    managed_unit = unit.parent / "tangleark-managed" / unit.name
+    managed_unit = config_root / "tangleark-managed" / unit.name
     assert f"Environment=TANGLEARK_RELEASE_COMMIT={target}" in managed_unit.read_text(
         encoding="utf-8"
     )
@@ -1667,7 +1667,69 @@ def test_clean_host_failed_target_automatically_restores_previous_commit(
     assert _git(checkout, "rev-parse", "HEAD") == previous
     assert (checkout / "release.txt").read_text(encoding="utf-8") == "previous\n"
     assert unit.read_text(encoding="utf-8") == "previous-unit\n"
+    migrated_unit = config_root / "tangleark-managed" / unit.name
+    assert not migrated_unit.exists()
+    assert not migrated_unit.with_name("tangleark-software-update.service").exists()
+    assert not migrated_unit.with_name("tangleark-software-update.timer").exists()
     assert command_log.read_text(encoding="utf-8").count("up -d --wait --pull never") == 2
+
+
+def test_unit_snapshot_migrates_legacy_direct_source(tmp_path: Path) -> None:
+    config_root = tmp_path / "config"
+    corrected = config_root / "tangleark-managed" / "tangleark-manager.service"
+    legacy = config_root / "systemd" / "user" / corrected.name
+    legacy.parent.mkdir(parents=True)
+    legacy.write_bytes(b"legacy direct unit\n")
+
+    assert upgrade_impl._snapshot_migratable_unit(corrected) == b"legacy direct unit\n"
+
+
+def test_unit_snapshot_accepts_expected_prior_grouped_link_and_rejects_ambiguity(
+    tmp_path: Path,
+) -> None:
+    config_root = tmp_path / "config"
+    corrected = config_root / "tangleark-managed" / "tangleark-manager.service"
+    hierarchy = config_root / "systemd" / "user"
+    previous = hierarchy / "tangleark-managed" / corrected.name
+    direct = hierarchy / corrected.name
+    previous.parent.mkdir(parents=True)
+    previous.write_bytes(b"prior grouped unit\n")
+    direct.symlink_to(previous)
+
+    assert upgrade_impl._snapshot_migratable_unit(corrected) == b"prior grouped unit\n"
+
+    direct.unlink()
+    direct.write_bytes(b"conflicting direct unit\n")
+    with pytest.raises(UpgradeError, match="ambiguous"):
+        upgrade_impl._snapshot_migratable_unit(corrected)
+
+
+def test_unit_set_restore_recovers_exact_prior_grouped_link_topology(
+    tmp_path: Path,
+) -> None:
+    config_root = tmp_path / "config"
+    corrected = config_root / "tangleark-managed" / "tangleark-manager.service"
+    hierarchy = config_root / "systemd" / "user"
+    previous = hierarchy / "tangleark-managed" / corrected.name
+    direct = hierarchy / corrected.name
+    previous.parent.mkdir(parents=True)
+    previous.write_bytes(b"prior grouped unit\n")
+    relative_target = Path("tangleark-managed") / corrected.name
+    direct.symlink_to(relative_target)
+    backup = tmp_path / "unit-backup"
+
+    presence = upgrade_impl._snapshot_unit_set(corrected, backup)
+    previous.unlink()
+    direct.unlink()
+    corrected.parent.mkdir(parents=True)
+    corrected.write_bytes(b"target unit\n")
+    direct.symlink_to(corrected)
+
+    upgrade_impl._restore_unit_set(corrected, backup, presence)
+
+    assert not corrected.exists()
+    assert previous.read_bytes() == b"prior grouped unit\n"
+    assert os.readlink(direct) == str(relative_target)
 
 
 def shutil_which(name: str) -> str | None:
@@ -1853,6 +1915,10 @@ set -eu
 printf '%s' "$(basename "$0")" >> "$TANGLEARK_TEST_COMMAND_LOG"
 printf ' %s' "$@" >> "$TANGLEARK_TEST_COMMAND_LOG"
 printf '\\n' >> "$TANGLEARK_TEST_COMMAND_LOG"
+if [ "$(basename "$0")" = systemctl ] && [ "${1-}" = --user ] && [ "${2-}" = link ]; then
+ mkdir -p "$XDG_CONFIG_HOME/systemd/user"
+ ln -sfn "$4" "$XDG_CONFIG_HOME/systemd/user/$(basename "$4")"
+fi
 if [ "$(basename "$0")" = docker ]; then
  case " $* " in *" up "*)
   marker="${TANGLEARK_TEST_FAIL_TARGET_ONCE-}"

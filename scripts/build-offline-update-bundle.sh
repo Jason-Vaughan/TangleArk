@@ -107,7 +107,7 @@ while IFS="$(printf '\t')" read -r relative service image expected_id; do
     exit 1
   }
   docker image inspect --format '{{json .RepoDigests}}' "$image" |
-    python3 -c 'import json, sys; expected=sys.argv[1]; values=json.load(sys.stdin); raise SystemExit(0 if expected in values else "pulled image does not retain its exact digest identity")' "$image"
+    python3 scripts/verify-docker-image-identity.py "$image"
   image_id=$(docker image inspect --format '{{.Id}}' "$image")
   test "$image_id" = "$expected_id" || {
     echo "pulled image config ID does not match deploy/compose.offline.yaml: $image" >&2

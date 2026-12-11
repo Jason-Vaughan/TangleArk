@@ -17,6 +17,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts" / "release_hygiene.py"
 BUNDLE = ROOT / "scripts" / "build-release-bundle.sh"
+IMAGE_IDENTITY = ROOT / "scripts" / "verify-docker-image-identity.py"
 CI = ROOT / ".github" / "workflows" / "ci.yml"
 RELEASE_ATTESTATION = ROOT / ".github" / "workflows" / "release-attestation.yml"
 PRE_TAG_ARTIFACT = ROOT / ".github" / "workflows" / "pre-tag-artifact.yml"
@@ -76,6 +77,18 @@ def _run(*args: str) -> subprocess.CompletedProcess[str]:
     """Run the hygiene command and capture both streams."""
     return subprocess.run(
         [sys.executable, str(SCRIPT), *args],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def _verify_image_identity(expected: str, repo_digests: object) -> subprocess.CompletedProcess[str]:
+    """Run the same strict RepoDigests verifier used by the offline bundle builder."""
+    return subprocess.run(
+        [sys.executable, str(IMAGE_IDENTITY), expected],
+        input=json.dumps(repo_digests),
         cwd=ROOT,
         capture_output=True,
         text=True,
@@ -1596,6 +1609,7 @@ def test_final_release_promotes_exact_attested_candidate_without_rebuilding() ->
     builder = (ROOT / "scripts/build-offline-update-bundle.sh").read_text(encoding="utf-8")
     assert "tangleark.offline-update-bundle/2" in builder
     assert "{{json .RepoDigests}}" in builder
+    assert 'python3 scripts/verify-docker-image-identity.py "$image"' in builder
     assert "image_id=$(docker image inspect --format '{{.Id}}'" in builder
     assert 'docker image save --output "$bundle/$relative" "$image_id"' in builder
     assert 'entry["service"], entry["identity"], entry["image_id"]' in builder
@@ -1631,6 +1645,108 @@ def test_ci_requires_real_systemd_updater_confinement_proof() -> None:
     setup_tests = (ROOT / "tests/test_setup.py").read_text(encoding="utf-8")
     assert 'os.environ.get("TANGLEARK_RUN_USER_SYSTEMD_PROOF") != "1"' in setup_tests
     assert "TANGLEARK_RUN_USER_SYSTEMD_PROOF=1" not in workflow
+
+
+@pytest.mark.parametrize(
+    ("expected", "observed"),
+    [
+        (
+            f"docker.io/library/caddy:2.11.9-alpine@sha256:{'a' * 64}",
+            f"caddy@sha256:{'a' * 64}",
+        ),
+        (
+            f"caddy:2.11.9-alpine@sha256:{'a' * 64}",
+            f"docker.io/library/caddy@sha256:{'a' * 64}",
+        ),
+        (
+            f"docker.io/example/runtime:v1@sha256:{'b' * 64}",
+            f"example/runtime@sha256:{'b' * 64}",
+        ),
+        (
+            f"example/runtime:v1@sha256:{'b' * 64}",
+            f"docker.io/example/runtime@sha256:{'b' * 64}",
+        ),
+        (
+            f"ghcr.io/kiwix/kiwix-serve:3.8.2@sha256:{'c' * 64}",
+            f"ghcr.io/kiwix/kiwix-serve@sha256:{'c' * 64}",
+        ),
+    ],
+)
+def test_docker_repo_digest_identity_accepts_only_reviewed_canonical_spelling(
+    expected: str, observed: str
+) -> None:
+    verified = _verify_image_identity(expected, [observed])
+
+    assert verified.returncode == 0, verified.stderr
+
+
+@pytest.mark.parametrize(
+    ("expected", "observed"),
+    [
+        (
+            f"docker.io/library/caddy:2.11.9-alpine@sha256:{'a' * 64}",
+            f"ghcr.io/library/caddy@sha256:{'a' * 64}",
+        ),
+        (
+            f"docker.io/library/caddy:2.11.9-alpine@sha256:{'a' * 64}",
+            f"example/caddy@sha256:{'a' * 64}",
+        ),
+        (
+            f"docker.io/library/caddy:2.11.9-alpine@sha256:{'a' * 64}",
+            f"caddy@sha256:{'b' * 64}",
+        ),
+        (
+            f"ghcr.io/kiwix/kiwix-serve:3.8.2@sha256:{'c' * 64}",
+            f"kiwix/kiwix-serve@sha256:{'c' * 64}",
+        ),
+        (
+            f"localhost/acme:v1@sha256:{'d' * 64}",
+            f"docker.io/localhost/acme@sha256:{'d' * 64}",
+        ),
+        (
+            f"docker.io/localhost/acme:v1@sha256:{'d' * 64}",
+            f"localhost/acme@sha256:{'d' * 64}",
+        ),
+        (
+            f"ghcr.io/acme:v1@sha256:{'e' * 64}",
+            f"docker.io/ghcr.io/acme@sha256:{'e' * 64}",
+        ),
+        (
+            f"docker.io/ghcr.io/acme:v1@sha256:{'e' * 64}",
+            f"ghcr.io/acme@sha256:{'e' * 64}",
+        ),
+        (
+            "docker.io/library/caddy:2.11.9-alpine",
+            f"caddy@sha256:{'a' * 64}",
+        ),
+        (
+            f"docker.io/library/caddy:2.11.9-alpine@sha256:{'a' * 64}",
+            "caddy:2.11.9-alpine",
+        ),
+        (
+            f"docker.io/library/caddy:2.11.9-alpine@sha256:{'a' * 64}",
+            f"docker.io//library/caddy@sha256:{'a' * 64}",
+        ),
+    ],
+)
+def test_docker_repo_digest_identity_rejects_substitution_and_malformed_values(
+    expected: str, observed: str
+) -> None:
+    rejected = _verify_image_identity(expected, [observed])
+
+    assert rejected.returncode == 1
+    assert "exact digest identity" in rejected.stderr
+
+
+@pytest.mark.parametrize("repo_digests", [None, {}, [], [123], ["not-json@sha256:bad"]])
+def test_docker_repo_digest_identity_rejects_malformed_inspection(
+    repo_digests: object,
+) -> None:
+    expected = f"docker.io/library/caddy:2.11.9-alpine@sha256:{'a' * 64}"
+
+    rejected = _verify_image_identity(expected, repo_digests)
+
+    assert rejected.returncode == 1
 
 
 def test_release_public_key_and_fingerprint_are_reviewable(tmp_path: Path) -> None:

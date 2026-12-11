@@ -1,0 +1,95 @@
+name: tangleark
+
+services:
+  kiwix:
+    image: ghcr.io/kiwix/kiwix-serve:3.8.2@sha256:e478554a9920412eeb5ce1d73f24e4b28445ebed233187cdd03c623c32be46a5
+    command: ["--customIndex=/ui/index.html", "*.zim"]
+    environment:
+      PORT: "8080"
+    volumes:
+      - type: bind
+        source: ${TANGLEARK_ARCHIVE_PATH:-../archive}
+        target: /data
+        read_only: true
+      - type: bind
+        source: ./ui/index.html
+        target: /ui/index.html
+        read_only: true
+    expose:
+      - "8080"
+    networks:
+      - archive
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=16m
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:8080/"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 10s
+    restart: unless-stopped
+
+  caddy:
+    image: docker.io/library/caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
+    user: "65532:65532"
+    environment:
+      TANGLEARK_HOSTNAME: ${TANGLEARK_HOSTNAME:-localhost}
+    volumes:
+      - type: bind
+        source: ./Caddyfile
+        target: /etc/caddy/Caddyfile
+        read_only: true
+      - type: bind
+        source: ${TANGLEARK_STATUS_PATH:-./status}
+        target: /srv/status
+        read_only: true
+    ports:
+      - name: archive-http
+        target: 8080
+        published: "${TANGLEARK_PORT:-8080}"
+        host_ip: "${TANGLEARK_DANGEROUS_BIND_ADDRESS_OVERRIDE:-127.0.0.1}"
+        protocol: tcp
+    networks:
+      - edge
+      - archive
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /config:rw,noexec,nosuid,nodev,uid=65532,gid=65532,mode=0700,size=4m
+      - /data:rw,noexec,nosuid,nodev,uid=65532,gid=65532,mode=0700,size=16m
+      - /tmp:rw,noexec,nosuid,nodev,uid=65532,gid=65532,mode=0700,size=16m
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "wget",
+          "-q",
+          "--spider",
+          "--header",
+          "Host: ${TANGLEARK_HOSTNAME:-localhost}",
+          "http://127.0.0.1:8080/",
+        ]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 10s
+    depends_on:
+      kiwix:
+        condition: service_healthy
+    restart: unless-stopped
+
+networks:
+  edge:
+    driver: bridge
+    driver_opts:
+      com.docker.network.bridge.enable_ip_masquerade: "false"
+  archive:
+    internal: true

@@ -47,6 +47,7 @@ _VERSION = re.compile(r"^v(\d+)\.(\d+)\.(\d+)(?:-rc\.(\d+))?$")
 _FULL_SHA = re.compile(r"^[0-9a-f]{40}$")
 _IMAGE_ID = re.compile(r"^sha256:[0-9a-f]{64}$")
 _SERVICE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+_LEGACY_COMPOSE_ROLLBACK_COMMIT = "2e6a3d02e6a6eccee27697989ae1c762647b3060"
 _CANONICAL_REPOSITORY = "Jason-Vaughan/TangleArk"
 _CANONICAL_FETCH_URL = "https://github.com/Jason-Vaughan/TangleArk.git"
 _ORIGIN_PATTERNS = (
@@ -477,8 +478,13 @@ def upgrade_archive(
     except (UpgradeError, SetupError, OSError) as error:
         try:
             previous_plan = _ensure_offline_images(docker, previous_images)
+            rollback_commit = _legacy_compose_rollback_commit(previous_commit)
             if previous_plan:
-                _validate_offline_compose_plan(previous, previous_plan)
+                _validate_offline_compose_plan(
+                    previous,
+                    previous_plan,
+                    authenticated_rollback_commit=rollback_commit,
+                )
             _restore_unit_set(unit_path, unit_backup, unit_presence, enforce_ownership=True)
             _restore_current(current, previous_current)
             _deploy(
@@ -490,6 +496,7 @@ def upgrade_archive(
                 allow_pull=False,
                 offline_image_plan=previous_plan or None,
                 allowed_roots={previous, destination},
+                authenticated_rollback_commit=rollback_commit,
             )
             _restore_timer_state(
                 systemctl,
@@ -835,8 +842,13 @@ def _recover_archive_transaction(
         else ()
     )
     previous_plan = _ensure_offline_images(docker, previous_images)
+    rollback_commit = _legacy_compose_rollback_commit(previous_commit)
     if previous_plan:
-        _validate_offline_compose_plan(previous, previous_plan)
+        _validate_offline_compose_plan(
+            previous,
+            previous_plan,
+            authenticated_rollback_commit=rollback_commit,
+        )
     _restore_unit_set(user_systemd_unit(), unit_backup, unit_presence, enforce_ownership=True)
     _restore_current(current, previous_current)
     _deploy(
@@ -848,6 +860,7 @@ def _recover_archive_transaction(
         allow_pull=False,
         offline_image_plan=previous_plan or None,
         allowed_roots={previous, target},
+        authenticated_rollback_commit=rollback_commit,
     )
     _restore_timer_state(
         systemctl,
@@ -1389,10 +1402,20 @@ def rollback_archive_release(
         else ()
     )
     old_plan = _ensure_offline_images(docker, old_images)
+    target_rollback_commit = _legacy_compose_rollback_commit(commit)
+    old_rollback_commit = _legacy_compose_rollback_commit(old_record["commit"])
     if target_plan:
-        _validate_offline_compose_plan(target, target_plan)
+        _validate_offline_compose_plan(
+            target,
+            target_plan,
+            authenticated_rollback_commit=target_rollback_commit,
+        )
     if old_plan:
-        _validate_offline_compose_plan(Path(old_target), old_plan)
+        _validate_offline_compose_plan(
+            Path(old_target),
+            old_plan,
+            authenticated_rollback_commit=old_rollback_commit,
+        )
     try:
         _replace_symlink(current, target)
         _install_archive_unit(
@@ -1408,6 +1431,7 @@ def rollback_archive_release(
             allow_pull=False,
             offline_image_plan=target_plan or None,
             allowed_roots={target, Path(old_target)},
+            authenticated_rollback_commit=target_rollback_commit,
         )
         _health_check_release(target, tag, commit, env_path=config_path)
     except (OSError, SetupError, UpgradeError) as error:
@@ -1423,6 +1447,7 @@ def rollback_archive_release(
             allow_pull=False,
             offline_image_plan=old_plan or None,
             allowed_roots={Path(old_target), target},
+            authenticated_rollback_commit=old_rollback_commit,
         )
         shutil.rmtree(unit_backup, ignore_errors=True)
         raise UpgradeError(f"authenticated rollback failed: {error}") from error
@@ -1948,7 +1973,16 @@ def _ensure_offline_images(docker: str, images: tuple[_RetainedImage, ...]) -> d
     return plan
 
 
-def _validate_offline_compose_plan(root: Path, plan: dict[str, str] | None) -> None:
+def _legacy_compose_rollback_commit(commit: str) -> str | None:
+    return commit if commit == _LEGACY_COMPOSE_ROLLBACK_COMMIT else None
+
+
+def _validate_offline_compose_plan(
+    root: Path,
+    plan: dict[str, str] | None,
+    *,
+    authenticated_rollback_commit: str | None = None,
+) -> None:
     if plan is None:
         return
     if (
@@ -1958,7 +1992,11 @@ def _validate_offline_compose_plan(root: Path, plan: dict[str, str] | None) -> N
     ):
         raise UpgradeError("offline Compose image plan is invalid")
     try:
-        validate_compose_files(root, offline_amd64=True)
+        validate_compose_files(
+            root,
+            offline_amd64=True,
+            authenticated_rollback_commit=authenticated_rollback_commit,
+        )
         compose = yaml.safe_load(
             _read_regular(root / "deploy" / "compose.offline.yaml", "offline Compose override")
         )
@@ -2034,21 +2072,32 @@ def _deploy(
     offline_requirements: Path | None = None,
     offline_image_plan: dict[str, str] | None = None,
     allowed_roots: set[Path] | None = None,
+    authenticated_rollback_commit: str | None = None,
 ) -> None:
     deploy = root / "deploy"
     try:
         selected_env = env_path or deploy / ".env"
         prefix = _compose_command(selected_env, docker)
-        _validate_offline_compose_plan(root, offline_image_plan)
+        _validate_offline_compose_plan(
+            root,
+            offline_image_plan,
+            authenticated_rollback_commit=authenticated_rollback_commit,
+        )
         compose = (
             compose_invocation(
                 root,
                 prefix,
                 env_path=selected_env,
                 offline_amd64=offline_image_plan is not None,
+                authenticated_rollback_commit=authenticated_rollback_commit,
             )
             if env_path is not None
-            else compose_invocation(root, prefix, offline_amd64=offline_image_plan is not None)
+            else compose_invocation(
+                root,
+                prefix,
+                offline_amd64=offline_image_plan is not None,
+                authenticated_rollback_commit=authenticated_rollback_commit,
+            )
         )
         allowed_configs = {
             candidate.resolve() / "deploy" / "compose.yaml"

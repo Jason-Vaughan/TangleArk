@@ -27,7 +27,9 @@ def _docker_hub_equivalent(expected: str, observed: str) -> bool:
             if short == remainder.removeprefix("library/"):
                 return True
         elif remainder.count("/") == 1 and short == remainder:
-            return True
+            namespace = remainder.split("/", 1)[0]
+            if namespace != "localhost" and "." not in namespace and ":" not in namespace:
+                return True
     return False
 
 

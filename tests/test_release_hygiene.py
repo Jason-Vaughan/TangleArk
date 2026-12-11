@@ -1700,6 +1700,22 @@ def test_docker_repo_digest_identity_accepts_only_reviewed_canonical_spelling(
             f"kiwix/kiwix-serve@sha256:{'c' * 64}",
         ),
         (
+            f"localhost/acme:v1@sha256:{'d' * 64}",
+            f"docker.io/localhost/acme@sha256:{'d' * 64}",
+        ),
+        (
+            f"docker.io/localhost/acme:v1@sha256:{'d' * 64}",
+            f"localhost/acme@sha256:{'d' * 64}",
+        ),
+        (
+            f"ghcr.io/acme:v1@sha256:{'e' * 64}",
+            f"docker.io/ghcr.io/acme@sha256:{'e' * 64}",
+        ),
+        (
+            f"docker.io/ghcr.io/acme:v1@sha256:{'e' * 64}",
+            f"ghcr.io/acme@sha256:{'e' * 64}",
+        ),
+        (
             "docker.io/library/caddy:2.11.9-alpine",
             f"caddy@sha256:{'a' * 64}",
         ),

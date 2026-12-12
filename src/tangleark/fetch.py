@@ -24,7 +24,12 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
-from tangleark.registry import RegistryError, load_and_validate_registry, validate_registry
+from tangleark.registry import (
+    RegistryError,
+    load_and_validate_registry,
+    structured_version,
+    validate_registry,
+)
 from tangleark.storage import StorageBudgetError, enforce_storage_budget
 
 DEFAULT_BUDGET_BYTES = 900_000_000_000
@@ -199,13 +204,22 @@ def acquire_collection(
     """Acquire, verify, validate, and atomically promote one registry collection."""
     registry = load_and_validate_registry(registry_path)
     collection = _find_collection(registry["collections"], collection_id)
+    if collection.get("install_status", "cleared") != "cleared":
+        raise AcquisitionError(
+            collection.get("review_note", "collection install review is pending")
+        )
     if not collection["enabled"]:
         raise AcquisitionError(f"collection {collection_id!r} is disabled in the registry")
     if (target_version is None) != (target_size_bytes is None):
         raise AcquisitionError("update target version and size must be provided together")
     if target_version is not None and target_size_bytes is not None:
-        if target_version <= collection["version"]:
-            raise AcquisitionError("update target must be newer than the bundled registry version")
+        try:
+            if structured_version(target_version) <= structured_version(collection["version"]):
+                raise AcquisitionError(
+                    "update target must be newer than the bundled registry version"
+                )
+        except RegistryError as error:
+            raise AcquisitionError(f"invalid discovered update target: {error}") from error
         collection["version"] = target_version
         collection["size_bytes"] = target_size_bytes
         try:

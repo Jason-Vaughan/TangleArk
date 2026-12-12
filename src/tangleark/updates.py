@@ -11,11 +11,11 @@ from urllib.parse import urlencode, urlsplit
 from urllib.request import Request, urlopen
 from xml.etree import ElementTree
 
-from tangleark.registry import RegistryError, load_and_validate_registry
+from tangleark.registry import RegistryError, load_and_validate_registry, structured_version
 
 _ATOM = "{http://www.w3.org/2005/Atom}"
 _MAX_CATALOG_BYTES = 1_048_576
-_VERSION = re.compile(r"^[0-9]{4}-(?:0[1-9]|1[0-2])$")
+_VERSION = re.compile(r"^[0-9]{4}-(?:0[1-9]|1[0-2])(?:[a-z])?$")
 _FORBIDDEN_XML_MARKERS = ("<!DOCTYPE", "<!ENTITY")
 
 
@@ -89,7 +89,7 @@ def discover_collection_update(
         raise UpdateDiscoveryError("Kiwix update catalog returned malformed XML") from error
 
     matches: list[UpdateCandidate] = []
-    expected_filename_prefix = f"{collection['id']}_"
+    expected_filename_prefix = f"{collection['identity']}_"
     for entry in root.findall(f"{_ATOM}entry"):
         name = entry.findtext(f"{_ATOM}name")
         flavour = entry.findtext(f"{_ATOM}flavour")
@@ -126,8 +126,12 @@ def discover_collection_update(
         raise UpdateDiscoveryError(
             f"Kiwix catalog did not contain the exact {collection['id']!r} archive"
         )
-    newest = max(matches, key=lambda item: item.version)
-    return newest if newest.version > collection["version"] else None
+    newest = max(matches, key=lambda item: structured_version(item.version))
+    return (
+        newest
+        if structured_version(newest.version) > structured_version(collection["version"])
+        else None
+    )
 
 
 def _read_bounded(response: BinaryIO) -> bytes:

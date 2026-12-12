@@ -17,7 +17,11 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from tangleark.registry import load_and_validate_registry
+from tangleark.registry import (
+    load_and_validate_registry,
+    normalize_collection_identity,
+    structured_version,
+)
 
 _IDENTITY = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
@@ -203,19 +207,30 @@ def catalog(registry_path: Path, archive_root: Path) -> list[dict[str, Any]]:
     """Combine offered collections with locally installed immutable snapshots."""
     registry = load_and_validate_registry(registry_path)
     installed = inventory(archive_root)
+    categories = {category["id"]: category for category in registry["categories"]}
     by_collection: dict[str, list[InstalledSnapshot]] = {}
     for snapshot in installed:
-        by_collection.setdefault(snapshot.collection_id, []).append(snapshot)
+        identity = normalize_collection_identity(snapshot.collection_id)
+        by_collection.setdefault(identity, []).append(snapshot)
     result = []
     for collection in registry["collections"]:
+        identities = {
+            normalize_collection_identity(collection["identity"]),
+            normalize_collection_identity(collection["id"]),
+        }
         snapshots = sorted(
-            by_collection.get(collection["id"], []), key=lambda item: item.version, reverse=True
+            [snapshot for identity in identities for snapshot in by_collection.get(identity, [])],
+            key=lambda item: structured_version(item.version),
+            reverse=True,
         )
+        newest_installed = structured_version(snapshots[0].version) if snapshots else None
         result.append(
             {
                 **collection,
+                "category": categories[collection["category_id"]],
                 "installed": [
                     {
+                        "collection_id": item.collection_id,
                         "version": item.version,
                         "size_bytes": item.size_bytes,
                         "active": item.active,
@@ -223,8 +238,8 @@ def catalog(registry_path: Path, archive_root: Path) -> list[dict[str, Any]]:
                     for item in snapshots
                 ],
                 "active_version": next((item.version for item in snapshots if item.active), None),
-                "update_available": bool(snapshots)
-                and collection["version"] not in {item.version for item in snapshots},
+                "update_available": newest_installed is not None
+                and structured_version(collection["version"]) > newest_installed,
             }
         )
     return result

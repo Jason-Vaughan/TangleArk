@@ -1,7 +1,18 @@
 schema_version: 1
+categories:
+  - id: emergency_preparedness
+    name: Emergency Preparedness
+    description: Compact practical references for preparing, responding, and living with disrupted services.
+    priority: 1
+  - id: knowledge_archival
+    name: Knowledge Archival
+    description: Large general-reference collections designed for durable offline access.
+    priority: 2
 collections:
   - id: wikipedia_en_all_maxi
-    name: English Wikipedia (maxi)
+    identity: wikipedia_en_all_maxi
+    category_id: knowledge_archival
+    name: English Wikipedia (full, with images)
     description: Complete English Wikipedia with images for offline browsing and full-text search.
     language: en
     version: "2026-08"
@@ -19,6 +30,94 @@ collections:
       url: https://creativecommons.org/licenses/by-sa/4.0/
     size_bytes: 127418087648
     update_frequency: monthly
+    update_pattern: Monthly (source-dependent; observed pattern, not guaranteed)
+    last_catalog_release: "2026-08"
+    install_status: cleared
     emergency_usefulness: high
     priority: 1
     enabled: true
+  - id: practical_cooking
+    identity: based.cooking_en_all
+    category_id: emergency_preparedness
+    name: Practical Cooking
+    description: A compact recipe collection for practical meal planning and preparation.
+    language: en
+    version: "2026-11"
+    size_bytes: 22000000
+    update_frequency: irregular
+    update_pattern: Observed roughly quarterly/irregular; not a promised schedule
+    last_catalog_release: "2026-11-09"
+    install_status: review_pending
+    review_note: Install review pending — redistribution/license evidence and registry compatibility are not yet cleared.
+    emergency_usefulness: medium
+    priority: 2
+    enabled: false
+  - id: field_first_aid_military_medicine
+    identity: irp.fas.org_en_military-medicine
+    category_id: emergency_preparedness
+    name: Field First Aid / Military Medicine
+    description: Doctrinal and instructional medical manuals for offline reference.
+    language: en
+    version: "2026-10"
+    size_bytes: 62000000
+    update_frequency: irregular
+    update_pattern: Observed roughly semiannual/irregular; not a promised schedule
+    last_catalog_release: "2026-10-31"
+    install_status: review_pending
+    review_note: Install review pending — redistribution/license evidence and registry compatibility are not yet cleared.
+    disclaimers:
+      - Reference material only; not medical advice and not a substitute for trained emergency care.
+    emergency_usefulness: critical
+    priority: 3
+    enabled: false
+  - id: emergency_preparedness_uk
+    identity: beready.campaign.gov.uk_en_all
+    category_id: emergency_preparedness
+    name: Emergency Preparedness UK
+    description: UK public preparedness guidance for households and communities.
+    language: en
+    version: "2026-11a"
+    size_bytes: 166069949
+    update_frequency: irregular
+    update_pattern: Observed irregular/revision-based; not a promised schedule
+    last_catalog_release: "2026-11-26"
+    install_status: review_pending
+    review_note: Install review pending — redistribution/license evidence and registry compatibility are not yet cleared.
+    disclaimers:
+      - UK jurisdiction; recommendations may not apply elsewhere.
+      - Offline reference only; this is not live emergency information.
+    emergency_usefulness: critical
+    priority: 4
+    enabled: false
+  - id: off_grid_living
+    identity: 100r.co_en_all
+    category_id: emergency_preparedness
+    name: Off-Grid Living
+    description: Low-tech, self-sufficient living research and field-tested practices.
+    language: en
+    version: "2026-11"
+    size_bytes: 169000000
+    update_frequency: irregular
+    update_pattern: Observed roughly quarterly/irregular; not a promised schedule
+    last_catalog_release: "2026-11-24"
+    install_status: review_pending
+    review_note: Install review pending — redistribution/license evidence and registry compatibility are not yet cleared.
+    emergency_usefulness: high
+    priority: 5
+    enabled: false
+  - id: sustainable_living_appropriate_technology
+    identity: appropedia_en_all_maxi
+    category_id: emergency_preparedness
+    name: Sustainable Living & Appropriate Technology
+    description: Practical knowledge for resilient, sustainable communities and appropriate technology.
+    language: en
+    version: "2026-02"
+    size_bytes: 546000000
+    update_frequency: annual
+    update_pattern: Observed annual pattern; not a promised schedule
+    last_catalog_release: "2026-02-26"
+    install_status: review_pending
+    review_note: Install review pending — redistribution/license evidence and registry compatibility are not yet cleared.
+    emergency_usefulness: high
+    priority: 6
+    enabled: false

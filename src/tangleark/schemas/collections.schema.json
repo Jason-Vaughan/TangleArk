@@ -4,10 +4,17 @@
   "title": "TangleArk collection registry",
   "type": "object",
   "additionalProperties": false,
-  "required": ["schema_version", "collections"],
+  "required": ["schema_version", "categories", "collections"],
   "properties": {
     "schema_version": {
       "const": 1
+    },
+    "categories": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "#/$defs/category"
+      }
     },
     "collections": {
       "type": "array",
@@ -18,25 +25,47 @@
     }
   },
   "$defs": {
+    "category": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "name", "description", "priority"],
+      "properties": {
+        "id": {"type": "string", "pattern": "^[a-z][a-z0-9_]*$"},
+        "name": {"type": "string", "minLength": 1},
+        "description": {"type": "string", "minLength": 1},
+        "priority": {"type": "integer", "minimum": 1, "maximum": 100}
+      }
+    },
     "collection": {
       "type": "object",
       "additionalProperties": false,
       "required": [
         "id",
+        "identity",
+        "category_id",
         "name",
         "description",
         "language",
         "version",
-        "source",
-        "license",
         "size_bytes",
         "update_frequency",
+        "update_pattern",
+        "last_catalog_release",
+        "install_status",
         "emergency_usefulness",
         "priority",
         "enabled"
       ],
       "properties": {
         "id": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_]*$"
+        },
+        "identity": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+        },
+        "category_id": {
           "type": "string",
           "pattern": "^[a-z][a-z0-9_]*$"
         },
@@ -53,7 +82,7 @@
         },
         "version": {
           "type": "string",
-          "pattern": "^[0-9]{4}-(0[1-9]|1[0-2])$"
+          "pattern": "^[0-9]{4}-(0[1-9]|1[0-2])([a-z])?$"
         },
         "source": {
           "$ref": "#/$defs/source"
@@ -67,7 +96,27 @@
         },
         "update_frequency": {
           "type": "string",
-          "enum": ["monthly", "quarterly", "irregular"]
+          "enum": ["monthly", "quarterly", "semiannual", "annual", "irregular"]
+        },
+        "update_pattern": {
+          "type": "string",
+          "minLength": 1
+        },
+        "last_catalog_release": {
+          "type": "string",
+          "minLength": 1
+        },
+        "install_status": {
+          "enum": ["cleared", "review_pending"]
+        },
+        "review_note": {
+          "type": "string",
+          "minLength": 1
+        },
+        "disclaimers": {
+          "type": "array",
+          "items": {"type": "string", "minLength": 1},
+          "uniqueItems": true
         },
         "emergency_usefulness": {
           "type": "string",
@@ -81,7 +130,14 @@
         "enabled": {
           "type": "boolean"
         }
-      }
+      },
+      "allOf": [
+        {
+          "if": {"properties": {"install_status": {"const": "cleared"}}},
+          "then": {"required": ["source", "license"]},
+          "else": {"required": ["review_note"]}
+        }
+      ]
     },
     "source": {
       "type": "object",

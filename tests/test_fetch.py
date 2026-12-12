@@ -1141,6 +1141,18 @@ def test_discovered_update_target_requires_complete_newer_valid_metadata(tmp_pat
         )
 
 
+def test_review_pending_catalog_entry_refuses_before_transfer(tmp_path: Path) -> None:
+    registry = Path(__file__).parents[1] / "collections.yaml"
+
+    with pytest.raises(AcquisitionError, match="Install review pending"):
+        acquire_collection(
+            registry,
+            "practical_cooking",
+            archive_root=tmp_path / "archive",
+            staging_root=tmp_path / "staging",
+        )
+
+
 def test_existing_version_refuses_before_archive_body(
     archive_server, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

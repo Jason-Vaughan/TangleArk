@@ -7,7 +7,12 @@ from pathlib import Path
 
 import pytest
 
-from tangleark.registry import RegistryError, load_registry, validate_registry
+from tangleark.registry import (
+    RegistryError,
+    load_registry,
+    structured_version,
+    validate_registry,
+)
 
 ROOT = Path(__file__).parents[1]
 
@@ -21,6 +26,44 @@ def valid_registry() -> dict:
 def test_repository_registry_is_valid(valid_registry: dict) -> None:
     """The checked-in registry satisfies its public contract."""
     validate_registry(valid_registry)
+
+
+def test_catalog_categories_and_review_gates_are_metadata_driven(valid_registry: dict) -> None:
+    categories = {category["id"] for category in valid_registry["categories"]}
+    assert categories == {"emergency_preparedness", "knowledge_archival"}
+    pending = [
+        collection
+        for collection in valid_registry["collections"]
+        if collection["install_status"] == "review_pending"
+    ]
+    assert len(pending) == 5
+    assert all(not collection["enabled"] for collection in pending)
+    assert all("review pending" in collection["review_note"].lower() for collection in pending)
+
+
+def test_review_pending_collection_cannot_be_enabled(valid_registry: dict) -> None:
+    pending = next(
+        collection
+        for collection in valid_registry["collections"]
+        if collection["install_status"] == "review_pending"
+    )
+    pending["enabled"] = True
+    with pytest.raises(RegistryError, match="cannot be enabled while review is pending"):
+        validate_registry(valid_registry)
+
+
+def test_normalized_collection_identities_are_unique(valid_registry: dict) -> None:
+    duplicate = deepcopy(valid_registry["collections"][0])
+    duplicate["id"] = "wikipedia_alias"
+    duplicate["identity"] = "Wikipedia-En-All-Maxi"
+    valid_registry["collections"].append(duplicate)
+    with pytest.raises(RegistryError, match="duplicate normalized collection identity"):
+        validate_registry(valid_registry)
+
+
+def test_structured_versions_order_revision_suffixes() -> None:
+    assert structured_version("2026-11a") > structured_version("2026-11")
+    assert structured_version("2027-01") > structured_version("2026-12z")
 
 
 @pytest.mark.parametrize(

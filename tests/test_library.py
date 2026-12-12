@@ -16,17 +16,20 @@ from tangleark.library import (
     activate_snapshot,
     active_version,
     adopt_snapshot,
+    catalog,
     deactivate_snapshot,
     inventory,
     move_to_trash,
     mutation_lease,
 )
 
+ROOT = Path(__file__).parents[1]
 
-def _snapshot(root: Path) -> Path:
-    directory = root / "fixture" / "2026-01"
+
+def _snapshot(root: Path, collection_id: str = "fixture", version: str = "2026-01") -> Path:
+    directory = root / collection_id / version
     directory.mkdir(parents=True)
-    archive = directory / "fixture_2026-01.zim"
+    archive = directory / f"{collection_id}_{version}.zim"
     archive.write_bytes(b"zim")
     report = b'{"status":"verified"}\n'
     (directory / "zimcheck-report.json").write_bytes(report)
@@ -34,8 +37,8 @@ def _snapshot(root: Path) -> Path:
         json.dumps(
             {
                 "schema_version": 1,
-                "collection_id": "fixture",
-                "version": "2026-01",
+                "collection_id": collection_id,
+                "version": version,
                 "filename": archive.name,
                 "size_bytes": archive.stat().st_size,
                 "sha256": hashlib.sha256(archive.read_bytes()).hexdigest(),
@@ -97,6 +100,30 @@ def test_inventory_and_atomic_active_snapshot_toggle(tmp_path: Path) -> None:
     deactivate_snapshot(tmp_path, "fixture", "2026-01")
     assert not active.exists()
     assert archive.exists()
+
+
+def test_catalog_matches_normalized_manifest_identity_and_compares_versions_structurally(
+    tmp_path: Path,
+) -> None:
+    older_root = tmp_path / "older"
+    newer_root = tmp_path / "newer"
+    _snapshot(older_root, "wikipedia-en-all-maxi", "2026-01")
+    _snapshot(newer_root, "Wikipedia.En.All.Maxi", "2026-09")
+
+    older = next(
+        item
+        for item in catalog(ROOT / "collections.yaml", older_root)
+        if item["id"] == "wikipedia_en_all_maxi"
+    )
+    newer = next(
+        item
+        for item in catalog(ROOT / "collections.yaml", newer_root)
+        if item["id"] == "wikipedia_en_all_maxi"
+    )
+
+    assert [item["collection_id"] for item in older["installed"]] == ["wikipedia-en-all-maxi"]
+    assert older["update_available"] is True
+    assert newer["update_available"] is False
 
 
 def test_remove_moves_snapshot_to_recoverable_trash(tmp_path: Path) -> None:

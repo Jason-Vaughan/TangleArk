@@ -389,7 +389,7 @@ def test_first_library_onboarding_is_public_and_strictly_bounded(
         "demo_available": True,
         "library": {
             "id": "wikipedia_en_all_maxi",
-            "name": "English Wikipedia (maxi)",
+            "name": "English Wikipedia (full, with images)",
             "description": (
                 "Complete English Wikipedia with images for offline browsing and full-text search."
             ),
@@ -409,6 +409,12 @@ def test_authenticated_catalog_is_readable(manager_server: str) -> None:
     with urlopen(request) as response:
         payload = json.load(response)
     assert payload["libraries"][0]["id"] == "wikipedia_en_all_maxi"
+    assert payload["libraries"][0]["category"]["name"] == "Knowledge Archival"
+    pending = [
+        library for library in payload["libraries"] if library["install_status"] == "review_pending"
+    ]
+    assert len(pending) == 5
+    assert all(not library["enabled"] for library in pending)
 
 
 def test_status_reports_local_capacity_without_sharing_controls(manager_server: str) -> None:
@@ -532,6 +538,20 @@ def test_manager_assets_use_strict_csp_and_no_html_injection_sink(manager_server
     assert "firstLibraryAction.addEventListener" in script
     assert "updateOnboardingFromCatalog(items)" in script
     assert "library.active_version||(installed[0]&&installed[0].version)" in script
+    assert "Install disabled — review pending" in script
+    assert "Observed update pattern:" in script
+    assert "Last catalog release:" in script
+    assert "Last update check:" in script
+    assert "catalog-category" in manager_module._MANAGER_CSS
+    assert "group.category.name" in script
+    assert "formatSize(library.size_bytes)" in script
+    assert "Installed · update available" in script
+    assert "Installed · current" in script
+    assert "stateText='Active'" in script
+    assert "stateText='Review pending'" in script
+    assert "stateText=phase==='verifying'||phase==='validating'?'Verifying'" in script
+    assert "states.append(element('span','Offline','pill offline'))" in script
+    assert "snapshot.collection_id||library.id" in script
     assert 'id="protected-settings" hidden' in html
     assert '</section></div>\n<section class="card settings-locked" id="software-updates"' in html
     assert 'id="software-check" class="secondary" type="button" disabled' in html
@@ -1034,11 +1054,15 @@ def test_manager_check_updates_caches_exact_candidate_and_clears_it_after_failur
         }
     ]
     assert state.available_updates == {"fixture": candidate}
+    first_checked_at = state.content_checked_at
+    assert first_checked_at is not None
     assert '"event": "library_updates_checked"' in state.config.audit_path.read_text()
 
     with pytest.raises(ManagerError, match="temporarily unavailable"):
         state.check_updates()
     assert state.available_updates == {}
+    assert state.content_checked_at is not None
+    assert state.content_checked_at >= first_checked_at
 
 
 def test_newer_failed_check_prevents_older_success_from_repopulating_cache(

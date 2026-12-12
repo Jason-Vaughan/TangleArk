@@ -7,6 +7,7 @@ from __future__ import annotations
 import ipaddress
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -901,11 +902,21 @@ def _publish_browser_manager_config(config: ManagerConfig) -> None:
             if manager_origin == config.manager_origin.rstrip("/"):
                 settings_url = manager_origin + "/"
     path = config.status_path.with_name("manager.json")
+    release_version = (
+        config.release_tag
+        if re.fullmatch(r"v(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)", config.release_tag)
+        else None
+    )
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_suffix(".json.tmp")
     temporary.write_text(
         json.dumps(
-            {"schema": 2, "available": settings_url is not None, "settings_url": settings_url},
+            {
+                "schema": 3,
+                "available": settings_url is not None,
+                "settings_url": settings_url,
+                "release_version": release_version,
+            },
             sort_keys=True,
         )
         + "\n",

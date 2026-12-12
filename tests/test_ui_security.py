@@ -74,8 +74,10 @@ def test_reader_is_an_opaque_hostile_content_boundary() -> None:
 
 
 def test_header_and_offline_help_keep_the_mvp_contract_local() -> None:
-    """Keep Help offline and expose only a validated schema-2 Settings link."""
+    """Keep Help offline and expose only validated local status metadata."""
     assert '<span class="brand-library" id="brand-library">Wikipedia</span>' in INDEX
+    assert 'class="brand-version" id="brand-version" hidden' in INDEX
+    assert 'id="about-version">Unavailable</strong>' in INDEX
     assert "Offline · ${library.title} · ${snapshot}" in INDEX
     assert "libraryMenu.hidden = libraries.length < 2" in INDEX
     assert "const realLibraries = libraries.filter" in INDEX
@@ -104,8 +106,8 @@ def test_header_and_offline_help_keep_the_mvp_contract_local() -> None:
     for risk in ("medical", "navigation", "emergency", "legal", "safety-critical"):
         assert risk in INDEX
 
-    assert 'exactObject(value, ["schema", "available", "settings_url"])' in INDEX
-    assert "value.schema !== 2" in INDEX
+    assert 'exactObject(value, ["schema", "available", "settings_url", "release_version"])' in INDEX
+    assert "value.schema !== 3" in INDEX
     assert 'id="manager-link"' in INDEX
     assert 'target="_blank"' in INDEX
     assert 'rel="noopener noreferrer"' in INDEX
@@ -359,16 +361,42 @@ def test_canonical_content_url_rejects_path_and_origin_escapes() -> None:
 def test_public_status_parsers_accept_only_the_locked_shapes() -> None:
     """Fail closed on private, extra, malformed or legacy status fields."""
     manager_vectors = [
-        {"schema": 2, "available": True, "settings_url": "https://settings.example/"},
-        {"schema": 2, "available": False, "settings_url": "http://localhost:8080/"},
-        {"schema": 1, "available": True, "settings_url": "https://settings.example/"},
-        {"schema": 2, "available": 1, "settings_url": "https://settings.example/"},
-        {"schema": 2, "available": True, "settings_url": "http://settings.example/"},
-        {"schema": 2, "available": True},
+        {
+            "schema": 3,
+            "available": True,
+            "settings_url": "https://settings.example/",
+            "release_version": "v0.1.2",
+        },
+        {"schema": 3, "available": False, "settings_url": None, "release_version": "v0.1.2"},
         {
             "schema": 2,
             "available": True,
             "settings_url": "https://settings.example/",
+            "release_version": "v0.1.2",
+        },
+        {
+            "schema": 3,
+            "available": 1,
+            "settings_url": "https://settings.example/",
+            "release_version": "v0.1.2",
+        },
+        {
+            "schema": 3,
+            "available": True,
+            "settings_url": "http://settings.example/",
+            "release_version": "v0.1.2",
+        },
+        {
+            "schema": 3,
+            "available": True,
+            "settings_url": "https://settings.example/",
+            "release_version": "1.2",
+        },
+        {
+            "schema": 3,
+            "available": True,
+            "settings_url": "https://settings.example/",
+            "release_version": "v0.1.2",
             "manager_url": "private",
         },
     ]
@@ -395,8 +423,13 @@ def test_public_status_parsers_accept_only_the_locked_shapes() -> None:
     """
     assert _run_node(source) == {
         "managers": [
-            {"schema": 2, "available": True, "settings_url": "https://settings.example/"},
-            {"schema": 2, "available": False, "settings_url": "http://localhost:8080/"},
+            {
+                "schema": 3,
+                "available": True,
+                "settings_url": "https://settings.example/",
+                "release_version": "v0.1.2",
+            },
+            {"schema": 3, "available": False, "settings_url": None, "release_version": "v0.1.2"},
             None,
             None,
             None,
@@ -525,6 +558,8 @@ def test_help_and_settings_link_behavior_in_a_real_browser() -> None:
         }
         document.body.dataset.settingsVisible = "true";
         document.body.dataset.settingsHref = settingsLink.getAttribute("href");
+        document.body.dataset.headerVersion = document.querySelector("#brand-version").textContent;
+        document.body.dataset.aboutVersion = document.querySelector("#about-version").textContent;
         document.body.dataset.settingsSafe = String(
           settingsLink.target === "_blank"
           && settingsLink.relList.contains("noopener")
@@ -703,7 +738,8 @@ def test_help_and_settings_link_behavior_in_a_real_browser() -> None:
             elif path == "/status/manager.json":
                 _send(
                     self,
-                    b'{"schema":2,"available":true,"settings_url":"https://settings.example.test/"}',
+                    b'{"schema":3,"available":true,"settings_url":"https://settings.example.test/",'
+                    b'"release_version":"v0.1.2"}',
                     "application/json",
                     "default-src 'none'",
                 )
@@ -756,6 +792,8 @@ def test_help_and_settings_link_behavior_in_a_real_browser() -> None:
     assert 'data-header-fits="true"' in completed.stdout
     assert 'data-settings-visible="true"' in completed.stdout
     assert 'data-settings-href="https://settings.example.test/"' in completed.stdout
+    assert 'data-header-version="v0.1.2"' in completed.stdout
+    assert 'data-about-version="v0.1.2"' in completed.stdout
     assert 'data-settings-safe="true"' in completed.stdout
     assert 'data-settings-clicked="https://settings.example.test/"' in completed.stdout
     assert 'data-help-open="true"' in completed.stdout

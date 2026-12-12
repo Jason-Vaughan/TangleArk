@@ -161,15 +161,17 @@ def test_browser_manager_config_requires_an_explicit_matching_secure_origin(tmp_
         tmp_path,
         manager_origin="https://manager.example.com",
         browser_manager_url="https://manager.example.com/",
+        release_tag="v0.1.2",
     )
 
     _publish_browser_manager_config(config)
 
     published = json.loads(config.status_path.with_name("manager.json").read_text(encoding="utf-8"))
     assert published == {
-        "schema": 2,
+        "schema": 3,
         "available": True,
         "settings_url": "https://manager.example.com/",
+        "release_version": "v0.1.2",
     }
     serialized = config.status_path.with_name("manager.json").read_text()
     assert TOKEN not in serialized
@@ -188,9 +190,10 @@ def test_browser_manager_config_allows_an_explicit_matching_loopback_http_origin
     _publish_browser_manager_config(config)
 
     assert json.loads(config.status_path.with_name("manager.json").read_text()) == {
-        "schema": 2,
+        "schema": 3,
         "available": True,
         "settings_url": "http://127.0.0.1:8081/",
+        "release_version": None,
     }
 
 
@@ -221,9 +224,10 @@ def test_invalid_browser_manager_config_publishes_only_unavailable(
     _publish_browser_manager_config(config)
 
     assert json.loads(config.status_path.with_name("manager.json").read_text()) == {
-        "schema": 2,
+        "schema": 3,
         "available": False,
         "settings_url": None,
+        "release_version": None,
     }
 
 
@@ -262,9 +266,10 @@ def test_raw_invalid_browser_manager_url_fails_closed_before_parsing(
 
     serialized = config.status_path.with_name("manager.json").read_text()
     assert json.loads(serialized) == {
-        "schema": 2,
+        "schema": 3,
         "available": False,
         "settings_url": None,
+        "release_version": None,
     }
     assert "manager.example.com" not in serialized
 
@@ -277,9 +282,10 @@ def test_public_manager_status_exposes_unavailable_without_a_configured_origin(
     _publish_browser_manager_config(config)
 
     assert json.loads(config.status_path.with_name("manager.json").read_text()) == {
-        "schema": 2,
+        "schema": 3,
         "available": False,
         "settings_url": None,
+        "release_version": None,
     }
 
 

@@ -36,7 +36,7 @@ from tangleark.library import (
     move_to_trash,
     mutation_lease,
 )
-from tangleark.registry import RegistryError
+from tangleark.registry import RegistryError, load_and_validate_registry
 from tangleark.software_update import SoftwareUpdateControl, SoftwareUpdateError
 from tangleark.updates import UpdateCandidate, UpdateDiscoveryError, discover_updates
 
@@ -1011,8 +1011,8 @@ def _fsync_directory(path: Path) -> None:
 
 
 def _public_onboarding(state: ManagerState) -> dict[str, Any]:
-    """Return a deliberately small, credential-free first-library summary."""
-    libraries = catalog(state.config.registry_path, state.config.archive_root)
+    """Return registry metadata only; never inspect large archives without authentication."""
+    libraries = load_and_validate_registry(state.config.registry_path)["collections"]
     if not libraries:
         return {"demo_available": True, "library": None}
     library = min(libraries, key=lambda item: item["priority"])
@@ -1024,8 +1024,6 @@ def _public_onboarding(state: ManagerState) -> dict[str, Any]:
             "description": library["description"],
             "version": library["version"],
             "size_bytes": library["size_bytes"],
-            "installed": bool(library["installed"]),
-            "active": library["active_version"] is not None,
         },
     }
 
@@ -1198,9 +1196,9 @@ function clearAuthFields(){password.value='';confirmation.value='';accessCode.va
 function renderOnboarding(){if(!onboardingLibrary)return;
   const size=(onboardingLibrary.size_bytes/1e9).toFixed(1);
   if(onboardingLibrary.installed){firstLibrarySummary.textContent=`${onboardingLibrary.name} is already installed${onboardingLibrary.active?' and ready to browse.':'.'}`;
-    firstLibraryDetails.textContent=`Installed library version: ${onboardingLibrary.version}. The built-in demo remains available for testing.`}
-  else{firstLibrarySummary.textContent=`The built-in demo is ready. ${onboardingLibrary.name} is not installed yet.`;
-    firstLibraryDetails.textContent=`Next: download ${onboardingLibrary.name} ${onboardingLibrary.version} (${size} GB). The large library is optional and is not bundled with TangleArk.`}
+    firstLibraryDetails.textContent=`Installed library version: ${onboardingLibrary.installed_version}. The built-in demo remains available for testing.`}
+  else{firstLibrarySummary.textContent=`The built-in demo is ready. ${onboardingLibrary.name} is available as your first offline library.`;
+    firstLibraryDetails.textContent=`Available version: ${onboardingLibrary.version}. Download size: ${size} GB. The large library is optional and is not bundled with TangleArk.`}
   firstLibraryAction.disabled=false;
   firstLibraryAction.textContent=authMode==='signed-in'?'View library options':authMode==='setup'?'Create password to install':'Sign in to install'}
 function renderAuth(mode){authMode=mode;clearAuthFields();
@@ -1220,7 +1218,7 @@ function renderAuth(mode){authMode=mode;clearAuthFields();
     softwareStatus.textContent=setup
       ?'Automatic updates are On by default. Create your Settings password above to confirm live status or use Check now.'
       :'Automatic updates are On by default. Enter your Settings password above to confirm live status or use Check now.'}
-  if(signedIn){authStatus.textContent='Signed in to Settings for this browser session.';return}
+  if(signedIn){authStatus.textContent='Signed in to Settings for this browser session.';renderOnboarding();return}
   byId('password-label').textContent=setup||legacy?'Create Settings password':'Settings password';
   password.autocomplete=setup||legacy?'new-password':'current-password';
   authSubmit.textContent=setup?'Create password':legacy?'Replace access code with password':'Sign in';
@@ -1287,7 +1285,13 @@ function renderLibraries(items,status){libraries.replaceChildren();for(const lib
       {method:'POST',body:JSON.stringify({collection_id:library.id,version:snapshot.version,online:true})}),'secondary'));
       row.append(action('Remove',()=>api('/api/libraries/remove',
         {method:'POST',body:JSON.stringify({collection_id:library.id,version:snapshot.version})}),'secondary danger'))}
-    card.append(row)}libraries.append(card)}}
+    card.append(row)}libraries.append(card)}updateOnboardingFromCatalog(items)}
+function updateOnboardingFromCatalog(items){if(!onboardingLibrary)return;
+  const library=items.find(item=>item.id===onboardingLibrary.id);if(!library)return;
+  const installed=library.installed||[];onboardingLibrary.installed=installed.length>0;
+  onboardingLibrary.active=library.active_version!==null;
+  onboardingLibrary.installed_version=library.active_version||(installed[0]&&installed[0].version)||null;
+  renderOnboarding()}
 function renderStatus(status){const running=status.operation.state==='running';cancel.hidden=!running;
   const transfer=status.transfer||{};let text=`${status.operation.action||'Library'}: ${status.operation.state}`;
   if(status.operation.detail)text+=` — ${status.operation.detail}`;

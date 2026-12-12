@@ -79,7 +79,11 @@ def test_header_and_offline_help_keep_the_mvp_contract_local() -> None:
     assert 'class="brand-version" id="brand-version" hidden' in INDEX
     assert 'id="about-version">Unavailable</strong>' in INDEX
     assert "Offline · ${library.title} · ${snapshot}" in INDEX
-    assert "libraryMenu.hidden = libraries.length < 2" in INDEX
+    assert 'id="library-menu-label">Library: Wikipedia</summary>' in INDEX
+    assert "libraryMenu.hidden = libraries.length < 2" not in INDEX
+    assert "libraryMenuLabel.textContent = `Library: ${library.title}`" in INDEX
+    assert 'id="library-manager-link"' in INDEX
+    assert "Browse and manage libraries" in INDEX
     assert "const realLibraries = libraries.filter" in INDEX
     assert 'aria-haspopup="dialog"' in INDEX
     assert 'aria-controls="help-dialog"' in INDEX
@@ -539,6 +543,112 @@ def _send(handler: BaseHTTPRequestHandler, body: bytes, content_type: str, csp: 
     handler.send_header("Cache-Control", "no-store")
     handler.end_headers()
     handler.wfile.write(body)
+
+
+@pytest.mark.skipif(
+    _chrome() is None,
+    reason="Chrome/Chromium unavailable for persistent Libraries control proof",
+)
+@pytest.mark.parametrize(
+    ("catalog_state", "expected_options", "expected_label", "manager_available"),
+    [
+        ("one", 1, "Library: Wikipedia", True),
+        ("multiple", 2, "Library: Wikipedia", True),
+        ("unavailable", 0, "Libraries unavailable", False),
+    ],
+)
+def test_library_control_persists_after_real_browser_catalog_hydration(
+    catalog_state: str,
+    expected_options: int,
+    expected_label: str,
+    manager_available: bool,
+) -> None:
+    """Keep the installed-library control stable for one, many, and failed catalogs."""
+    probe = """<script>
+      setTimeout(() => {
+        const menu = document.querySelector("#library-menu");
+        const manager = document.querySelector("#library-manager-link");
+        document.body.dataset.libraryMenuVisible = String(
+          !menu.hidden && getComputedStyle(menu).display !== "none"
+        );
+        document.body.dataset.libraryLabel = document.querySelector(
+          "#library-menu-label"
+        ).textContent;
+        document.body.dataset.libraryOptions = String(
+          document.querySelectorAll('#library-picker button[role="option"]').length
+        );
+        document.body.dataset.libraryManagerVisible = String(
+          !manager.hidden && manager.getAttribute("href") === "https://settings.example.test/"
+        );
+      }, 300);
+    </script>"""
+    instrumented = INDEX.replace("</body>", f"{probe}</body>").encode()
+    entries = """
+      <entry><title>Wikipedia</title><language>eng</language><articleCount>1</articleCount>
+      <link type='text/html' href='/content/wikipedia_en_all_maxi_2026-11/'/></entry>
+    """
+    if catalog_state == "multiple":
+        entries += """
+          <entry><title>Wikibooks</title><language>eng</language><articleCount>1</articleCount>
+          <link type='text/html' href='/content/wikibooks_en_all_maxi_2026-11/'/></entry>
+        """
+    catalog = (
+        f"<?xml version='1.0'?><feed xmlns='http://www.w3.org/2005/Atom'>{entries}</feed>".encode()
+    )
+
+    class LibraryHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            path = urlsplit(self.path).path
+            csp = (
+                "default-src 'self'; script-src 'self' 'unsafe-inline'; "
+                "style-src 'self' 'unsafe-inline'; connect-src 'self'; "
+                "frame-src 'self'; object-src 'none'; base-uri 'none'"
+            )
+            if path == "/":
+                _send(self, instrumented, "text/html; charset=utf-8", csp)
+            elif path == "/catalog/v2/entries" and catalog_state != "unavailable":
+                _send(self, catalog, "application/atom+xml", "default-src 'none'")
+            elif path == "/status/manager.json" and manager_available:
+                _send(
+                    self,
+                    b'{"schema":3,"available":true,"settings_url":"https://settings.example.test/",'
+                    b'"release_version":"v0.1.2"}',
+                    "application/json",
+                    "default-src 'none'",
+                )
+            else:
+                self.send_response(503 if path == "/catalog/v2/entries" else 404)
+                self.end_headers()
+
+        def log_message(self, _format: str, *_args: object) -> None:
+            return
+
+    with _server(LibraryHandler) as server, tempfile.TemporaryDirectory() as profile:
+        completed = subprocess.run(
+            [
+                _chrome() or "",
+                "--headless=new",
+                "--disable-background-networking",
+                "--disable-component-update",
+                "--disable-default-apps",
+                "--disable-extensions",
+                "--disable-sync",
+                "--no-first-run",
+                f"--user-data-dir={profile}",
+                "--virtual-time-budget=1000",
+                "--dump-dom",
+                f"http://127.0.0.1:{server.server_port}/",
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+
+    assert 'data-library-menu-visible="true"' in completed.stdout
+    assert f'data-library-label="{expected_label}"' in completed.stdout
+    assert f'data-library-options="{expected_options}"' in completed.stdout
+    assert f'data-library-manager-visible="{str(manager_available).lower()}"' in completed.stdout
 
 
 @pytest.mark.skipif(

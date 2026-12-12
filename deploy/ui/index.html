@@ -222,6 +222,21 @@
         content: "✓";
       }
 
+      .library-manage-link {
+        display: block;
+        margin: 4px 8px 2px;
+        border-top: 1px solid var(--border);
+        padding: 12px 4px 6px;
+        color: var(--brand);
+        font-size: 0.86rem;
+        font-weight: 650;
+        text-decoration: none;
+      }
+
+      .library-manage-link:hover {
+        text-decoration: underline;
+      }
+
       .archive-pill {
         display: inline-flex;
         min-height: 42px;
@@ -896,9 +911,15 @@
         </a>
         <div class="topbar-status">
           <details class="library-menu" id="library-menu">
-            <summary>Libraries</summary>
-            <div class="library-list" id="library-picker" role="listbox" aria-label="Installed libraries">
-              <p>Loading libraries…</p>
+            <summary id="library-menu-label">Library: Wikipedia</summary>
+            <div class="library-list">
+              <div id="library-picker" role="listbox" aria-label="Installed libraries">
+                <p>Loading libraries…</p>
+              </div>
+              <a class="library-manage-link" id="library-manager-link" href="" target="_blank"
+                 rel="noopener noreferrer" referrerpolicy="no-referrer" hidden>
+                Browse and manage libraries
+              </a>
             </div>
           </details>
           <span class="archive-pill" id="archive-status" aria-label="Reading the local archive catalog"
@@ -1128,7 +1149,9 @@
         const librarySummary = document.querySelector("#library-summary");
         const brandLibrary = document.querySelector("#brand-library");
         const libraryMenu = document.querySelector("#library-menu");
+        const libraryMenuLabel = document.querySelector("#library-menu-label");
         const libraryPicker = document.querySelector("#library-picker");
+        const libraryManagerLink = document.querySelector("#library-manager-link");
         const archiveStatus = document.querySelector("#archive-status");
         const settingsLink = document.querySelector("#manager-link");
         const updatePanel = document.querySelector("#update-panel");
@@ -1473,6 +1496,8 @@
         function renderManagerStatus(value) {
           settingsLink.hidden = true;
           settingsLink.removeAttribute("href");
+          libraryManagerLink.hidden = true;
+          libraryManagerLink.removeAttribute("href");
           brandVersion.hidden = true;
           brandVersion.textContent = "";
           aboutVersion.textContent = "Unavailable";
@@ -1486,6 +1511,8 @@
           if (!payload.available) return;
           settingsLink.setAttribute("href", payload.settings_url);
           settingsLink.hidden = false;
+          libraryManagerLink.setAttribute("href", payload.settings_url);
+          libraryManagerLink.hidden = false;
         }
 
         async function loadManagerStatus() {
@@ -1585,6 +1612,7 @@
             button.setAttribute("aria-selected", String(button.dataset.bookId === library.bookId));
           });
           brandLibrary.textContent = library.title;
+          libraryMenuLabel.textContent = `Library: ${library.title}`;
           document.title = `TangleArk ${library.title}`;
           pageTitle.textContent = `Search ${library.title}`;
           input.placeholder = `Search ${libraryLabel(library)}`;
@@ -1642,7 +1670,6 @@
               button.textContent = libraryLabel(library);
               return button;
             }));
-            libraryMenu.hidden = libraries.length < 2;
             const preferred = libraries.find((library) => library.bookId === storedLibrary())
               || libraries.find((library) => library.bookId.startsWith("wikipedia_en_all_maxi_"))
               || libraries[0];
@@ -1651,6 +1678,7 @@
             const unavailable = document.createElement("p");
             unavailable.textContent = "Libraries unavailable";
             libraryPicker.replaceChildren(unavailable);
+            libraryMenuLabel.textContent = "Libraries unavailable";
             archiveStatus.textContent = "Archive status unavailable";
             archiveStatus.title = "The local archive catalog could not be read.";
             console.error(error);

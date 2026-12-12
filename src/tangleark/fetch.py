@@ -76,6 +76,7 @@ _MAX_INTERNAL_LINK_WARNINGS = 10_000
 _MAX_INTERNAL_LINK_ARTICLES = 5_000
 _MAX_REDUNDANT_WARNINGS = 10_000
 LOGGER = logging.getLogger(__name__)
+_SERVING_DIRECTORY_MODE = 0o755
 
 
 class AcquisitionError(RuntimeError):
@@ -84,6 +85,15 @@ class AcquisitionError(RuntimeError):
 
 class AcquisitionCancelled(AcquisitionError):
     """Raised when an operator cancels an in-progress download."""
+
+
+class AcquisitionPolicyError(AcquisitionError):
+    """Carry bounded redirect-refusal metadata into the durable manager audit."""
+
+    def __init__(self, message: str, *, rejected_host: str | None, reason: str) -> None:
+        super().__init__(message)
+        self.rejected_host = rejected_host
+        self.reason = reason
 
 
 class _TransientAcquisitionError(AcquisitionError):
@@ -248,6 +258,7 @@ def acquire_collection(
         progress.update("preparing", staged_bytes, force=True)
 
     archive_root.mkdir(parents=True, exist_ok=True)
+    _set_serving_directory_mode(archive_root)
     staging_root.mkdir(parents=True, exist_ok=True)
     _require_same_filesystem(archive_root, staging_root)
 
@@ -806,6 +817,7 @@ def promote_archive(
     """Copy verified bytes into a new immutable inode and atomically publish it."""
     collection_root = archive_root / collection_id
     collection_root.mkdir(parents=True, exist_ok=True)
+    _set_serving_directory_mode(collection_root)
     final_directory = collection_root / version
     if final_directory.exists():
         raise AcquisitionError(f"refusing to replace existing promoted version: {final_directory}")
@@ -831,6 +843,9 @@ def promote_archive(
                 stream.flush()
                 os.fsync(stream.fileno())
             os.chmod(temporary_validation_report, 0o444)
+        # mkdtemp keeps the incomplete snapshot private. Only completed immutable evidence
+        # is made traversable/readable by the separate Kiwix serving container.
+        _set_serving_directory_mode(temporary_directory)
         _fsync_directory(temporary_directory)
         os.replace(temporary_directory, final_directory)
         _fsync_directory(collection_root)
@@ -901,6 +916,22 @@ def _file_identity(value: os.stat_result) -> tuple[int, int, int, int, int]:
         value.st_mtime_ns,
         value.st_ctime_ns,
     )
+
+
+def _set_serving_directory_mode(path: Path) -> None:
+    """Make one real directory traversable/readable without following a replaced path."""
+    descriptor = -1
+    try:
+        descriptor = os.open(
+            path,
+            os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0),
+        )
+        os.fchmod(descriptor, _SERVING_DIRECTORY_MODE)
+    except OSError as error:
+        raise AcquisitionError(f"cannot publish serving directory {path}: {error}") from error
+    finally:
+        if descriptor >= 0:
+            os.close(descriptor)
 
 
 def _minimal_child_environment() -> dict[str, str]:
@@ -1286,7 +1317,9 @@ def _open_archive_request(request: Request, *, source_url: str, timeout: float) 
             allowed_origins=KIWIX_ARCHIVE_ORIGINS,
         )
     except NetworkPolicyError as error:
-        raise AcquisitionError(str(error)) from error
+        raise AcquisitionPolicyError(
+            str(error), rejected_host=error.rejected_host, reason=error.reason
+        ) from error
 
 
 def _fsync_directory(path: Path) -> None:

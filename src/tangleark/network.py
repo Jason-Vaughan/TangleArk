@@ -24,6 +24,13 @@ KIWIX_OPDS_ORIGINS: frozenset[Origin] = frozenset({("https", "opds.library.kiwix
 class NetworkPolicyError(RuntimeError):
     """Raised before following a URL outside an explicitly reviewed origin set."""
 
+    def __init__(
+        self, message: str, *, rejected_host: str | None = None, reason: str = "invalid_destination"
+    ) -> None:
+        super().__init__(message)
+        self.rejected_host = rejected_host
+        self.reason = reason
+
 
 def validate_reviewed_url(url: str, allowed_origins: Iterable[Origin]) -> Origin:
     """Return the canonical HTTPS origin or reject the destination before a request."""
@@ -57,7 +64,11 @@ def validate_reviewed_url(url: str, allowed_origins: Iterable[Origin]) -> Origin
         raise NetworkPolicyError("network destination resolves to an unsafe address")
     origin = (parsed.scheme, hostname, port)
     if origin not in frozenset(allowed_origins):
-        raise NetworkPolicyError(f"network destination origin is not reviewed: {hostname}")
+        raise NetworkPolicyError(
+            f"network destination origin is not reviewed: {hostname}",
+            rejected_host=hostname,
+            reason="origin_not_reviewed",
+        )
     return origin
 
 

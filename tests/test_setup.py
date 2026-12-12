@@ -162,19 +162,19 @@ def test_configure_is_idempotent_and_preserves_generated_secret(
     with path.open("a", encoding="utf-8") as stream:
         for name, value in retired_sharing_values.items():
             stream.write(f"{name}={value}\n")
-        stream.write("TANGLEARK_BROWSER_MANAGER_URL=https://manager.example.com/\n")
-        stream.write("TANGLEARK_MANAGER_ORIGIN=https://manager.example.com\n")
+        stream.write("TANGLEARK_BROWSER_MANAGER_URL=https://ark.example.ts.net/settings/\n")
+        stream.write("TANGLEARK_MANAGER_ORIGIN=https://ark.example.ts.net\n")
         stream.write('TANGLEARK_COMPOSE_COMMAND="sudo -n /usr/bin/docker compose"\n')
         stream.write(
             'TANGLEARK_MANAGER_RELOAD_COMMAND="sudo -n /usr/bin/docker compose restart '
             '--no-deps kiwix"\n'
         )
-    configure(plan)
+    configure(plan, hostname="ark.example.ts.net")
     configured = path.read_text(encoding="utf-8")
     for name in retired_sharing_values:
         assert f"{name}=" not in configured
-    assert "TANGLEARK_BROWSER_MANAGER_URL=https://manager.example.com/" in configured
-    assert "TANGLEARK_MANAGER_ORIGIN=https://manager.example.com" in configured
+    assert "TANGLEARK_BROWSER_MANAGER_URL=https://ark.example.ts.net/settings/" in configured
+    assert "TANGLEARK_MANAGER_ORIGIN=https://ark.example.ts.net" in configured
     assert 'TANGLEARK_COMPOSE_COMMAND="sudo -n /usr/bin/docker compose"' in configured
     assert (
         'TANGLEARK_MANAGER_RELOAD_COMMAND="sudo -n /usr/bin/docker compose restart '
@@ -308,6 +308,46 @@ def test_start_uses_only_images_pulled_during_the_validated_phase(
         ["systemctl", "--user", "is-active", "--quiet", "tangleark-manager.service"],
         tmp_path,
     )
+
+
+@pytest.mark.parametrize(
+    "lines",
+    [
+        ["TANGLEARK_HOSTNAME=ark.tailnet.ts.net"],
+        [
+            "TANGLEARK_HOSTNAME=ark.tailnet.ts.net",
+            "TANGLEARK_MANAGER_ORIGIN=https://ark.tailnet.ts.net",
+            "TANGLEARK_BROWSER_MANAGER_URL=https://localhost/settings/",
+        ],
+        [
+            "TANGLEARK_HOSTNAME=ark.tailnet.ts.net",
+            "TANGLEARK_MANAGER_ORIGIN=https://ark.tailnet.ts.net",
+            "TANGLEARK_BROWSER_MANAGER_URL=https://ark.tailnet.ts.net/",
+        ],
+    ],
+)
+def test_remote_readiness_fails_without_exact_same_origin_settings_route(
+    tmp_path: Path, lines: list[str]
+) -> None:
+    env_path = tmp_path / ".env"
+    env_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    with pytest.raises(SetupError, match="readiness"):
+        setup_impl._ensure_deployment_authorities(env_path)
+
+
+def test_remote_readiness_accepts_one_magicdns_https_origin(tmp_path: Path) -> None:
+    env_path = tmp_path / ".env"
+    env_path.write_text(
+        "TANGLEARK_HOSTNAME=ark.tailnet.ts.net\n"
+        "TANGLEARK_MANAGER_ORIGIN=https://ark.tailnet.ts.net\n"
+        "TANGLEARK_BROWSER_MANAGER_URL=https://ark.tailnet.ts.net/settings/\n",
+        encoding="utf-8",
+    )
+
+    environment = setup_impl._ensure_deployment_authorities(env_path)
+
+    assert environment["TANGLEARK_BROWSER_MANAGER_URL"] == ("https://ark.tailnet.ts.net/settings/")
 
 
 def test_checkout_release_commit_fails_closed_without_valid_identity(

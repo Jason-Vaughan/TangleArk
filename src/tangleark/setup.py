@@ -21,8 +21,9 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
+from urllib.parse import urlsplit
 
-from tangleark.manager import ManagerError, parse_reload_command
+from tangleark.manager import ManagerError, parse_reload_command, validate_browser_manager_route
 
 
 class SetupError(RuntimeError):
@@ -819,6 +820,28 @@ def _ensure_deployment_authorities(env_path: Path) -> dict[str, str]:
         raise SetupError("TANGLEARK_COMPOSE_PROJECT is invalid")
     if not environment["TANGLEARK_RELEASE_INSTALLED_AT"]:
         raise SetupError("TANGLEARK_RELEASE_INSTALLED_AT is invalid")
+    hostname = environment.get("TANGLEARK_HOSTNAME", "localhost").lower().rstrip(".")
+    manager_url = environment.get("TANGLEARK_BROWSER_MANAGER_URL")
+    manager_origin = environment.get("TANGLEARK_MANAGER_ORIGIN")
+    remote_browser = hostname != "localhost"
+    if remote_browser or manager_url is not None or manager_origin is not None:
+        if not manager_origin:
+            raise SetupError(
+                "remote readiness requires TANGLEARK_MANAGER_ORIGIN for the shared HTTPS origin"
+            )
+        try:
+            validated_url, _prefix = validate_browser_manager_route(manager_url, manager_origin)
+        except ManagerError as error:
+            raise SetupError(f"remote Settings readiness failed: {error}") from error
+        parsed = urlsplit(validated_url)
+        if remote_browser and (
+            parsed.scheme != "https"
+            or parsed.hostname is None
+            or parsed.hostname.lower().rstrip(".") != hostname
+        ):
+            raise SetupError(
+                "remote readiness requires reader and /settings/ on the same MagicDNS HTTPS host"
+            )
     if changed:
         atomic_write(
             env_path,

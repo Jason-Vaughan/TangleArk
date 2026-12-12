@@ -23,6 +23,7 @@ from tangleark.fetch import (
     parse_checksum,
     validate_with_zimcheck,
 )
+from tangleark.library import activate_snapshot
 
 
 def test_operator_cancellation_preserves_partial_for_later_resume(
@@ -1589,6 +1590,45 @@ def test_successful_acquisition_atomically_promotes_manifest(
     assert json.loads(report)["checks"] == manifest["zimcheck"]["checks"]
     assert "not a cryptographic signature" in manifest["integrity_note"]
     assert not (tmp_path / "staging" / "fixture_2026-01.zim.part").exists()
+
+
+def test_clean_acquisition_promotion_activation_is_kiwix_discoverable(
+    archive_server, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Published paths stay private while incomplete and become readable to Kiwix at commit."""
+    base_url, state = archive_server
+    monkeypatch.setattr(
+        fetch_module,
+        "load_and_validate_registry",
+        lambda path: _test_registry(base_url, state.payload),
+    )
+    zimcheck = _write_fake_zimcheck(tmp_path, passes=True)
+    archive_root = tmp_path / "archive"
+    staging_root = tmp_path / "staging"
+    previous_umask = os.umask(0o077)
+    try:
+        result = acquire_collection(
+            tmp_path / "registry.yaml",
+            "fixture",
+            archive_root=archive_root,
+            staging_root=staging_root,
+            budget_bytes=100_000,
+            zimcheck_executable=str(zimcheck),
+        )
+    finally:
+        os.umask(previous_umask)
+
+    activate_snapshot(archive_root, "fixture", "2026-01")
+    active = archive_root / "active-fixture.zim"
+
+    assert archive_root.stat().st_mode & 0o777 == 0o755
+    assert result.archive_path.parent.parent.stat().st_mode & 0o777 == 0o755
+    assert result.archive_path.parent.stat().st_mode & 0o777 == 0o755
+    assert staging_root.stat().st_mode & 0o077 == 0
+    assert result.archive_path.stat().st_mode & 0o777 == 0o444
+    assert active.stat().st_mode & 0o777 == 0o444
+    assert os.path.samefile(active, result.archive_path)
+    assert list(archive_root.glob("*.zim")) == [active]
 
 
 def test_acquisition_binds_publisher_identity_filename_to_internal_collection(

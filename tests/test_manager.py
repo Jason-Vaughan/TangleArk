@@ -17,7 +17,7 @@ import pytest
 
 import tangleark.manager as manager_module
 from tangleark.auth import initialize_fresh_auth
-from tangleark.fetch import AcquisitionError, AcquisitionResult
+from tangleark.fetch import AcquisitionError, AcquisitionPolicyError, AcquisitionResult
 from tangleark.library import active_version
 from tangleark.manager import (
     UNTRUSTED_CORPUS_BOUNDARY,
@@ -82,7 +82,7 @@ def test_settings_links_back_to_the_public_https_library(tmp_path: Path) -> None
     config = _manager_config(
         tmp_path,
         manager_origin="https://ark.example.test:8443",
-        browser_manager_url="https://ark.example.test:8443/",
+        browser_manager_url="https://ark.example.test:8443/settings/",
         archive_origin="http://127.0.0.1:8080",
         archive_host_header="ark.example.test",
     )
@@ -91,8 +91,13 @@ def test_settings_links_back_to_the_public_https_library(tmp_path: Path) -> None
 
     assert 'class="back-link"' in html
     assert 'href="https://ark.example.test/"' in html
+    assert 'href="https://ark.example.test/#help-content"' in html
+    assert "Help &amp; installed catalog" in html
     assert "← Back to TangleArk" in html
     assert manager_module._LIBRARY_URL_MARKER not in html
+    assert 'href="/settings/manager.css"' in html
+    assert 'src="/settings/manager.js"' in html
+    assert "'/settings/api/libraries'" in manager_module._manager_js(config)
 
 
 def test_settings_links_back_to_the_local_archive_origin(tmp_path: Path) -> None:
@@ -124,7 +129,7 @@ def test_first_setup_allows_local_or_exact_configured_https_browser(tmp_path: Pa
     remote = _manager_config(
         tmp_path,
         manager_origin="https://manager.example.test:8443",
-        browser_manager_url="https://manager.example.test:8443/",
+        browser_manager_url="https://manager.example.test:8443/settings/",
     )
 
     assert _initial_setup_allowed(local, "127.0.0.1") is True
@@ -161,7 +166,7 @@ def test_browser_manager_config_requires_an_explicit_matching_secure_origin(tmp_
     config = _manager_config(
         tmp_path,
         manager_origin="https://manager.example.com",
-        browser_manager_url="https://manager.example.com/",
+        browser_manager_url="https://manager.example.com/settings/",
         release_tag="v0.1.2",
     )
 
@@ -171,7 +176,7 @@ def test_browser_manager_config_requires_an_explicit_matching_secure_origin(tmp_
     assert published == {
         "schema": 3,
         "available": True,
-        "settings_url": "https://manager.example.com/",
+        "settings_url": "https://manager.example.com/settings/",
         "release_version": "v0.1.2",
     }
     serialized = config.status_path.with_name("manager.json").read_text()
@@ -996,6 +1001,35 @@ def test_unexpected_acquisition_failure_finishes_operation(tmp_path: Path, monke
     assert state.operation.state == "failed"
     assert "unexpected acquisition failure" in (state.operation.detail or "")
     assert state.config.audit_path.stat().st_mode & 0o777 == 0o600
+
+
+def test_rejected_redirect_host_is_durably_audited(tmp_path: Path, monkeypatch) -> None:
+    state = _state(tmp_path, lambda: b"")
+    state.operation.state = "running"
+    state.operation.action = "install"
+    state.operation.collection_id = "practical_cooking"
+    monkeypatch.setattr(
+        manager_module,
+        "acquire_collection",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            AcquisitionPolicyError(
+                "network destination origin is not reviewed",
+                rejected_host="mirror-sites-ca.mblibrary.info",
+                reason="origin_not_reviewed",
+            )
+        ),
+    )
+
+    state._fetch("practical_cooking")
+
+    records = [json.loads(line) for line in state.config.audit_path.read_text().splitlines()]
+    refusal = next(record for record in records if record["event"] == "library_redirect_refused")
+    assert refusal == {
+        "at": refusal["at"],
+        "event": "library_redirect_refused",
+        "rejected_host": "mirror-sites-ca.mblibrary.info",
+        "reason": "origin_not_reviewed",
+    }
 
 
 def test_manager_install_promotes_and_activates_verified_result(

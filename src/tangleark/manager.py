@@ -26,7 +26,12 @@ from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
 from tangleark.auth import AuthError, SettingsAuth
-from tangleark.fetch import AcquisitionCancelled, AcquisitionError, acquire_collection
+from tangleark.fetch import (
+    AcquisitionCancelled,
+    AcquisitionError,
+    AcquisitionPolicyError,
+    acquire_collection,
+)
 from tangleark.library import (
     LibraryError,
     activate_snapshot,
@@ -321,6 +326,14 @@ class ManagerState:
             )
         except AcquisitionCancelled as error:
             self._finish("cancelled", str(error))
+        except AcquisitionPolicyError as error:
+            if error.rejected_host is not None:
+                self._audit(
+                    "library_redirect_refused",
+                    rejected_host=error.rejected_host,
+                    reason=error.reason,
+                )
+            self._finish("failed", str(error))
         except (AcquisitionError, ManagerError, RegistryError, OSError) as error:
             self._finish("failed", str(error))
         except Exception as error:
@@ -565,6 +578,8 @@ def serve(config: ManagerConfig, host: str = "127.0.0.1", port: int = 8081) -> N
         raise ManagerError("manager listener must bind to loopback")
     if _normalized_endpoint(config.archive_origin) == _normalized_endpoint(config.manager_origin):
         raise ManagerError("archive origin must not target the authenticated manager listener")
+    if urlsplit(config.manager_origin).scheme == "https":
+        validate_browser_manager_route(config.browser_manager_url, config.manager_origin)
     _publish_browser_manager_config(config)
     state = ManagerState(config)
     handler = _handler(state)
@@ -606,6 +621,57 @@ def _manager_authority(origin: str) -> tuple[str, int]:
     return parsed.hostname.lower().rstrip("."), port
 
 
+def validate_browser_manager_route(manager_url: str | None, manager_origin: str) -> tuple[str, str]:
+    """Validate the one browser-visible Settings route and return its URL and path prefix."""
+    if not isinstance(manager_url, str) or not manager_url or manager_url != manager_url.strip():
+        raise ManagerError("TANGLEARK_BROWSER_MANAGER_URL is required for HTTPS readiness")
+    if any(ord(character) <= 0x1F or ord(character) == 0x7F for character in manager_url):
+        raise ManagerError("TANGLEARK_BROWSER_MANAGER_URL contains unsafe characters")
+    try:
+        parsed = urlsplit(manager_url)
+        port = parsed.port
+        origin = urlsplit(manager_origin)
+        origin_port = origin.port
+    except (TypeError, ValueError) as error:
+        raise ManagerError("browser manager URL or manager origin is invalid") from error
+    manager_origin_value = f"{origin.scheme}://{origin.netloc}"
+    browser_origin = f"{parsed.scheme}://{parsed.netloc}"
+    try:
+        ipaddress.ip_address(parsed.hostname or "")
+        external_dns_name = False
+    except ValueError:
+        external_dns_name = parsed.hostname not in {None, "localhost"}
+    loopback_http = parsed.scheme == "http" and parsed.hostname in {
+        "127.0.0.1",
+        "::1",
+        "localhost",
+    }
+    external_https = parsed.scheme == "https" and external_dns_name and parsed.path == "/settings/"
+    if (
+        origin.scheme not in {"http", "https"}
+        or origin.hostname is None
+        or origin.username is not None
+        or origin.password is not None
+        or origin.path not in {"", "/"}
+        or origin.query
+        or origin.fragment
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.query
+        or parsed.fragment
+        or browser_origin != manager_origin_value
+        or port != origin_port
+        or not (external_https or (loopback_http and parsed.path in {"", "/", "/settings/"}))
+    ):
+        raise ManagerError(
+            "browser manager URL must be the matching non-loopback HTTPS /settings/ route "
+            "or an exact loopback HTTP root or /settings/ route"
+        )
+    prefixed = parsed.path == "/settings/"
+    canonical_url = manager_url if prefixed else browser_origin + "/"
+    return canonical_url, "/settings" if prefixed else ""
+
+
 def _normalize_host_header(value: str, manager_origin: str) -> tuple[str, int]:
     """Parse one Host header without accepting credentials, paths, or ambiguous ports."""
     if not value or any(character.isspace() for character in value):
@@ -634,6 +700,13 @@ def _minimal_child_environment() -> dict[str, str]:
 
 
 def _handler(state: ManagerState) -> type[BaseHTTPRequestHandler]:
+    try:
+        _settings_url, route_prefix = validate_browser_manager_route(
+            state.config.browser_manager_url, state.config.manager_origin
+        )
+    except ManagerError:
+        route_prefix = ""
+
     class Handler(BaseHTTPRequestHandler):
         server_version = "TangleArkManager"
         sys_version = ""
@@ -642,7 +715,7 @@ def _handler(state: ManagerState) -> type[BaseHTTPRequestHandler]:
             if not self._host_valid():
                 self._json(HTTPStatus.MISDIRECTED_REQUEST, {"error": "host rejected"})
                 return
-            path = urlsplit(self.path).path
+            path = self._route_path()
             if path == "/":
                 self._send_asset(_manager_html(state.config), "text/html; charset=utf-8", html=True)
                 return
@@ -650,7 +723,7 @@ def _handler(state: ManagerState) -> type[BaseHTTPRequestHandler]:
                 self._send_asset(_MANAGER_CSS, "text/css; charset=utf-8")
                 return
             if path == "/manager.js":
-                self._send_asset(_MANAGER_JS, "text/javascript; charset=utf-8")
+                self._send_asset(_manager_js(state.config), "text/javascript; charset=utf-8")
                 return
             if path == "/api/auth/state":
                 try:
@@ -703,7 +776,7 @@ def _handler(state: ManagerState) -> type[BaseHTTPRequestHandler]:
             if not self._host_valid():
                 self._json(HTTPStatus.MISDIRECTED_REQUEST, {"error": "host rejected"})
                 return
-            path = urlsplit(self.path).path
+            path = self._route_path()
             if path in {"/api/auth/login", "/api/auth/setup"}:
                 self._handle_auth(path)
                 return
@@ -840,6 +913,17 @@ def _handler(state: ManagerState) -> type[BaseHTTPRequestHandler]:
             values = self.headers.get_all("Origin", failobj=[])
             return len(values) == 1 and values[0] == state.config.manager_origin
 
+        def _route_path(self) -> str:
+            """Map the validated external Settings prefix onto the loopback handler routes."""
+            path = urlsplit(self.path).path
+            if not route_prefix:
+                return path
+            if path in {route_prefix, route_prefix + "/"}:
+                return "/"
+            if path.startswith(route_prefix + "/"):
+                return path[len(route_prefix) :]
+            return path
+
         def _read_json(self) -> dict[str, Any]:
             try:
                 length = int(self.headers.get("Content-Length", "0"))
@@ -908,27 +992,11 @@ def _initial_setup_allowed(config: ManagerConfig, peer_address: str) -> bool:
     if peer is not None and peer.is_loopback and local_origin:
         return True
 
-    browser_url = config.browser_manager_url
-    if not isinstance(browser_url, str) or not browser_url or browser_url != browser_url.strip():
-        return False
-    if any(ord(character) <= 0x1F or ord(character) == 0x7F for character in browser_url):
-        return False
     try:
-        browser = urlsplit(browser_url)
-        _validated_port = browser.port
-    except (TypeError, ValueError):
+        validate_browser_manager_route(config.browser_manager_url, config.manager_origin)
+    except ManagerError:
         return False
-    browser_origin = f"{browser.scheme}://{browser.netloc}"
-    return (
-        browser.scheme == "https"
-        and bool(browser.hostname)
-        and browser.username is None
-        and browser.password is None
-        and browser.path in {"", "/"}
-        and not browser.query
-        and not browser.fragment
-        and browser_origin == config.manager_origin.rstrip("/")
-    )
+    return True
 
 
 def _required(payload: dict[str, Any], field: str) -> str:
@@ -948,38 +1016,12 @@ def _auth_required(payload: dict[str, Any], field: str) -> str:
 
 def _publish_browser_manager_config(config: ManagerConfig) -> None:
     """Publish only a validated, explicitly configured manager settings origin."""
-    manager_url = config.browser_manager_url
-    settings_url = None
-    raw_url_is_valid = (
-        isinstance(manager_url, str)
-        and bool(manager_url)
-        and manager_url == manager_url.strip()
-        and not any(ord(character) <= 0x1F or ord(character) == 0x7F for character in manager_url)
-    )
-    if raw_url_is_valid:
-        try:
-            parsed = urlsplit(manager_url)
-            _validated_port = parsed.port
-            loopback_http = parsed.scheme == "http" and parsed.hostname in {
-                "127.0.0.1",
-                "::1",
-                "localhost",
-            }
-            valid_origin = (
-                (parsed.scheme == "https" or loopback_http)
-                and parsed.hostname
-                and parsed.username is None
-                and parsed.password is None
-                and parsed.path in {"", "/"}
-                and not parsed.query
-                and not parsed.fragment
-            )
-        except (TypeError, ValueError):
-            valid_origin = False
-        if valid_origin:
-            manager_origin = f"{parsed.scheme}://{parsed.netloc}"
-            if manager_origin == config.manager_origin.rstrip("/"):
-                settings_url = manager_origin + "/"
+    try:
+        settings_url, _prefix = validate_browser_manager_route(
+            config.browser_manager_url, config.manager_origin
+        )
+    except ManagerError:
+        settings_url = None
     path = config.status_path.with_name("manager.json")
     release_version = (
         config.release_tag
@@ -1103,14 +1145,16 @@ def _public_onboarding(state: ManagerState) -> dict[str, Any]:
 
 _LIBRARY_URL_MARKER = "__TANGLEARK_LIBRARY_URL__"
 _PREVIEW_MARKER = "__TANGLEARK_PREVIEW_MARKER__"
+_MANAGER_BASE_MARKER = "__TANGLEARK_MANAGER_BASE__"
 
 
 _MANAGER_HTML = """<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>TangleArk Manager</title><link rel="stylesheet" href="/manager.css">
-<script src="/manager.js" defer></script></head><body>
+<title>TangleArk Manager</title><link rel="stylesheet" href="__TANGLEARK_MANAGER_BASE__/manager.css">
+<script src="__TANGLEARK_MANAGER_BASE__/manager.js" defer></script></head><body>
 <header>__TANGLEARK_PREVIEW_MARKER__<a class="back-link" href="__TANGLEARK_LIBRARY_URL__">← Back to TangleArk</a>
+<a class="back-link" href="__TANGLEARK_LIBRARY_URL__#help-content">Help &amp; installed catalog</a>
 <p class="eyebrow">TangleArk</p><h1>Library Manager</h1>
 <p>Install, activate, and roll back local knowledge packs.</p></header>
 <main>
@@ -1203,9 +1247,28 @@ def _manager_html(config: ManagerConfig) -> str:
     preview = ""
     if config.preview_label:
         preview = f'<div class="preview-watermark">{escape(config.preview_label)}</div>'
-    return _MANAGER_HTML.replace(
-        _LIBRARY_URL_MARKER, escape(_browser_library_url(config), quote=True)
-    ).replace(_PREVIEW_MARKER, preview)
+    return (
+        _MANAGER_HTML.replace(_LIBRARY_URL_MARKER, escape(_browser_library_url(config), quote=True))
+        .replace(_PREVIEW_MARKER, preview)
+        .replace(_MANAGER_BASE_MARKER, _browser_manager_prefix(config))
+    )
+
+
+def _browser_manager_prefix(config: ManagerConfig) -> str:
+    """Return the validated Settings path prefix, or root for loopback-only use."""
+    try:
+        _url, prefix = validate_browser_manager_route(
+            config.browser_manager_url, config.manager_origin
+        )
+    except ManagerError:
+        return ""
+    return prefix
+
+
+def _manager_js(config: ManagerConfig) -> str:
+    """Bind every Settings API request to the validated same-origin path prefix."""
+    prefix = _browser_manager_prefix(config)
+    return _MANAGER_JS.replace("'/api/", f"'{prefix}/api/")
 
 
 def _browser_library_url(config: ManagerConfig) -> str:

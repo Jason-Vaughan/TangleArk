@@ -368,20 +368,20 @@ def test_public_status_parsers_accept_only_the_locked_shapes() -> None:
         {
             "schema": 3,
             "available": True,
-            "settings_url": "https://settings.example/",
+            "settings_url": "https://settings.example/settings/",
             "release_version": "v0.1.2",
         },
         {"schema": 3, "available": False, "settings_url": None, "release_version": "v0.1.2"},
         {
             "schema": 2,
             "available": True,
-            "settings_url": "https://settings.example/",
+            "settings_url": "https://settings.example/settings/",
             "release_version": "v0.1.2",
         },
         {
             "schema": 3,
             "available": 1,
-            "settings_url": "https://settings.example/",
+            "settings_url": "https://settings.example/settings/",
             "release_version": "v0.1.2",
         },
         {
@@ -393,13 +393,13 @@ def test_public_status_parsers_accept_only_the_locked_shapes() -> None:
         {
             "schema": 3,
             "available": True,
-            "settings_url": "https://settings.example/",
+            "settings_url": "https://settings.example/settings/",
             "release_version": "1.2",
         },
         {
             "schema": 3,
             "available": True,
-            "settings_url": "https://settings.example/",
+            "settings_url": "https://settings.example/settings/",
             "release_version": "v0.1.2",
             "manager_url": "private",
         },
@@ -430,7 +430,7 @@ def test_public_status_parsers_accept_only_the_locked_shapes() -> None:
             {
                 "schema": 3,
                 "available": True,
-                "settings_url": "https://settings.example/",
+                "settings_url": "https://settings.example/settings/",
                 "release_version": "v0.1.2",
             },
             {"schema": 3, "available": False, "settings_url": None, "release_version": "v0.1.2"},
@@ -460,16 +460,16 @@ def test_public_status_parsers_accept_only_the_locked_shapes() -> None:
         assert private_name not in INDEX
 
 
-def test_settings_url_accepts_only_https_or_loopback_http_roots() -> None:
-    """Reject credentials, non-roots, remote HTTP and parser-normalization tricks."""
+def test_settings_url_accepts_only_https_settings_path_or_loopback_http_root() -> None:
+    """Reject credentials, wrong paths, remote HTTP and parser-normalization tricks."""
     vectors = [
-        "https://settings.example/",
-        "https://settings.example:8443",
+        "https://settings.example/settings/",
+        "https://settings.example:8443/settings/",
         "http://localhost/",
         "http://127.0.0.1:45123/",
         "http://[::1]:8080/",
-        " https://settings.example/",
-        "https://settings.example/ ",
+        " https://settings.example/settings/",
+        "https://settings.example/settings/ ",
         "https://user:pass@settings.example/",
         "http://settings.example/",
         "http://localhost.evil/",
@@ -578,7 +578,7 @@ def test_library_control_persists_after_real_browser_catalog_hydration(
           document.querySelectorAll('#library-picker button[role="option"]').length
         );
         document.body.dataset.libraryManagerVisible = String(
-          !manager.hidden && manager.getAttribute("href") === "https://settings.example.test/"
+          !manager.hidden && manager.getAttribute("href") === "https://settings.example.test/settings/"
         );
       }, 1000);
     </script>"""
@@ -611,7 +611,7 @@ def test_library_control_persists_after_real_browser_catalog_hydration(
             elif path == "/status/manager.json" and manager_available:
                 _send(
                     self,
-                    b'{"schema":3,"available":true,"settings_url":"https://settings.example.test/",'
+                    b'{"schema":3,"available":true,"settings_url":"https://settings.example.test/settings/",'
                     b'"release_version":"v0.1.2"}',
                     "application/json",
                     "default-src 'none'",
@@ -649,6 +649,245 @@ def test_library_control_persists_after_real_browser_catalog_hydration(
     assert f'data-library-label="{expected_label}"' in completed.stdout
     assert f'data-library-options="{expected_options}"' in completed.stdout
     assert f'data-library-manager-visible="{str(manager_available).lower()}"' in completed.stdout
+
+
+@pytest.mark.skipif(
+    _chrome() is None,
+    reason="Chrome/Chromium unavailable for library-aware reader copy proof",
+)
+@pytest.mark.parametrize(
+    ("catalog_state", "expected_title", "expected_heading", "expected_prompt", "expected_summary"),
+    [
+        (
+            "based-only",
+            "TangleArk Offline Based Cooking",
+            "Search Based Cooking",
+            "Search Based Cooking",
+            "321 articles, available offline.",
+        ),
+        (
+            "wikipedia-only",
+            "TangleArk Offline Wikipedia",
+            "Search Wikipedia",
+            "Search English Wikipedia",
+            "Millions of articles, available offline.",
+        ),
+        (
+            "multiple-switch",
+            "TangleArk Offline Based Cooking",
+            "Search Based Cooking",
+            "Search Based Cooking",
+            "321 articles, available offline.",
+        ),
+    ],
+)
+def test_reader_copy_tracks_selected_catalog_library_in_a_real_browser(
+    catalog_state: str,
+    expected_title: str,
+    expected_heading: str,
+    expected_prompt: str,
+    expected_summary: str,
+) -> None:
+    """Hydration and switching replace every library-specific reader/help string together."""
+    probe = f"""<script>
+      setTimeout(() => {{
+        if ({json.dumps(catalog_state)} === "multiple-switch") {{
+          document.querySelector('button[data-book-id^="based.cooking_"]').click();
+        }}
+        document.body.dataset.copyTitle = document.title;
+        document.body.dataset.copyHeading = document.querySelector("#page-title").textContent;
+        document.body.dataset.copyPrompt = document.querySelector("#search-input").placeholder;
+        document.body.dataset.copySummary = document.querySelector("#library-summary").textContent;
+        document.body.dataset.copyStatus = document.querySelector("#archive-status").textContent;
+        document.body.dataset.copyOverview = document.querySelector(
+          "#help-library-overview"
+        ).textContent;
+        document.body.dataset.copyManager = document.querySelector(
+          "#help-library-manager"
+        ).textContent;
+      }}, 1000);
+    </script>"""
+    instrumented = INDEX.replace("</body>", f"{probe}</body>").encode()
+    based = """
+      <entry><title>Based Cooking</title><language>eng</language><articleCount>321</articleCount>
+      <link type='text/html' href='/content/based.cooking_en_all_2026-11/'/></entry>
+    """
+    wikipedia = """
+      <entry><title>Wikipedia</title><language>eng</language><articleCount>6900000</articleCount>
+      <link type='text/html' href='/content/wikipedia_en_all_maxi_2026-11/'/></entry>
+    """
+    entries = based if catalog_state == "based-only" else wikipedia
+    if catalog_state == "multiple-switch":
+        entries = based + wikipedia
+    catalog = (
+        f"<?xml version='1.0'?><feed xmlns='http://www.w3.org/2005/Atom'>{entries}</feed>".encode()
+    )
+
+    class CopyHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            path = urlsplit(self.path).path
+            csp = (
+                "default-src 'self'; script-src 'self' 'unsafe-inline'; "
+                "style-src 'self' 'unsafe-inline'; connect-src 'self'; "
+                "frame-src 'self'; object-src 'none'; base-uri 'none'"
+            )
+            if path == "/":
+                _send(self, instrumented, "text/html; charset=utf-8", csp)
+            elif path == "/catalog/v2/entries":
+                _send(self, catalog, "application/atom+xml", "default-src 'none'")
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+        def log_message(self, _format: str, *_args: object) -> None:
+            return
+
+    with _server(CopyHandler) as server, tempfile.TemporaryDirectory() as profile:
+        completed = subprocess.run(
+            [
+                _chrome() or "",
+                "--headless=new",
+                "--disable-background-networking",
+                "--disable-component-update",
+                "--disable-default-apps",
+                "--disable-extensions",
+                "--disable-sync",
+                "--no-first-run",
+                f"--user-data-dir={profile}",
+                "--virtual-time-budget=2500",
+                "--dump-dom",
+                f"http://127.0.0.1:{server.server_port}/",
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+
+    assert f'data-copy-title="{expected_title}"' in completed.stdout
+    assert f'data-copy-heading="{expected_heading}"' in completed.stdout
+    assert f'data-copy-prompt="{expected_prompt}"' in completed.stdout
+    assert f'data-copy-summary="{expected_summary}"' in completed.stdout
+    selected = "Based Cooking" if catalog_state != "wikipedia-only" else "Wikipedia"
+    assert f'data-copy-status="Offline · {selected} · Nov 2026"' in completed.stdout
+    assert f"installed {expected_prompt.removeprefix('Search ')} snapshot" in completed.stdout
+    assert f"reviewed {selected} catalog" in completed.stdout
+
+
+@pytest.mark.skipif(
+    _chrome() is None,
+    reason="Chrome/Chromium unavailable for same-origin Settings navigation proof",
+)
+def test_hydrated_main_settings_help_catalog_and_back_navigation_in_a_real_browser() -> None:
+    """Follow the configured same-origin Settings path and return to the hydrated reader."""
+    probe = """<script>
+      setTimeout(() => {
+        const returned = new URL(location.href).searchParams.has("returned");
+        if (returned) {
+          document.body.dataset.navigationProof = sessionStorage.getItem("navigation-proof");
+          return;
+        }
+        if (location.hash === "#help-content") {
+          const helpReady = document.querySelector("#help-dialog").open
+            && !document.querySelector("#help-content").hidden;
+          const catalogReady = document.querySelectorAll(
+            '#library-picker button[role="option"]'
+          ).length === 1;
+          if (helpReady && catalogReady) {
+            sessionStorage.setItem(
+              "navigation-proof", "main-settings-help-catalog-main"
+            );
+            location.href = "/?returned=1";
+          }
+          return;
+        }
+        const catalogReady = document.querySelectorAll(
+          '#library-picker button[role="option"]'
+        ).length === 1;
+        const settings = document.querySelector("#manager-link");
+        if (catalogReady && !settings.hidden) location.href = settings.href;
+      }, 1000);
+    </script>"""
+    instrumented = INDEX.replace("</body>", f"{probe}</body>").encode()
+
+    class NavigationHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            path = urlsplit(self.path).path
+            origin = f"http://127.0.0.1:{self.server.server_port}"
+            if path == "/":
+                _send(
+                    self,
+                    instrumented,
+                    "text/html; charset=utf-8",
+                    "default-src 'self'; script-src 'self' 'unsafe-inline'; "
+                    "style-src 'self' 'unsafe-inline'; connect-src 'self'",
+                )
+            elif path == "/catalog/v2/entries":
+                _send(
+                    self,
+                    b"<feed xmlns='http://www.w3.org/2005/Atom'><entry><title>Based Cooking</title>"
+                    b"<language>eng</language><articleCount>321</articleCount>"
+                    b"<link type='text/html' href='/content/based.cooking_en_all_2026-11/'/>"
+                    b"</entry></feed>",
+                    "application/atom+xml",
+                    "default-src 'none'",
+                )
+            elif path == "/status/manager.json":
+                payload = json.dumps(
+                    {
+                        "schema": 3,
+                        "available": True,
+                        "settings_url": f"{origin}/settings/",
+                        "release_version": "v0.1.2",
+                    }
+                ).encode()
+                _send(self, payload, "application/json", "default-src 'none'")
+            elif path == "/settings/":
+                body = b"""<!doctype html><title>Settings</title>
+                  <h1>Library Manager</h1>
+                  <a id='settings-help' href='/#help-content'>Help &amp; installed catalog</a>
+                  <script>
+                    const ready = document.querySelector('h1').textContent === 'Library Manager'
+                      && document.querySelector('#settings-help').textContent
+                        .includes('catalog');
+                    if (ready) document.querySelector('#settings-help').click();
+                  </script>"""
+                _send(
+                    self,
+                    body,
+                    "text/html; charset=utf-8",
+                    "default-src 'self'; script-src 'self' 'unsafe-inline'",
+                )
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+        def log_message(self, _format: str, *_args: object) -> None:
+            return
+
+    with _server(NavigationHandler) as server, tempfile.TemporaryDirectory() as profile:
+        completed = subprocess.run(
+            [
+                _chrome() or "",
+                "--headless=new",
+                "--disable-background-networking",
+                "--disable-component-update",
+                "--disable-default-apps",
+                "--disable-extensions",
+                "--disable-sync",
+                "--no-first-run",
+                f"--user-data-dir={profile}",
+                "--virtual-time-budget=4500",
+                "--dump-dom",
+                f"http://127.0.0.1:{server.server_port}/",
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+
+    assert 'data-navigation-proof="main-settings-help-catalog-main"' in completed.stdout
 
 
 @pytest.mark.skipif(
@@ -848,7 +1087,7 @@ def test_help_and_settings_link_behavior_in_a_real_browser() -> None:
             elif path == "/status/manager.json":
                 _send(
                     self,
-                    b'{"schema":3,"available":true,"settings_url":"https://settings.example.test/",'
+                    b'{"schema":3,"available":true,"settings_url":"https://settings.example.test/settings/",'
                     b'"release_version":"v0.1.2"}',
                     "application/json",
                     "default-src 'none'",
@@ -901,11 +1140,11 @@ def test_help_and_settings_link_behavior_in_a_real_browser() -> None:
 
     assert 'data-header-fits="true"' in completed.stdout
     assert 'data-settings-visible="true"' in completed.stdout
-    assert 'data-settings-href="https://settings.example.test/"' in completed.stdout
+    assert 'data-settings-href="https://settings.example.test/settings/"' in completed.stdout
     assert 'data-header-version="v0.1.2"' in completed.stdout
     assert 'data-about-version="v0.1.2"' in completed.stdout
     assert 'data-settings-safe="true"' in completed.stdout
-    assert 'data-settings-clicked="https://settings.example.test/"' in completed.stdout
+    assert 'data-settings-clicked="https://settings.example.test/settings/"' in completed.stdout
     assert 'data-help-open="true"' in completed.stdout
     assert 'data-focus-open="help-title"' in completed.stdout
     assert 'data-help-landing="true"' in completed.stdout

@@ -332,11 +332,14 @@ or sudo access merely for convenience. Operator-run setup and tagged upgrades ha
 `TANGLEARK_COMPOSE_COMMAND`/`--compose-command` prefix when a host requires it; those broader
 deployment commands require their own explicit privilege policy.
 
-The archive browser does not guess a manager address. Its update links stay disabled unless
-`TANGLEARK_BROWSER_MANAGER_URL` names a validated credential-free HTTPS origin (or a local loopback
-HTTP origin) and `TANGLEARK_MANAGER_ORIGIN` names that same exact origin for Origin/CSRF checks.
-Publishing the URL does not expose any Settings credential and does not create an ingress route; any
-retained proxy remains a separately approved deployment concern.
+The archive browser does not guess a manager address. Remote readiness requires one external
+remote HTTPS origin with the reader at `/` and Settings at `/settings/`.
+`TANGLEARK_BROWSER_MANAGER_URL` must name that exact credential-free `/settings/` URL, and
+`TANGLEARK_MANAGER_ORIGIN` must name its origin for Host/Origin/CSRF checks. A localhost URL is never
+published to remote clients. Missing, mismatched, or invalid remote values fail setup readiness
+clearly. Publishing the URL does not expose any Settings credential and does not create an ingress
+route; the retained path proxy remains a separately approved deployment concern. Local loopback
+HTTP administration remains available at its exact root or `/settings/` path.
 
 The current product registry offers the English Wikipedia pack only. **Check for updates** makes a
 bounded server-side request to Kiwix's public OPDS catalog, matches the exact reviewed archive

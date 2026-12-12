@@ -17,7 +17,7 @@ import pytest
 
 import tangleark.manager as manager_module
 from tangleark.auth import initialize_fresh_auth
-from tangleark.fetch import AcquisitionError, AcquisitionResult
+from tangleark.fetch import AcquisitionError, AcquisitionPolicyError, AcquisitionResult
 from tangleark.library import active_version
 from tangleark.manager import (
     UNTRUSTED_CORPUS_BOUNDARY,
@@ -82,17 +82,22 @@ def test_settings_links_back_to_the_public_https_library(tmp_path: Path) -> None
     config = _manager_config(
         tmp_path,
         manager_origin="https://ark.example.test:8443",
-        browser_manager_url="https://ark.example.test:8443/",
+        browser_manager_url="https://ark.example.test:8443/settings/",
         archive_origin="http://127.0.0.1:8080",
-        archive_host_header="ark.example.test",
+        archive_host_header="ark.example.test:8443",
     )
 
     html = _manager_html(config)
 
     assert 'class="back-link"' in html
-    assert 'href="https://ark.example.test/"' in html
+    assert 'href="https://ark.example.test:8443/"' in html
+    assert 'href="https://ark.example.test:8443/#help-content"' in html
+    assert "Help &amp; installed catalog" in html
     assert "← Back to TangleArk" in html
     assert manager_module._LIBRARY_URL_MARKER not in html
+    assert 'href="/settings/manager.css"' in html
+    assert 'src="/settings/manager.js"' in html
+    assert "'/settings/api/libraries'" in manager_module._manager_js(config)
 
 
 def test_settings_links_back_to_the_local_archive_origin(tmp_path: Path) -> None:
@@ -124,7 +129,8 @@ def test_first_setup_allows_local_or_exact_configured_https_browser(tmp_path: Pa
     remote = _manager_config(
         tmp_path,
         manager_origin="https://manager.example.test:8443",
-        browser_manager_url="https://manager.example.test:8443/",
+        browser_manager_url="https://manager.example.test:8443/settings/",
+        archive_host_header="manager.example.test:8443",
     )
 
     assert _initial_setup_allowed(local, "127.0.0.1") is True
@@ -160,8 +166,9 @@ def test_first_setup_rejects_untrusted_remote_browser_configuration(
 def test_browser_manager_config_requires_an_explicit_matching_secure_origin(tmp_path: Path) -> None:
     config = _manager_config(
         tmp_path,
-        manager_origin="https://manager.example.com",
-        browser_manager_url="https://manager.example.com/",
+        manager_origin="https://manager.example.com:443",
+        browser_manager_url="https://manager.example.com/settings/",
+        archive_host_header="manager.example.com",
         release_tag="v0.1.2",
     )
 
@@ -171,12 +178,32 @@ def test_browser_manager_config_requires_an_explicit_matching_secure_origin(tmp_
     assert published == {
         "schema": 3,
         "available": True,
-        "settings_url": "https://manager.example.com/",
+        "settings_url": "https://manager.example.com/settings/",
         "release_version": "v0.1.2",
     }
     serialized = config.status_path.with_name("manager.json").read_text()
     assert TOKEN not in serialized
     assert "csrf" not in serialized.lower()
+
+
+def test_browser_manager_config_rejects_a_different_reader_effective_port(
+    tmp_path: Path,
+) -> None:
+    config = _manager_config(
+        tmp_path,
+        manager_origin="https://manager.example.com:8443",
+        browser_manager_url="https://manager.example.com:8443/settings/",
+        archive_host_header="manager.example.com",
+    )
+
+    _publish_browser_manager_config(config)
+
+    assert json.loads(config.status_path.with_name("manager.json").read_text()) == {
+        "schema": 3,
+        "available": False,
+        "settings_url": None,
+        "release_version": None,
+    }
 
 
 def test_browser_manager_config_allows_an_explicit_matching_loopback_http_origin(
@@ -497,6 +524,52 @@ def test_manager_refuses_archive_origin_on_its_own_listener(tmp_path: Path) -> N
 
     with pytest.raises(ManagerError, match="must not target"):
         serve(config)
+
+
+def test_manager_refuses_non_loopback_http_before_server_construction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = _manager_config(
+        tmp_path,
+        manager_origin="http://manager.example.test:8081",
+    )
+
+    def unexpected_server(*_args, **_kwargs):
+        pytest.fail("non-loopback HTTP reached server construction")
+
+    monkeypatch.setattr(manager_module, "ThreadingHTTPServer", unexpected_server)
+
+    with pytest.raises(ManagerError, match="only for explicit loopback"):
+        serve(config)
+
+
+@pytest.mark.parametrize(
+    "manager_origin",
+    ["http://localhost:8081", "http://127.0.0.1:8081", "http://[::1]:8081"],
+)
+def test_manager_allows_explicit_loopback_http_development(
+    manager_origin: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events: list[str] = []
+
+    class OneShotServer:
+        def __init__(self, _address, _handler) -> None:
+            events.append("constructed")
+
+        def serve_forever(self) -> None:
+            events.append("served")
+
+        def server_close(self) -> None:
+            events.append("closed")
+
+    monkeypatch.setattr(manager_module, "ThreadingHTTPServer", OneShotServer)
+    config = _manager_config(tmp_path, manager_origin=manager_origin)
+
+    serve(config)
+
+    assert events == ["constructed", "served", "closed"]
 
 
 def test_manager_assets_use_strict_csp_and_no_html_injection_sink(manager_server: str) -> None:
@@ -996,6 +1069,35 @@ def test_unexpected_acquisition_failure_finishes_operation(tmp_path: Path, monke
     assert state.operation.state == "failed"
     assert "unexpected acquisition failure" in (state.operation.detail or "")
     assert state.config.audit_path.stat().st_mode & 0o777 == 0o600
+
+
+def test_rejected_redirect_host_is_durably_audited(tmp_path: Path, monkeypatch) -> None:
+    state = _state(tmp_path, lambda: b"")
+    state.operation.state = "running"
+    state.operation.action = "install"
+    state.operation.collection_id = "practical_cooking"
+    monkeypatch.setattr(
+        manager_module,
+        "acquire_collection",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            AcquisitionPolicyError(
+                "network destination origin is not reviewed",
+                rejected_host="mirror-sites-ca.mblibrary.info",
+                reason="origin_not_reviewed",
+            )
+        ),
+    )
+
+    state._fetch("practical_cooking")
+
+    records = [json.loads(line) for line in state.config.audit_path.read_text().splitlines()]
+    refusal = next(record for record in records if record["event"] == "library_redirect_refused")
+    assert refusal == {
+        "at": refusal["at"],
+        "event": "library_redirect_refused",
+        "rejected_host": "mirror-sites-ca.mblibrary.info",
+        "reason": "origin_not_reviewed",
+    }
 
 
 def test_manager_install_promotes_and_activates_verified_result(

@@ -987,7 +987,7 @@
 
           <section class="help-landing help-view" id="help-home" tabindex="-1">
             <h3>Available now</h3>
-            <p>TangleArk v0.1.2 can search and read the installed English Wikipedia snapshot without internet access. It shows snapshot details, switches between libraries already installed when more than one is present, provides local authenticated Settings when configured, and creates a redacted support report without sending it anywhere.</p>
+            <p id="help-library-overview">TangleArk v0.1.2 can search and read the installed English Wikipedia snapshot without internet access. It shows snapshot details, switches between libraries already installed when more than one is present, provides local authenticated Settings when configured, and creates a redacted support report without sending it anywhere.</p>
             <p>Authenticated software updates are also available. Automatic checks are <strong>On</strong> by default; an administrator can choose <strong>On</strong> or <strong>Off</strong> and use <strong>Check now</strong> in Settings.</p>
             <nav class="help-nav" aria-label="Available Help sections">
               <a href="#help-start">Getting started</a>
@@ -1015,9 +1015,9 @@
 
           <section class="help-section help-view" id="help-content" tabindex="-1" hidden>
             <h3>Use installed content</h3>
-            <p>Use the library selector when more than one archive is already installed. The v0.1.2 registry ships English Wikipedia only. Additional downloadable libraries, previews, and a library marketplace are coming soon.</p>
-            <p>When local authenticated Settings are available, an administrator can check the reviewed Wikipedia catalog, install a validated snapshot, activate an installed snapshot, or restore an older installed snapshot. Those library actions are separate from TangleArk software upgrades.</p>
-            <p>Keep backups on storage separate from the TangleArk host. The installed snapshot remains readable without a WAN connection.</p>
+            <p id="help-library-selector">Use the library selector when more than one archive is already installed. Wikipedia is the selected offline library.</p>
+            <p id="help-library-manager">When local authenticated Settings are available, an administrator can check the reviewed Wikipedia catalog, install a validated snapshot, activate an installed snapshot, or restore an older installed snapshot. Those library actions are separate from TangleArk software upgrades.</p>
+            <p id="help-library-backup">Keep backups on storage separate from the TangleArk host. The installed Wikipedia snapshot remains readable without a WAN connection.</p>
           </section>
 
           <section class="help-section safety-disclaimer help-view" id="help-safety" tabindex="-1" hidden>
@@ -1169,6 +1169,10 @@
         const helpTitle = document.querySelector("#help-title");
         const helpClose = document.querySelector("#help-close");
         const helpBack = document.querySelector("#help-back");
+        const helpLibraryOverview = document.querySelector("#help-library-overview");
+        const helpLibrarySelector = document.querySelector("#help-library-selector");
+        const helpLibraryManager = document.querySelector("#help-library-manager");
+        const helpLibraryBackup = document.querySelector("#help-library-backup");
         const helpViews = Array.from(helpDialog.querySelectorAll(".help-view"));
         const helpRouteIds = new Set(helpViews.map((view) => view.id));
         const supportForm = document.querySelector("#support-form");
@@ -1229,11 +1233,18 @@
           } catch (_error) {
             return null;
           }
-          if (url.username || url.password || url.pathname !== "/" || url.search || url.hash) return null;
+          if (url.username || url.password || url.search || url.hash) return null;
           const loopback = url.hostname === "localhost"
             || url.hostname === "[::1]"
             || /^127(?:\.\d{1,3}){3}$/.test(url.hostname);
-          if (url.protocol !== "https:" && !(url.protocol === "http:" && loopback)) return null;
+          const externalSettings = url.protocol === "https:"
+            && !loopback
+            && url.origin === location.origin
+            && url.pathname === "/settings/";
+          const localSettings = url.protocol === "http:"
+            && loopback
+            && ["/", "/settings/"].includes(url.pathname);
+          if (!externalSettings && !localSettings) return null;
           return candidate;
         }
 
@@ -1606,21 +1617,46 @@
           return language ? `${library.title} · ${language}` : library.title;
         }
 
+        function libraryCopy(library) {
+          const isWikipedia = library.bookId.split("_")[0].toLowerCase() === "wikipedia";
+          const title = library.title;
+          const searchName = isWikipedia && library.language === "eng"
+            ? "English Wikipedia"
+            : title;
+          const articleCount = Number.isFinite(library.articleCount) && library.articleCount > 0
+            ? `${library.articleCount.toLocaleString()} ${library.articleCount === 1 ? "article" : "articles"}`
+            : "Offline knowledge";
+          return {
+            documentTitle: `TangleArk Offline ${title}`,
+            heading: `Search ${title}`,
+            searchPrompt: `Search ${searchName}`,
+            summary: isWikipedia && library.articleCount >= 1_000_000
+              ? "Millions of articles, available offline."
+              : `${articleCount}, available offline.`,
+            overview: `TangleArk v0.1.2 can search and read the installed ${searchName} snapshot without internet access. It shows snapshot details, switches between libraries already installed when more than one is present, provides local authenticated Settings when configured, and creates a redacted support report without sending it anywhere.`,
+            selector: `Use the library selector when more than one archive is already installed. ${title} is the selected offline library.`,
+            manager: `When local authenticated Settings are available, an administrator can check the reviewed ${title} catalog, install a validated snapshot, activate an installed snapshot, or restore an older installed snapshot. Those library actions are separate from TangleArk software upgrades.`,
+            backup: `Keep backups on storage separate from the TangleArk host. The installed ${title} snapshot remains readable without a WAN connection.`
+          };
+        }
+
         function showLibrary(library) {
           selectedLibrary = library;
+          const copy = libraryCopy(library);
           Array.from(libraryPicker.querySelectorAll("button")).forEach((button) => {
             button.setAttribute("aria-selected", String(button.dataset.bookId === library.bookId));
           });
           brandLibrary.textContent = library.title;
           libraryMenuLabel.textContent = `Library: ${library.title}`;
-          document.title = `TangleArk ${library.title}`;
-          pageTitle.textContent = `Search ${library.title}`;
-          input.placeholder = `Search ${libraryLabel(library)}`;
-          searchLabel.textContent = `Search ${libraryLabel(library)}`;
-          const count = Number.isFinite(library.articleCount) && library.articleCount > 0
-            ? `${library.articleCount.toLocaleString()} articles`
-            : "Offline knowledge";
-          librarySummary.textContent = `${count}, available offline.`;
+          document.title = copy.documentTitle;
+          pageTitle.textContent = copy.heading;
+          input.placeholder = copy.searchPrompt;
+          searchLabel.textContent = copy.searchPrompt;
+          librarySummary.textContent = copy.summary;
+          helpLibraryOverview.textContent = copy.overview;
+          helpLibrarySelector.textContent = copy.selector;
+          helpLibraryManager.textContent = copy.manager;
+          helpLibraryBackup.textContent = copy.backup;
           if (library.version) {
             const snapshot = readableMonth(library.version[1], library.version[2]);
             archiveStatus.textContent = `Offline · ${library.title} · ${snapshot}`;

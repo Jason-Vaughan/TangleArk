@@ -127,7 +127,11 @@ def test_settings_onboarding_clears_failures_and_hides_credentials_after_success
         });
       });
     </script>"""
-    html = manager_module._MANAGER_HTML.replace("</body>", f"{probe}</body>").encode()
+    html = (
+        manager_module._MANAGER_HTML.replace(manager_module._MANAGER_BASE_MARKER, "")
+        .replace("</body>", f"{probe}</body>")
+        .encode()
+    )
 
     class Handler(BaseHTTPRequestHandler):
         attempts = 0

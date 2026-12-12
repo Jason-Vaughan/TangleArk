@@ -62,6 +62,26 @@ def test_redirect_policy_validates_each_intermediate_hop() -> None:
         )
 
 
+def test_observed_unreviewed_mirror_remains_rejected_with_audit_metadata() -> None:
+    handler = ReviewedHTTPSRedirectHandler(KIWIX_ARCHIVE_ORIGINS)
+    request = Request("https://download.kiwix.org/zim/test.zim")
+
+    with pytest.raises(NetworkPolicyError) as refused:
+        handler.redirect_request(
+            request,
+            None,
+            302,
+            "Found",
+            {},
+            "https://mirror-sites-ca.mblibrary.info/zim/test.zim",
+        )
+
+    assert refused.value.rejected_host == "mirror-sites-ca.mblibrary.info"
+    assert refused.value.reason == "origin_not_reviewed"
+    assert ("https", "ftp.nluug.nl", 443) in KIWIX_ARCHIVE_ORIGINS
+    assert ("https", "lb.download.kiwix.org", 443) in KIWIX_ARCHIVE_ORIGINS
+
+
 def test_opds_policy_does_not_inherit_archive_mirror_origins() -> None:
     validate_reviewed_url(
         "https://opds.library.kiwix.org/catalog/v2/entries",

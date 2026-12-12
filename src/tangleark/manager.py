@@ -578,7 +578,18 @@ def serve(config: ManagerConfig, host: str = "127.0.0.1", port: int = 8081) -> N
         raise ManagerError("manager listener must bind to loopback")
     if _normalized_endpoint(config.archive_origin) == _normalized_endpoint(config.manager_origin):
         raise ManagerError("archive origin must not target the authenticated manager listener")
-    if urlsplit(config.manager_origin).scheme == "https":
+    manager_scheme = urlsplit(config.manager_origin).scheme
+    manager_host, _manager_port = _manager_authority(config.manager_origin)
+    try:
+        manager_address = ipaddress.ip_address(
+            "127.0.0.1" if manager_host == "localhost" else manager_host
+        )
+        loopback_http = manager_scheme == "http" and manager_address.is_loopback
+    except ValueError:
+        loopback_http = False
+    if manager_scheme == "http" and not loopback_http:
+        raise ManagerError("HTTP manager origin is allowed only for explicit loopback development")
+    if manager_scheme == "https":
         _validate_browser_publication(config)
     _publish_browser_manager_config(config)
     state = ManagerState(config)

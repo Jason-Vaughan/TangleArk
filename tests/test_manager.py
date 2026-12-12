@@ -526,6 +526,52 @@ def test_manager_refuses_archive_origin_on_its_own_listener(tmp_path: Path) -> N
         serve(config)
 
 
+def test_manager_refuses_non_loopback_http_before_server_construction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = _manager_config(
+        tmp_path,
+        manager_origin="http://manager.example.test:8081",
+    )
+
+    def unexpected_server(*_args, **_kwargs):
+        pytest.fail("non-loopback HTTP reached server construction")
+
+    monkeypatch.setattr(manager_module, "ThreadingHTTPServer", unexpected_server)
+
+    with pytest.raises(ManagerError, match="only for explicit loopback"):
+        serve(config)
+
+
+@pytest.mark.parametrize(
+    "manager_origin",
+    ["http://localhost:8081", "http://127.0.0.1:8081", "http://[::1]:8081"],
+)
+def test_manager_allows_explicit_loopback_http_development(
+    manager_origin: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events: list[str] = []
+
+    class OneShotServer:
+        def __init__(self, _address, _handler) -> None:
+            events.append("constructed")
+
+        def serve_forever(self) -> None:
+            events.append("served")
+
+        def server_close(self) -> None:
+            events.append("closed")
+
+    monkeypatch.setattr(manager_module, "ThreadingHTTPServer", OneShotServer)
+    config = _manager_config(tmp_path, manager_origin=manager_origin)
+
+    serve(config)
+
+    assert events == ["constructed", "served", "closed"]
+
+
 def test_manager_assets_use_strict_csp_and_no_html_injection_sink(manager_server: str) -> None:
     with urlopen(manager_server) as response:
         policy = response.headers["Content-Security-Policy"]

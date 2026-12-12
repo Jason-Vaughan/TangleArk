@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import string
 from collections.abc import Hashable
 from importlib import resources
@@ -16,6 +17,24 @@ from jsonschema import Draft202012Validator
 
 class RegistryError(ValueError):
     """Raised when a collection registry cannot be loaded or is invalid."""
+
+
+_VERSION = re.compile(r"^(?P<year>[0-9]{4})-(?P<month>0[1-9]|1[0-2])(?P<revision>[a-z])?$")
+
+
+def normalize_collection_identity(value: str) -> str:
+    """Return one stable key for registry and installed-manifest identities."""
+    return re.sub(r"[^a-z0-9]+", "_", value.casefold()).strip("_")
+
+
+def structured_version(value: str) -> tuple[int, int, int]:
+    """Parse a catalog version without relying on lexical ordering."""
+    match = _VERSION.fullmatch(value)
+    if match is None:
+        raise RegistryError(f"unsupported collection version {value!r}")
+    revision = match.group("revision")
+    revision_number = 0 if revision is None else ord(revision) - 96
+    return int(match.group("year")), int(match.group("month")), revision_number
 
 
 class _UniqueKeyLoader(yaml.SafeLoader):
@@ -82,6 +101,16 @@ def validate_registry(registry: dict[str, Any]) -> None:
         raise RegistryError("registry schema validation failed:\n- " + "\n- ".join(messages))
 
     collections = registry["collections"]
+    categories = registry["categories"]
+    category_ids = [category["id"] for category in categories]
+    duplicate_categories = sorted(
+        {identifier for identifier in category_ids if category_ids.count(identifier) > 1}
+    )
+    if duplicate_categories:
+        raise RegistryError(f"duplicate category id(s): {', '.join(duplicate_categories)}")
+    for category in categories:
+        if type(category["priority"]) is not int:
+            raise RegistryError(f"category {category['id']!r} priority must be an integer literal")
     identifiers = [collection["id"] for collection in collections]
     duplicate_ids = sorted(
         {identifier for identifier in identifiers if identifiers.count(identifier) > 1}
@@ -89,27 +118,57 @@ def validate_registry(registry: dict[str, Any]) -> None:
     if duplicate_ids:
         raise RegistryError(f"duplicate collection id(s): {', '.join(duplicate_ids)}")
 
+    identity_owners: dict[str, set[str]] = {}
+    for collection in collections:
+        for value in (collection["id"], collection["identity"]):
+            identity_owners.setdefault(normalize_collection_identity(value), set()).add(
+                collection["id"]
+            )
+    duplicate_identities = sorted(
+        identity for identity, owners in identity_owners.items() if len(owners) > 1
+    )
+    if duplicate_identities:
+        raise RegistryError(
+            f"duplicate normalized collection identity(s): {', '.join(duplicate_identities)}"
+        )
+
     for collection in collections:
         collection_id = collection["id"]
         version = collection["version"]
+        structured_version(version)
+        if collection["category_id"] not in category_ids:
+            raise RegistryError(
+                f"collection {collection_id!r} references unknown category "
+                f"{collection['category_id']!r}"
+            )
         for field in ("size_bytes", "priority"):
             if type(collection[field]) is not int:
                 raise RegistryError(
                     f"collection {collection_id!r} {field} must be an integer literal"
                 )
 
+        if collection["install_status"] == "review_pending":
+            if collection["enabled"]:
+                raise RegistryError(
+                    f"collection {collection_id!r} cannot be enabled while review is pending"
+                )
+            continue
+
         source = collection["source"]
         discovery = source["discovery"]
-        if f"{discovery['name']}_{discovery['flavour']}" != collection_id:
+        discovered_identity = f"{discovery['name']}_{discovery['flavour']}".rstrip("_")
+        if normalize_collection_identity(discovered_identity) != normalize_collection_identity(
+            collection["identity"]
+        ):
             raise RegistryError(
-                f"collection {collection_id!r} discovery name/flavour must reproduce its id"
+                f"collection {collection_id!r} discovery name/flavour must reproduce its identity"
             )
         _validate_url_pattern(
-            collection_id,
+            collection["identity"],
             version,
             "url_pattern",
             source["url_pattern"],
-            expected_filename=f"{collection_id}_{version}.zim",
+            expected_filename=f"{collection['identity']}_{version}.zim",
         )
         if source["checksum_url_pattern"] != source["url_pattern"] + ".sha256":
             raise RegistryError(
@@ -117,11 +176,11 @@ def validate_registry(registry: dict[str, Any]) -> None:
                 "url_pattern plus '.sha256'"
             )
         _validate_url_pattern(
-            collection_id,
+            collection["identity"],
             version,
             "checksum_url_pattern",
             source["checksum_url_pattern"],
-            expected_filename=f"{collection_id}_{version}.zim.sha256",
+            expected_filename=f"{collection['identity']}_{version}.zim.sha256",
         )
 
 
@@ -214,4 +273,8 @@ def _validate_url_pattern(
     if not path_segments or path_segments[-1] != expected_filename:
         raise RegistryError(
             f"collection {collection_id!r} {field} filename must be {expected_filename!r}"
+        )
+    if parsed.hostname != "download.kiwix.org" or port not in {None, 443}:
+        raise RegistryError(
+            f"collection {collection_id!r} {field} must use the official Kiwix download host"
         )

@@ -33,10 +33,16 @@ from tangleark.library import (
     active_version,
     catalog,
     deactivate_snapshot,
+    inventory,
     move_to_trash,
     mutation_lease,
 )
-from tangleark.registry import RegistryError, load_and_validate_registry
+from tangleark.registry import (
+    RegistryError,
+    load_and_validate_registry,
+    normalize_collection_identity,
+    structured_version,
+)
 from tangleark.software_update import SoftwareUpdateControl, SoftwareUpdateError
 from tangleark.updates import UpdateCandidate, UpdateDiscoveryError, discover_updates
 
@@ -145,6 +151,7 @@ class ManagerState:
         self.audit_lock = threading.Lock()
         self.cancel_requested = threading.Event()
         self.available_updates: dict[str, UpdateCandidate] = {}
+        self.content_checked_at: str | None = None
         self._check_generation = 0
         try:
             self.auth = SettingsAuth(config.auth_path, config.token)
@@ -172,14 +179,23 @@ class ManagerState:
             self._check_generation += 1
             check_generation = self._check_generation
             self.available_updates.clear()
+            self.content_checked_at = datetime.now(UTC).isoformat()
         try:
-            candidates = discover_updates(self.config.registry_path)
+            candidates = discover_updates(
+                self.config.registry_path,
+                archive_root=self.config.archive_root,
+            )
         except UpdateDiscoveryError as error:
             raise ManagerError(str(error)) from error
-        self._audit("library_updates_checked", updates=len(candidates))
         with self.lock:
+            candidates = [
+                item
+                for item in candidates
+                if self._is_strictly_newer_install(item.collection_id, item.version)
+            ]
             if check_generation == self._check_generation:
                 self.available_updates = {item.collection_id: item for item in candidates}
+        self._audit("library_updates_checked", updates=len(candidates))
         return [asdict(item) for item in candidates]
 
     def start_fetch(
@@ -202,6 +218,7 @@ class ManagerState:
                     candidate.version != target_version or candidate.size_bytes != target_size_bytes
                 ):
                     raise ManagerError("check online again before installing this update")
+            self._require_strictly_newer_install(collection_id, target_version)
             self._audit("library_install_requested", collection_id=collection_id)
             self.cancel_requested.clear()
             previous_operation = self.operation
@@ -226,6 +243,61 @@ class ManagerState:
             daemon=True,
         )
         thread.start()
+
+    def _require_strictly_newer_install(
+        self, collection_id: str, target_version: str | None
+    ) -> None:
+        """Reject a reinstall or downgrade immediately before acquisition starts."""
+        newest = self._newest_installed_version(collection_id)
+        if newest is None:
+            return
+        requested = target_version or self._registry_collection_version(collection_id)
+        if structured_version(requested) <= structured_version(newest):
+            raise ManagerError(
+                f"requested version {requested} is not newer than installed version {newest}"
+            )
+
+    def _is_strictly_newer_install(self, collection_id: str, target_version: str | None) -> bool:
+        """Return whether a requested version advances the newest installed snapshot."""
+        newest = self._newest_installed_version(collection_id)
+        if newest is None:
+            return True
+        requested = target_version or self._registry_collection_version(collection_id)
+        return structured_version(requested) > structured_version(newest)
+
+    def _registry_collection_version(self, collection_id: str) -> str:
+        """Return one reviewed registry version, leaving unknown ids to acquisition validation."""
+        registry = load_and_validate_registry(self.config.registry_path)
+        collection = next(
+            (item for item in registry["collections"] if item["id"] == collection_id),
+            None,
+        )
+        return collection["version"] if collection is not None else "0000-01"
+
+    def _newest_installed_version(self, collection_id: str) -> str | None:
+        """Return the structurally newest verified snapshot for a registry identity."""
+        try:
+            registry = load_and_validate_registry(self.config.registry_path)
+            collection = next(
+                (item for item in registry["collections"] if item["id"] == collection_id),
+                None,
+            )
+            if collection is None:
+                return None
+            aliases = {
+                normalize_collection_identity(collection["id"]),
+                normalize_collection_identity(collection["identity"]),
+            }
+            versions = [
+                snapshot.version
+                for snapshot in inventory(self.config.archive_root)
+                if normalize_collection_identity(snapshot.collection_id) in aliases
+            ]
+        except (LibraryError, RegistryError) as error:
+            raise ManagerError(str(error)) from error
+        if not versions:
+            return None
+        return max(versions, key=structured_version)
 
     def _fetch(
         self,
@@ -604,6 +676,7 @@ def _handler(state: ManagerState) -> type[BaseHTTPRequestHandler]:
                             "transfer": state.transfer_status(),
                             "capacity": state.capacity_status(),
                             "offline_mode": state.config.offline_mode,
+                            "content_checked_at": state.content_checked_at,
                             "archive_origin": state.config.archive_origin,
                             "software_update": state.software.public_status(),
                             "release": {
@@ -1104,6 +1177,10 @@ color:var(--accent);font-size:.78rem;font-weight:850;letter-spacing:.08em;text-t
 .auth-field{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin:10px 0}
 .first-library{border-color:#3f7555;background:linear-gradient(135deg,#17211c,#142a1d)}
 .first-library .eyebrow{margin:0 0 4px}.first-library h2{margin-bottom:8px}
+.catalog-category{margin:24px 0}.catalog-category>h3{margin-bottom:4px}
+.catalog-category>.meta{margin-top:0}.library h4{font-size:1.15rem;margin:0 0 8px}
+.catalog-state{display:flex;gap:7px;flex-wrap:wrap;margin:10px 0}.disclaimer{color:#ffd7a3}
+.pill.pending{background:#4b3a24;color:#ffd7a3}.pill.offline{background:#353a38;color:#d7dfda}
 .settings-locked{background:#101612;border-color:#536159}.settings-locked>:not(.locked-callout){opacity:.46}
 .locked-callout{padding:10px 12px;border:1px solid #59675f;border-radius:8px;background:#1c2420;
 color:var(--ink);font-weight:700}.check-control{position:relative;display:inline-block}
@@ -1257,15 +1334,47 @@ function action(label,handler,className){const button=element('button',label,cla
   catch(error){operation.textContent=error.message}finally{button.disabled=false}});return button}
 function duration(hours){if(hours<1)return `${Math.max(1,Math.ceil(hours*60))} minutes`;
   return `${hours.toFixed(hours<10?1:0)} hours`}
-function renderLibraries(items,status){libraries.replaceChildren();for(const library of items){
-  const update=availableUpdates.get(library.id);
-  const card=element('article',undefined,'library');card.append(element('h3',library.name));
+function formatSize(bytes){if(bytes>=1e9)return `${(bytes/1e9).toFixed(1)} GB (${(bytes/1073741824).toFixed(1)} GiB)`;
+  return `${(bytes/1e6).toFixed(1)} MB (${(bytes/1048576).toFixed(1)} MiB)`}
+const normalizeIdentity=(value)=>value.toLowerCase().replace(/[^a-z0-9]+/g,'_').replace(/^_|_$/g,'');
+function operationFor(library,status){const current=status.operation.collection_id;if(!current)return false;
+  return [library.id,library.identity].map(normalizeIdentity).includes(normalizeIdentity(current))}
+function renderLibraries(items,status){libraries.replaceChildren();const grouped=new Map();
+  for(const library of items){const category=library.category;
+    if(!grouped.has(category.id))grouped.set(category.id,{category,items:[]});grouped.get(category.id).items.push(library)}
+  const groups=[...grouped.values()].sort((a,b)=>a.category.priority-b.category.priority);
+  for(const group of groups){const section=element('section',undefined,'catalog-category');
+    section.append(element('h3',group.category.name));section.append(element('p',group.category.description,'meta'));
+    group.items.sort((a,b)=>a.priority-b.priority);for(const library of group.items){
+  const update=availableUpdates.get(library.id),installed=library.installed||[];
+  const isRunning=status.operation.state==='running'&&operationFor(library,status);
+  const card=element('article',undefined,'library');card.append(element('h4',library.name));
   card.append(element('p',library.description,'meta'));
-  card.append(element('p',`Available ${library.version} · ${(library.size_bytes/1e9).toFixed(1)} GB · ${library.update_frequency}`,'meta'));
+  card.append(element('p',`Catalog release ${library.version} · ${formatSize(library.size_bytes)}`,'meta'));
+  card.append(element('p',`Observed update pattern: ${library.update_pattern}. Last catalog release: ${library.last_catalog_release}.`,'meta'));
+  const states=element('div',undefined,'catalog-state');let stateText='Not installed',stateClass='pill';
+  if(library.install_status==='review_pending'){stateText='Review pending';stateClass='pill pending'}
+  else if(isRunning){const phase=(status.transfer&&status.transfer.phase)||'downloading';
+    stateText=phase==='verifying'||phase==='validating'?'Verifying':phase==='promoting'?'Promoting':'Downloading'}
+  else if(library.active_version!==null)stateText='Active';
+  else if(installed.length&&(update||library.update_available))stateText='Installed · update available';
+  else if(installed.length)stateText='Installed · current';states.append(element('span',stateText,stateClass));
+  if(status.offline_mode)states.append(element('span','Offline','pill offline'));card.append(states);
   if(update)card.append(element('p',`Online update ${update.version} available`,'pill'));
   else if(library.update_available)card.append(element('p','Update available in reviewed registry','pill'));
-  card.append(element('p',`License: ${library.license.name} (${library.license.spdx})`,'license'));
-  const install=action(update?`Download ${update.version}`:(library.installed.length?'Reinstall current':'Install'),async()=>{
+  card.append(element('p',`Last update check: ${status.content_checked_at||'Not yet checked'}.`,'meta'));
+  if(library.source){const directSource=library.source.url_pattern.replace('{version}',library.version);
+    const checksum=library.source.checksum_url_pattern.replace('{version}',library.version);
+    card.append(element('p',`Direct source: ${directSource}. Checksum: ${checksum}.`,'meta'))}
+  if(library.license)card.append(element('p',`License: ${library.license.name} (${library.license.spdx})`,'license'));
+  else card.append(element('p','License/redistribution evidence: review pending.','license'));
+  if(library.attribution)card.append(element('p',`Attribution: ${library.attribution}`,'license'));
+  for(const warning of library.disclaimers||[])card.append(element('p',warning,'disclaimer'));
+  let install;if(library.install_status==='review_pending'){
+    install=element('button','Install disabled — review pending');install.type='button';install.disabled=true;
+    card.append(element('p',library.review_note,'meta'))}
+  else if(installed.length&&!update&&!library.update_available){install=element('button','Installed · current');install.type='button';install.disabled=true}
+  else install=action(update?`Download ${update.version}`:(installed.length?`Download ${library.version}`:'Install'),async()=>{
     const installSize=update?update.size_bytes:library.size_bytes;
     const size=(installSize/1e9).toFixed(1),peak=(installSize*2/1e9).toFixed(1),free=(status.capacity.free_bytes/1e9).toFixed(1);
     const fastest=installSize*8/100e6/3600,slowest=installSize*8/25e6/3600;
@@ -1275,17 +1384,17 @@ function renderLibraries(items,status){libraries.replaceChildren();for(const lib
     if(!window.confirm(message))return;const payload={collection_id:library.id};
     if(update){payload.target_version=update.version;payload.target_size_bytes=update.size_bytes}
     await api('/api/libraries/install',{method:'POST',body:JSON.stringify(payload)})});
-  install.disabled=status.offline_mode===true;card.append(install);
-  for(const snapshot of library.installed){const row=element('div',undefined,'snapshot');
-    row.append(element('span',`${snapshot.version} · ${(snapshot.size_bytes/1e9).toFixed(1)} GB`));
+  install.disabled=install.disabled||status.offline_mode===true||isRunning;card.append(install);
+  for(const snapshot of installed){const row=element('div',undefined,'snapshot');
+    row.append(element('span',`${snapshot.version} · ${formatSize(snapshot.size_bytes)}`));
     if(snapshot.active){row.append(element('span','Active','pill'));
       row.append(action('Take offline',()=>api('/api/libraries/active',
-        {method:'POST',body:JSON.stringify({collection_id:library.id,version:snapshot.version,online:false})}),'secondary'))}
+        {method:'POST',body:JSON.stringify({collection_id:snapshot.collection_id||library.id,version:snapshot.version,online:false})}),'secondary'))}
     else{row.append(action('Activate / roll back',()=>api('/api/libraries/active',
-      {method:'POST',body:JSON.stringify({collection_id:library.id,version:snapshot.version,online:true})}),'secondary'));
+      {method:'POST',body:JSON.stringify({collection_id:snapshot.collection_id||library.id,version:snapshot.version,online:true})}),'secondary'));
       row.append(action('Remove',()=>api('/api/libraries/remove',
-        {method:'POST',body:JSON.stringify({collection_id:library.id,version:snapshot.version})}),'secondary danger'))}
-    card.append(row)}libraries.append(card)}updateOnboardingFromCatalog(items)}
+        {method:'POST',body:JSON.stringify({collection_id:snapshot.collection_id||library.id,version:snapshot.version})}),'secondary danger'))}
+    card.append(row)}section.append(card)}libraries.append(section)}updateOnboardingFromCatalog(items)}
 function updateOnboardingFromCatalog(items){if(!onboardingLibrary)return;
   const library=items.find(item=>item.id===onboardingLibrary.id);if(!library)return;
   const installed=library.installed||[];onboardingLibrary.installed=installed.length>0;

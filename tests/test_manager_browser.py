@@ -98,11 +98,27 @@ def test_settings_onboarding_clears_failures_and_hides_credentials_after_success
                         document.body.dataset.installedVersionAccurate = String(
                           !firstDetails.textContent.includes('Installed library version: 2026-08')
                         );
-                        const libraryButton = document.querySelector('#libraries button');
+                        const wikipediaCard = [...document.querySelectorAll('.library')].find(
+                          card => card.querySelector('h4').textContent === 'English Wikipedia'
+                        );
+                        const libraryButton = wikipediaCard.querySelector('button');
                         document.body.dataset.libraryControlsExposed = String(
                       !document.querySelector('#protected-settings').hidden
-                      && libraryButton.textContent === 'Reinstall current'
+                      && libraryButton.textContent === 'Download 2026-08'
                     );
+                        const categoryNames = [...document.querySelectorAll('.catalog-category>h3')]
+                          .map(node => node.textContent);
+                        const pendingCard = [...document.querySelectorAll('.library')].find(
+                          card => card.querySelector('h4').textContent === 'Practical Cooking'
+                        );
+                        document.body.dataset.metadataCategories = String(
+                          categoryNames.includes('Emergency Preparedness')
+                          && categoryNames.includes('Knowledge Archival')
+                        );
+                        document.body.dataset.reviewPendingDisabled = String(
+                          pendingCard.querySelector('button').disabled
+                          && pendingCard.textContent.includes('Install disabled — review pending')
+                        );
                   }
                 );
               }
@@ -132,6 +148,8 @@ def test_settings_onboarding_clears_failures_and_hides_credentials_after_success
                     "demo_available": True,
                     "library": {
                         "id": "wikipedia_en_all_maxi",
+                        "identity": "wikipedia_en_all_maxi",
+                        "priority": 1,
                         "name": "English Wikipedia",
                         "description": "Offline encyclopedia.",
                         "version": "2026-08",
@@ -149,26 +167,69 @@ def test_settings_onboarding_clears_failures_and_hides_credentials_after_success
                             "version": "2026-08",
                             "size_bytes": 127_418_087_648,
                             "update_frequency": "monthly",
+                            "update_pattern": (
+                                "Monthly (source-dependent; observed pattern, not guaranteed)"
+                            ),
+                            "last_catalog_release": "2026-08",
+                            "install_status": "cleared",
+                            "category": {
+                                "id": "knowledge_archival",
+                                "name": "Knowledge Archival",
+                                "description": "Durable general reference.",
+                                "priority": 2,
+                            },
                             "update_available": True,
                             "license": {"name": "CC BY-SA 4.0", "spdx": "CC-BY-SA-4.0"},
                             "installed": [
                                 {
+                                    "collection_id": "wikipedia_en_all_maxi",
                                     "version": "2026-01",
                                     "size_bytes": 120_000_000_000,
                                     "active": True,
                                 }
                             ],
                             "active_version": "2026-01",
-                        }
+                        },
+                        {
+                            "id": "practical_cooking",
+                            "identity": "based.cooking_en_all",
+                            "priority": 2,
+                            "name": "Practical Cooking",
+                            "description": "Compact offline recipes.",
+                            "version": "2026-11",
+                            "size_bytes": 22_000_000,
+                            "update_frequency": "irregular",
+                            "update_pattern": (
+                                "Observed roughly quarterly/irregular; not a promised schedule"
+                            ),
+                            "last_catalog_release": "2026-11-09",
+                            "install_status": "review_pending",
+                            "review_note": "Install review pending — evidence is not yet cleared.",
+                            "category": {
+                                "id": "emergency_preparedness",
+                                "name": "Emergency Preparedness",
+                                "description": "Compact practical references.",
+                                "priority": 1,
+                            },
+                            "installed": [],
+                            "active_version": None,
+                            "update_available": False,
+                        },
                     ]
                 }
                 _send(self, 200, json.dumps(catalog).encode(), "application/json")
             elif path == "/api/status":
                 status = {
-                    "operation": {"state": "idle", "action": None, "detail": None},
+                    "operation": {
+                        "state": "idle",
+                        "action": None,
+                        "collection_id": None,
+                        "detail": None,
+                    },
                     "transfer": {},
                     "capacity": {"free_bytes": 500_000_000_000},
                     "offline_mode": False,
+                    "content_checked_at": "2026-12-12T04:00:00+00:00",
                     "software_update": {
                         "automatic": True,
                         "offline": False,
@@ -240,6 +301,8 @@ def test_settings_onboarding_clears_failures_and_hides_credentials_after_success
     assert 'data-onboarding-unlocked="true"' in completed.stdout
     assert 'data-installed-version-accurate="true"' in completed.stdout
     assert 'data-library-controls-exposed="true"' in completed.stdout
+    assert 'data-metadata-categories="true"' in completed.stdout
+    assert 'data-review-pending-disabled="true"' in completed.stdout
     assert Handler.payloads[-1] == {
         "password": "friendly settings password",
         "confirmation": "friendly settings password",

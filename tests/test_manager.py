@@ -9,6 +9,7 @@ import threading
 from dataclasses import replace
 from http.server import ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
@@ -389,7 +390,7 @@ def test_first_library_onboarding_is_public_and_strictly_bounded(
         "demo_available": True,
         "library": {
             "id": "wikipedia_en_all_maxi",
-            "name": "English Wikipedia (maxi)",
+            "name": "English Wikipedia (full, with images)",
             "description": (
                 "Complete English Wikipedia with images for offline browsing and full-text search."
             ),
@@ -409,6 +410,19 @@ def test_authenticated_catalog_is_readable(manager_server: str) -> None:
     with urlopen(request) as response:
         payload = json.load(response)
     assert payload["libraries"][0]["id"] == "wikipedia_en_all_maxi"
+    assert payload["libraries"][0]["category"]["name"] == "Knowledge Archival"
+    pending = [
+        library for library in payload["libraries"] if library["install_status"] == "review_pending"
+    ]
+    assert len(pending) == 3
+    assert all(not library["enabled"] for library in pending)
+    cooking = next(
+        library for library in payload["libraries"] if library["id"] == "practical_cooking"
+    )
+    assert cooking["enabled"] is True
+    assert cooking["source"]["url_pattern"].startswith("https://download.kiwix.org/zim/zimit/")
+    assert cooking["license"]["spdx"] == "Unlicense"
+    assert cooking["attribution"]
 
 
 def test_status_reports_local_capacity_without_sharing_controls(manager_server: str) -> None:
@@ -532,6 +546,25 @@ def test_manager_assets_use_strict_csp_and_no_html_injection_sink(manager_server
     assert "firstLibraryAction.addEventListener" in script
     assert "updateOnboardingFromCatalog(items)" in script
     assert "library.active_version||(installed[0]&&installed[0].version)" in script
+    assert "Install disabled — review pending" in script
+    assert "Observed update pattern:" in script
+    assert "Last catalog release:" in script
+    assert "Last update check:" in script
+    assert "catalog-category" in manager_module._MANAGER_CSS
+    assert "group.category.name" in script
+    assert "formatSize(library.size_bytes)" in script
+    assert "Direct source:" in script
+    assert "Checksum:" in script
+    assert "Attribution:" in script
+    assert "Reinstall current" not in script
+    assert "Installed · current" in script
+    assert "Installed · update available" in script
+    assert "Installed · current" in script
+    assert "stateText='Active'" in script
+    assert "stateText='Review pending'" in script
+    assert "stateText=phase==='verifying'||phase==='validating'?'Verifying'" in script
+    assert "states.append(element('span','Offline','pill offline'))" in script
+    assert "snapshot.collection_id||library.id" in script
     assert 'id="protected-settings" hidden' in html
     assert '</section></div>\n<section class="card settings-locked" id="software-updates"' in html
     assert 'id="software-check" class="secondary" type="button" disabled' in html
@@ -619,7 +652,7 @@ def test_fresh_settings_password_onboarding_issues_ephemeral_session(tmp_path: P
 def test_authenticated_content_check_enforces_origin_and_csrf(
     manager_server: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(manager_module, "discover_updates", lambda path: [])
+    monkeypatch.setattr(manager_module, "discover_updates", lambda path, **kwargs: [])
     headers = {
         "Authorization": f"Bearer {TOKEN}",
         "Content-Type": "application/json",
@@ -1017,7 +1050,8 @@ def test_manager_check_updates_caches_exact_candidate_and_clears_it_after_failur
         ([candidate], manager_module.UpdateDiscoveryError("catalog temporarily unavailable"))
     )
 
-    def discover(path: Path):
+    def discover(path: Path, **kwargs):
+        del path, kwargs
         response = next(responses)
         if isinstance(response, Exception):
             raise response
@@ -1034,11 +1068,15 @@ def test_manager_check_updates_caches_exact_candidate_and_clears_it_after_failur
         }
     ]
     assert state.available_updates == {"fixture": candidate}
+    first_checked_at = state.content_checked_at
+    assert first_checked_at is not None
     assert '"event": "library_updates_checked"' in state.config.audit_path.read_text()
 
     with pytest.raises(ManagerError, match="temporarily unavailable"):
         state.check_updates()
     assert state.available_updates == {}
+    assert state.content_checked_at is not None
+    assert state.content_checked_at >= first_checked_at
 
 
 def test_newer_failed_check_prevents_older_success_from_repopulating_cache(
@@ -1056,7 +1094,8 @@ def test_newer_failed_check_prevents_older_success_from_repopulating_cache(
     calls_lock = threading.Lock()
     calls = 0
 
-    def discover(path: Path):
+    def discover(path: Path, **kwargs):
+        del path, kwargs
         nonlocal calls
         with calls_lock:
             calls += 1
@@ -1119,6 +1158,89 @@ def test_manager_rejects_no_check_or_mismatched_update_identity(
     with pytest.raises(ManagerError, match="check online again"):
         state.start_fetch("fixture", target_version=version, target_size_bytes=size)
     assert state.operation.state == "idle"
+
+
+@pytest.mark.parametrize(
+    ("installed", "requested", "allowed"),
+    [
+        ("2026-11", "2026-10", False),
+        ("2026-11", "2026-11", False),
+        ("2026-11", "2026-11a", True),
+        ("2026-11a", "2026-11", False),
+        ("2026-11a", "2026-12", True),
+    ],
+)
+def test_server_install_gate_uses_structured_newest_installed_version(
+    installed: str,
+    requested: str,
+    allowed: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    state = _state(tmp_path, lambda: b"")
+    monkeypatch.setattr(
+        manager_module,
+        "inventory",
+        lambda root: [SimpleNamespace(collection_id="wikipedia_en_all_maxi", version=installed)],
+    )
+
+    if allowed:
+        state._require_strictly_newer_install("wikipedia_en_all_maxi", requested)
+    else:
+        with pytest.raises(ManagerError, match="not newer than installed"):
+            state._require_strictly_newer_install("wikipedia_en_all_maxi", requested)
+
+
+def test_start_fetch_rechecks_cached_candidate_against_installed_version(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state = _state(tmp_path, lambda: b"")
+    version = "2026-11a"
+    state.available_updates["wikipedia_en_all_maxi"] = manager_module.UpdateCandidate(
+        collection_id="wikipedia_en_all_maxi",
+        version=version,
+        size_bytes=123_456,
+        issued_at="2026-11-01",
+    )
+    monkeypatch.setattr(
+        manager_module,
+        "inventory",
+        lambda root: [SimpleNamespace(collection_id="wikipedia_en_all_maxi", version=version)],
+    )
+
+    with pytest.raises(ManagerError, match="not newer than installed"):
+        state.start_fetch(
+            "wikipedia_en_all_maxi",
+            target_version=version,
+            target_size_bytes=123_456,
+        )
+    assert state.operation.state == "idle"
+
+
+def test_check_updates_does_not_cache_or_render_same_installed_version(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state = _state(tmp_path, lambda: b"")
+    version = "2026-11a"
+    candidate = manager_module.UpdateCandidate(
+        collection_id="wikipedia_en_all_maxi",
+        version=version,
+        size_bytes=123_456,
+        issued_at="2026-11-01",
+    )
+    monkeypatch.setattr(
+        manager_module,
+        "discover_updates",
+        lambda path, **kwargs: [candidate],
+    )
+    monkeypatch.setattr(
+        manager_module,
+        "inventory",
+        lambda root: [SimpleNamespace(collection_id="wikipedia_en_all_maxi", version=version)],
+    )
+
+    assert state.check_updates() == []
+    assert state.available_updates == {}
 
 
 def test_manager_forwards_discovered_target_to_verified_acquisition(

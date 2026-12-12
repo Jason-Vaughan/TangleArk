@@ -4,9 +4,11 @@ from __future__ import annotations
 
 from io import BytesIO
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
+import tangleark.updates as updates_module
 from tangleark.registry import load_and_validate_registry
 from tangleark.updates import UpdateDiscoveryError, discover_collection_update, discover_updates
 
@@ -34,13 +36,21 @@ class _Response(BytesIO):
         self.close()
 
 
-def _feed(*, version: str = "2026-11", flavour: str = "maxi", size: int = 128_000) -> bytes:
+def _feed(
+    *,
+    version: str = "2026-11",
+    flavour: str = "maxi",
+    size: int = 128_000,
+    name: str = "wikipedia_en_all",
+    identity: str | None = None,
+) -> bytes:
+    artifact_identity = identity or f"{name}_{flavour}".rstrip("_")
     return f"""<?xml version="1.0" encoding="UTF-8"?>
 <feed xmlns="http://www.w3.org/2005/Atom" xmlns:dc="http://purl.org/dc/terms/">
-  <entry><id>urn:uuid:test</id><name>wikipedia_en_all</name><flavour>{flavour}</flavour>
+  <entry><id>urn:uuid:test</id><name>{name}</name><flavour>{flavour}</flavour>
     <dc:issued>{version}-01T00:00:00Z</dc:issued>
     <link rel="http://opds-spec.org/acquisition/open-access" type="application/x-zim"
-      href="https://lb.download.kiwix.org/zim/wikipedia/wikipedia_en_all_{flavour}_{version}.zim.meta4"
+      href="https://lb.download.kiwix.org/zim/other/{artifact_identity}_{version}.zim.meta4"
       length="{size}" />
   </entry>
 </feed>""".encode()
@@ -79,6 +89,55 @@ def test_current_catalog_version_is_not_reported_as_an_update() -> None:
     assert candidate is None
 
 
+@pytest.mark.parametrize(
+    ("installed", "offered", "expected"),
+    [
+        ("2026-11", "2026-11", None),
+        ("2026-11", "2026-10", None),
+        ("2026-11", "2026-11a", "2026-11a"),
+        ("2026-11a", "2026-12", "2026-12"),
+        ("2026-11a", "2026-11", None),
+    ],
+)
+def test_discovery_requires_structurally_newer_than_installed(
+    installed: str, offered: str, expected: str | None
+) -> None:
+    candidate = discover_collection_update(
+        _collection(),
+        current_version=installed,
+        opener=lambda request, **kwargs: _Response(_feed(version=offered), request.full_url),
+    )
+
+    assert (candidate.version if candidate else None) == expected
+
+
+def test_discover_updates_reconciles_newest_verified_installed_manifest(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    collection = _collection()
+    monkeypatch.setattr(
+        updates_module,
+        "load_and_validate_registry",
+        lambda path: {"collections": [collection]},
+    )
+    monkeypatch.setattr(
+        updates_module,
+        "inventory",
+        lambda root: [
+            SimpleNamespace(collection_id=collection["id"], version="2026-11"),
+            SimpleNamespace(collection_id=collection["identity"], version="2026-11a"),
+        ],
+    )
+
+    candidates = discover_updates(
+        tmp_path / "registry.yaml",
+        archive_root=tmp_path / "archive",
+        opener=lambda request, **kwargs: _Response(_feed(version="2026-11a"), request.full_url),
+    )
+
+    assert candidates == []
+
+
 def test_discovery_rejects_wrong_flavour_and_cross_origin_redirect() -> None:
     collection = _collection()
     with pytest.raises(UpdateDiscoveryError, match=r"exact .* archive"):
@@ -86,7 +145,7 @@ def test_discovery_rejects_wrong_flavour_and_cross_origin_redirect() -> None:
             collection,
             opener=lambda request, **kwargs: _Response(_feed(flavour="nopic"), request.full_url),
         )
-    with pytest.raises(UpdateDiscoveryError, match="redirected outside"):
+    with pytest.raises(UpdateDiscoveryError, match="origin is not reviewed"):
         discover_collection_update(
             collection,
             opener=lambda request, **kwargs: _Response(_feed(), "https://evil.example/catalog"),
@@ -102,10 +161,28 @@ def test_discovery_bounds_catalog_response_and_processes_enabled_registry() -> N
             ),
         )
 
-    candidates = discover_updates(
-        ROOT / "collections.yaml",
-        opener=lambda request, **kwargs: _Response(_feed(), request.full_url),
-    )
+    def opener(request, **kwargs):
+        del kwargs
+        query = request.full_url
+        if "name=based.cooking_en_all" in query:
+            body = _feed(
+                name="based.cooking_en_all",
+                flavour="",
+                identity="based.cooking_en_all",
+                version="2026-11",
+            )
+        elif "name=beready.campaign.gov.uk_en_all" in query:
+            body = _feed(
+                name="beready.campaign.gov.uk_en_all",
+                flavour="",
+                identity="beready.campaign.gov.uk_en_all",
+                version="2026-11a",
+            )
+        else:
+            body = _feed()
+        return _Response(body, request.full_url)
+
+    candidates = discover_updates(ROOT / "collections.yaml", opener=opener)
     assert [candidate.version for candidate in candidates] == ["2026-11"]
 
 

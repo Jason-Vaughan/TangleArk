@@ -8,14 +8,25 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, BinaryIO
 from urllib.parse import urlencode, urlsplit
-from urllib.request import Request, urlopen
+from urllib.request import Request
 from xml.etree import ElementTree
 
-from tangleark.registry import RegistryError, load_and_validate_registry
+from tangleark.library import LibraryError, inventory
+from tangleark.network import (
+    KIWIX_OPDS_ORIGINS,
+    NetworkPolicyError,
+    open_reviewed_url,
+)
+from tangleark.registry import (
+    RegistryError,
+    load_and_validate_registry,
+    normalize_collection_identity,
+    structured_version,
+)
 
 _ATOM = "{http://www.w3.org/2005/Atom}"
 _MAX_CATALOG_BYTES = 1_048_576
-_VERSION = re.compile(r"^[0-9]{4}-(?:0[1-9]|1[0-2])$")
+_VERSION = re.compile(r"^[0-9]{4}-(?:0[1-9]|1[0-2])(?:[a-z])?$")
 _FORBIDDEN_XML_MARKERS = ("<!DOCTYPE", "<!ENTITY")
 
 
@@ -36,19 +47,47 @@ class UpdateCandidate:
 def discover_updates(
     registry_path: Path,
     *,
+    archive_root: Path | None = None,
     timeout: float = 15.0,
-    opener: Callable[..., Any] = urlopen,
+    opener: Callable[..., Any] | None = None,
 ) -> list[UpdateCandidate]:
-    """Return newer enabled candidates without changing the reviewed local registry."""
+    """Return candidates strictly newer than each newest verified local snapshot."""
     try:
         registry = load_and_validate_registry(registry_path)
     except RegistryError as error:
         raise UpdateDiscoveryError(str(error)) from error
+    installed_by_identity: dict[str, list[str]] = {}
+    if archive_root is not None:
+        try:
+            for snapshot in inventory(archive_root):
+                identity = normalize_collection_identity(snapshot.collection_id)
+                installed_by_identity.setdefault(identity, []).append(snapshot.version)
+        except LibraryError as error:
+            raise UpdateDiscoveryError(str(error)) from error
     candidates: list[UpdateCandidate] = []
     for collection in registry["collections"]:
         if not collection["enabled"]:
             continue
-        candidate = discover_collection_update(collection, timeout=timeout, opener=opener)
+        identities = {
+            normalize_collection_identity(collection["id"]),
+            normalize_collection_identity(collection["identity"]),
+        }
+        installed_versions = [
+            version
+            for identity in identities
+            for version in installed_by_identity.get(identity, [])
+        ]
+        current_version = (
+            max(installed_versions, key=structured_version)
+            if installed_versions
+            else collection["version"]
+        )
+        candidate = discover_collection_update(
+            collection,
+            current_version=current_version,
+            timeout=timeout,
+            opener=opener,
+        )
         if candidate is not None:
             candidates.append(candidate)
     return candidates
@@ -57,8 +96,9 @@ def discover_updates(
 def discover_collection_update(
     collection: dict[str, Any],
     *,
+    current_version: str | None = None,
     timeout: float = 15.0,
-    opener: Callable[..., Any] = urlopen,
+    opener: Callable[..., Any] | None = None,
 ) -> UpdateCandidate | None:
     """Query one exact OPDS book name and accept only its matching flavour and filename."""
     if timeout <= 0:
@@ -72,14 +112,19 @@ def discover_collection_update(
         headers={"Accept": "application/atom+xml", "User-Agent": "TangleArk/0.1"},
     )
     try:
-        with opener(request, timeout=timeout) as response:
+        with open_reviewed_url(
+            request,
+            timeout=timeout,
+            allowed_origins=KIWIX_OPDS_ORIGINS,
+            opener=opener,
+        ) as response:
             final_url = response.geturl()
             if _origin_and_path(final_url) != _origin_and_path(endpoint):
                 raise UpdateDiscoveryError("Kiwix catalog redirected outside its pinned endpoint")
             body = _read_bounded(response)
     except UpdateDiscoveryError:
         raise
-    except OSError as error:
+    except (NetworkPolicyError, OSError) as error:
         raise UpdateDiscoveryError(f"cannot query Kiwix update catalog: {error}") from error
 
     text = _decode_xml(body)
@@ -89,7 +134,7 @@ def discover_collection_update(
         raise UpdateDiscoveryError("Kiwix update catalog returned malformed XML") from error
 
     matches: list[UpdateCandidate] = []
-    expected_filename_prefix = f"{collection['id']}_"
+    expected_filename_prefix = f"{collection['identity']}_"
     for entry in root.findall(f"{_ATOM}entry"):
         name = entry.findtext(f"{_ATOM}name")
         flavour = entry.findtext(f"{_ATOM}flavour")
@@ -126,8 +171,9 @@ def discover_collection_update(
         raise UpdateDiscoveryError(
             f"Kiwix catalog did not contain the exact {collection['id']!r} archive"
         )
-    newest = max(matches, key=lambda item: item.version)
-    return newest if newest.version > collection["version"] else None
+    newest = max(matches, key=lambda item: structured_version(item.version))
+    baseline = current_version or collection["version"]
+    return newest if structured_version(newest.version) > structured_version(baseline) else None
 
 
 def _read_bounded(response: BinaryIO) -> bytes:

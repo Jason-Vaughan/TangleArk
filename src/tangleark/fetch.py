@@ -24,7 +24,17 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
-from tangleark.registry import RegistryError, load_and_validate_registry, validate_registry
+from tangleark.network import (
+    KIWIX_ARCHIVE_ORIGINS,
+    NetworkPolicyError,
+    open_reviewed_url,
+)
+from tangleark.registry import (
+    RegistryError,
+    load_and_validate_registry,
+    structured_version,
+    validate_registry,
+)
 from tangleark.storage import StorageBudgetError, enforce_storage_budget
 
 DEFAULT_BUDGET_BYTES = 900_000_000_000
@@ -112,6 +122,7 @@ class _TransferMetadata:
     """Persist the remote identity needed to decide whether a partial file is resumable."""
 
     source_url: str
+    requested_url: str
     effective_url: str
     expected_size: int
     etag: str | None
@@ -199,13 +210,22 @@ def acquire_collection(
     """Acquire, verify, validate, and atomically promote one registry collection."""
     registry = load_and_validate_registry(registry_path)
     collection = _find_collection(registry["collections"], collection_id)
+    if collection.get("install_status", "cleared") != "cleared":
+        raise AcquisitionError(
+            collection.get("review_note", "collection install review is pending")
+        )
     if not collection["enabled"]:
         raise AcquisitionError(f"collection {collection_id!r} is disabled in the registry")
     if (target_version is None) != (target_size_bytes is None):
         raise AcquisitionError("update target version and size must be provided together")
     if target_version is not None and target_size_bytes is not None:
-        if target_version <= collection["version"]:
-            raise AcquisitionError("update target must be newer than the bundled registry version")
+        try:
+            if structured_version(target_version) <= structured_version(collection["version"]):
+                raise AcquisitionError(
+                    "update target must be newer than the bundled registry version"
+                )
+        except RegistryError as error:
+            raise AcquisitionError(f"invalid discovered update target: {error}") from error
         collection["version"] = target_version
         collection["size_bytes"] = target_size_bytes
         try:
@@ -215,7 +235,8 @@ def acquire_collection(
 
     version = collection["version"]
     expected_size = collection["size_bytes"]
-    filename = f"{collection_id}_{version}.zim"
+    artifact_identity = collection.get("identity", collection_id)
+    filename = f"{artifact_identity}_{version}.zim"
     part_path = staging_root / f"{filename}.part"
     progress = (
         _ArchiveProgress(status_path, collection_id, version, expected_size)
@@ -270,7 +291,8 @@ def _acquire_collection_locked(
     """Run one acquisition while the archive-wide mutation lock is held."""
     version = collection["version"]
     expected_size = collection["size_bytes"]
-    filename = f"{collection_id}_{version}.zim"
+    artifact_identity = collection.get("identity", collection_id)
+    filename = f"{artifact_identity}_{version}.zim"
     source_url = collection["source"]["url_pattern"].format(version=version)
     checksum_url = collection["source"]["checksum_url_pattern"].format(version=version)
 
@@ -303,10 +325,12 @@ def _acquire_collection_locked(
     except StorageBudgetError as error:
         raise AcquisitionError(str(error)) from error
 
+    checksum_provenance: dict[str, str] = {}
     expected_digest = fetch_expected_checksum(
         checksum_url,
         expected_filename=filename,
         timeout=timeout,
+        provenance=checksum_provenance,
     )
     reused_partial = part_path.is_file() and part_path.stat().st_size > 0
     if progress:
@@ -319,7 +343,7 @@ def _acquire_collection_locked(
         if progress:
             progress.update("downloading", downloaded)
 
-    download_with_resume(
+    effective_source_url = download_with_resume(
         source_url,
         part_path,
         expected_size=expected_size,
@@ -335,7 +359,7 @@ def _acquire_collection_locked(
     actual_digest = sha256_file(part_path)
     if actual_digest != expected_digest and reused_partial:
         _discard_partial(part_path, metadata_path)
-        download_with_resume(
+        effective_source_url = download_with_resume(
             source_url,
             part_path,
             expected_size=expected_size,
@@ -378,12 +402,29 @@ def _acquire_collection_locked(
     manifest = {
         "schema_version": 1,
         "collection_id": collection_id,
+        "collection_identity": artifact_identity,
         "version": version,
         "filename": filename,
         "source_url": source_url,
         "checksum_url": checksum_url,
         "sha256": actual_digest,
         "size_bytes": expected_size,
+        "artifact_binding": {
+            "filename": filename,
+            "version": version,
+            "content_length": expected_size,
+            "sha256": actual_digest,
+            "source_url": source_url,
+            "checksum_url": checksum_url,
+            "requested_source_url": source_url,
+            "effective_source_url": effective_source_url,
+            "requested_checksum_url": checksum_provenance["requested_url"],
+            "effective_checksum_url": checksum_provenance["effective_url"],
+        },
+        "source_metadata": collection["source"],
+        "license": collection.get("license"),
+        "attribution": collection.get("attribution", ""),
+        "disclaimers": collection.get("disclaimers", []),
         "zimcheck_version": zimcheck.version,
         "zimcheck": {
             "policy": _ZIMCHECK_POLICY,
@@ -436,12 +477,14 @@ def fetch_expected_checksum(
     *,
     expected_filename: str,
     timeout: float = 30.0,
+    provenance: dict[str, str] | None = None,
 ) -> str:
     """Fetch and parse a bounded sibling checksum file for *expected_filename*."""
     request = Request(checksum_url, headers={"User-Agent": "TangleArk/0.1"})
     try:
-        with urlopen(request, timeout=timeout) as response:
+        with _open_archive_request(request, source_url=checksum_url, timeout=timeout) as response:
             _reject_https_downgrade(checksum_url, response.geturl())
+            effective_url = response.geturl()
             content_length = response.headers.get("Content-Length")
             if content_length and int(content_length) > _MAX_CHECKSUM_BYTES:
                 raise AcquisitionError("checksum response is unexpectedly large")
@@ -457,6 +500,8 @@ def fetch_expected_checksum(
         text = payload.decode("utf-8")
     except UnicodeDecodeError as error:
         raise AcquisitionError("checksum response is not valid UTF-8") from error
+    if provenance is not None:
+        provenance.update(requested_url=checksum_url, effective_url=effective_url)
     return parse_checksum(text, expected_filename=expected_filename)
 
 
@@ -497,7 +542,7 @@ def download_with_resume(
     transfer_attempts: int = _DEFAULT_TRANSFER_ATTEMPTS,
     retry_base_delay: float = _DEFAULT_RETRY_BASE_DELAY_SECONDS,
     progress: Callable[[int, int], None] | None = None,
-) -> None:
+) -> str:
     """Download to *destination*, retrying only validator-bound compatible ranges."""
     if expected_size <= 0:
         raise AcquisitionError("expected download size must be positive")
@@ -508,14 +553,13 @@ def download_with_resume(
 
     for attempt in range(transfer_attempts):
         try:
-            _download_with_resume_once(
+            return _download_with_resume_once(
                 source_url,
                 destination,
                 expected_size=expected_size,
                 timeout=timeout,
                 progress=progress,
             )
-            return
         except _TransientAcquisitionError:
             if attempt == transfer_attempts - 1:
                 raise
@@ -534,7 +578,7 @@ def _download_with_resume_once(
     expected_size: int,
     timeout: float,
     progress: Callable[[int, int], None] | None,
-) -> None:
+) -> str:
     """Run one transfer attempt while preserving validated partial progress."""
     destination.parent.mkdir(parents=True, exist_ok=True)
     metadata_path = _transfer_metadata_path(destination)
@@ -545,25 +589,27 @@ def _download_with_resume_once(
         if (
             metadata is None
             or metadata.source_url != source_url
+            or metadata.requested_url != source_url
             or metadata.expected_size != expected_size
             or current_size > expected_size
         ):
             _discard_partial(destination, metadata_path)
         elif current_size == expected_size:
-            return
+            return metadata.effective_url
         elif current_size > 0 and metadata.validator:
-            if _resume_from_effective_or_source(
+            resumed_url = _resume_from_effective_or_source(
                 destination,
                 metadata,
                 timeout=timeout,
                 progress=progress,
-            ):
-                return
+            )
+            if resumed_url is not None:
+                return resumed_url
             _discard_partial(destination, metadata_path)
         elif current_size > 0:
             _discard_partial(destination, metadata_path)
 
-    _download_fresh(
+    return _download_fresh(
         source_url,
         destination,
         metadata_path=metadata_path,
@@ -878,11 +924,11 @@ def _download_fresh(
     expected_size: int,
     timeout: float,
     progress: Callable[[int, int], None] | None,
-) -> None:
+) -> str:
     """Start a fresh full-object transfer after validating response size."""
     request = Request(source_url, headers={"User-Agent": "TangleArk/0.1"})
     try:
-        with urlopen(request, timeout=timeout) as response:
+        with _open_archive_request(request, source_url=source_url, timeout=timeout) as response:
             _reject_https_downgrade(source_url, response.geturl())
             status = getattr(response, "status", response.getcode())
             if status != 200:
@@ -906,6 +952,7 @@ def _download_fresh(
                 expected_size=expected_size,
                 progress=progress,
             )
+            return response.geturl()
     except HTTPError as error:
         if error.code in {408, 429} or 500 <= error.code < 600:
             raise _TransientAcquisitionError(
@@ -927,8 +974,8 @@ def _try_resume(
     offset: int,
     timeout: float,
     progress: Callable[[int, int], None] | None,
-) -> bool:
-    """Append a compatible ranged response, returning false when a clean restart is required."""
+) -> str | None:
+    """Append a compatible range and return its effective URL, or none to restart."""
     headers = {
         "User-Agent": "TangleArk/0.1",
         "Range": f"bytes={offset}-",
@@ -936,7 +983,7 @@ def _try_resume(
     }
     request = Request(request_url, headers=headers)
     try:
-        with urlopen(request, timeout=timeout) as response:
+        with _open_archive_request(request, source_url=source_url, timeout=timeout) as response:
             _reject_https_downgrade(source_url, response.geturl())
             status = getattr(response, "status", response.getcode())
             if status != 206 or not _resume_response_matches(
@@ -944,7 +991,7 @@ def _try_resume(
                 metadata,
                 offset=offset,
             ):
-                return False
+                return None
             _stream_response(
                 response,
                 destination,
@@ -952,10 +999,10 @@ def _try_resume(
                 expected_size=metadata.expected_size,
                 progress=progress,
             )
-            return True
+            return response.geturl()
     except HTTPError as error:
         if error.code in {200, 412, 416}:
-            return False
+            return None
         if error.code in {408, 429} or 500 <= error.code < 600:
             raise _TransientAcquisitionError(
                 f"range request failed with HTTP {error.code}"
@@ -973,7 +1020,7 @@ def _resume_from_effective_or_source(
     *,
     timeout: float,
     progress: Callable[[int, int], None] | None,
-) -> bool:
+) -> str | None:
     """Resume from the recorded mirror, falling back to the registry URL if unreachable."""
     request_urls = [metadata.effective_url]
     if metadata.source_url != metadata.effective_url:
@@ -994,7 +1041,7 @@ def _resume_from_effective_or_source(
         except _TransientAcquisitionError:
             if index == len(request_urls) - 1:
                 raise
-    return False
+    return None
 
 
 def _resume_response_matches(
@@ -1068,6 +1115,7 @@ def _metadata_from_headers(
     """Build bounded resume metadata from a full response."""
     return _TransferMetadata(
         source_url=source_url,
+        requested_url=source_url,
         effective_url=effective_url,
         expected_size=expected_size,
         etag=headers.get("ETag"),
@@ -1098,6 +1146,8 @@ def _load_transfer_metadata(path: Path) -> _TransferMetadata | None:
     """Load resume metadata, returning none for missing or malformed state."""
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and "requested_url" not in data and "source_url" in data:
+            data["requested_url"] = data["source_url"]
         return _TransferMetadata(**data)
     except (OSError, TypeError, ValueError, json.JSONDecodeError):
         return None
@@ -1187,6 +1237,7 @@ def _recover_incomplete_promotion(
         _transfer_metadata_path(part_path),
         _TransferMetadata(
             source_url=source_url,
+            requested_url=source_url,
             effective_url=source_url,
             expected_size=expected_size,
             etag=None,
@@ -1222,6 +1273,20 @@ def _reject_https_downgrade(source_url: str, effective_url: str) -> None:
     """Reject a redirect that turns an HTTPS registry source into cleartext HTTP."""
     if urlsplit(source_url).scheme == "https" and urlsplit(effective_url).scheme != "https":
         raise AcquisitionError(f"refusing HTTPS downgrade redirect to {effective_url}")
+
+
+def _open_archive_request(request: Request, *, source_url: str, timeout: float) -> Any:
+    """Apply the reviewed Kiwix policy to every HTTPS archive/checksum hop."""
+    if urlsplit(source_url).scheme != "https":
+        return urlopen(request, timeout=timeout)
+    try:
+        return open_reviewed_url(
+            request,
+            timeout=timeout,
+            allowed_origins=KIWIX_ARCHIVE_ORIGINS,
+        )
+    except NetworkPolicyError as error:
+        raise AcquisitionError(str(error)) from error
 
 
 def _fsync_directory(path: Path) -> None:

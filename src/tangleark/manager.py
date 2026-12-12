@@ -1031,11 +1031,11 @@ _MANAGER_HTML = """<!doctype html>
 <button id="check-updates" class="secondary" type="button">Check for updates</button>
 <button id="cancel" class="secondary" type="button" hidden>Cancel download</button></div>
 <div id="operation" class="notice">Connect to view local status.</div>
-<div id="libraries"></div></section>
-<section class="card"><div class="section-title"><h2>Software updates</h2>
-<button id="software-check" class="secondary" type="button">Check now</button></div>
-<label class="row"><input id="software-automatic" type="checkbox"> Automatic software updates</label>
-<p id="software-status" class="notice">Connect to view software update status.</p>
+<div id="libraries"></div></section></div>
+<section class="card" id="software-updates"><div class="section-title"><h2>Software updates</h2>
+<button id="software-check" class="secondary" type="button" disabled>Check now</button></div>
+<label class="row"><input id="software-automatic" type="checkbox" disabled> Automatic software updates</label>
+<p id="software-status" class="notice">Create or enter your Settings password above to view and manage software updates.</p>
 <button id="software-install" type="button" hidden>Install authenticated update</button>
 <button id="software-rollback" class="secondary" type="button" hidden>Restore authenticated previous release</button>
 <p class="meta">Offline-update bundles in v0.1 require amd64/x86_64. Online installation
@@ -1043,7 +1043,6 @@ continues to support amd64 and arm64; authenticated arm64 offline bundles are co
 (tracked in GitHub issue #18). Offline import requires the unchanged attested payload plus its
 separately published signed-tag evidence.</p>
 </section>
-</div>
 </main>
 <footer class="creator-credit">Brought to you by <a href="https://visualworksllc.com/"
 target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer">Visual Works, LLC</a></footer>
@@ -1149,6 +1148,11 @@ function renderAuth(mode){authMode=mode;clearAuthFields();
   byId('password-row').hidden=signedIn;byId('legacy-row').hidden=signedIn||!legacy;
   byId('confirm-row').hidden=signedIn||!(setup||legacy);authSubmit.hidden=signedIn;
   protectedSettings.hidden=!signedIn;
+  softwareCheck.disabled=!signedIn;softwareAutomatic.disabled=!signedIn;
+  if(!signedIn){softwareInstall.hidden=true;softwareRollback.hidden=true;
+    softwareStatus.textContent=setup
+      ?'Create your Settings password above to view and manage software updates.'
+      :'Enter your Settings password above to view and manage software updates.'}
   if(signedIn){authStatus.textContent='Signed in to Settings for this browser session.';return}
   byId('password-label').textContent=setup||legacy?'Create Settings password':'Settings password';
   password.autocomplete=setup||legacy?'new-password':'current-password';

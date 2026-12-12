@@ -104,6 +104,13 @@ def test_settings_explains_complete_software_update_and_rollback_status() -> Non
     assert "Offline mode overrides the saved Automatic" in manager_module._MANAGER_JS
 
 
+def test_settings_shows_live_library_download_progress() -> None:
+    assert 'id="operation-progress" max="100" value="0" hidden' in manager_module._MANAGER_HTML
+    assert "operationProgress=byId('operation-progress')" in manager_module._MANAGER_JS
+    assert "operationProgress.hidden=!running||percent===null" in manager_module._MANAGER_JS
+    assert "operationProgress.value=Math.max(0,Math.min(100,percent))" in manager_module._MANAGER_JS
+
+
 def test_settings_credits_visual_works_with_a_safe_external_link() -> None:
     html = manager_module._MANAGER_HTML
 

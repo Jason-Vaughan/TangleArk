@@ -1983,6 +1983,7 @@ _MANAGER_HTML = """<!doctype html>
 <button id="check-updates" class="secondary" type="button">Check for updates</button>
 <button id="cancel" class="secondary" type="button" hidden>Cancel download</button></div>
 <div id="operation" class="notice">Connect to view local status.</div>
+<progress id="operation-progress" max="100" value="0" hidden>0%</progress>
 <div id="libraries"></div></section></div>
 <section class="card settings-locked" id="software-updates" aria-disabled="true"
 aria-describedby="software-unlock-hint"><div class="section-title"><h2>Software updates</h2>
@@ -2043,7 +2044,8 @@ button.secondary{background:transparent;color:var(--ink);border:1px solid var(--
 button:disabled{opacity:.5;cursor:not-allowed}input{background:#0a100d;color:var(--ink);border:1px solid var(--line)}
 .meta,.license,.notice{color:var(--muted)}.snapshot{border-top:1px solid var(--line);padding:12px 0}
 .snapshot span:first-child{flex:1}.pill{font-size:.78rem;padding:3px 8px;border-radius:999px;
-background:#254231;color:var(--accent)}pre{white-space:pre-wrap;color:var(--muted)}
+background:#254231;color:var(--accent)}progress{width:100%;margin:10px 0;accent-color:var(--accent)}
+pre{white-space:pre-wrap;color:var(--muted)}
 """
 
 
@@ -2120,7 +2122,7 @@ _MANAGER_JS = r"""
 const byId=(id)=>document.getElementById(id);
 const password=byId('settings-password'),confirmation=byId('settings-confirmation');
 const accessCode=byId('access-code'),authStatus=byId('auth-status'),authSubmit=byId('auth-submit');
-const libraries=byId('libraries'),operation=byId('operation');
+const libraries=byId('libraries'),operation=byId('operation'),operationProgress=byId('operation-progress');
 const cancel=byId('cancel'),checkUpdates=byId('check-updates');
 const softwareCheck=byId('software-check'),softwareAutomatic=byId('software-automatic');
 const softwareStatus=byId('software-status'),softwareInstall=byId('software-install');
@@ -2281,7 +2283,10 @@ function renderStatus(status){const running=status.operation.state==='running';
   if(typeof transfer.progress_percent==='number')text+=` — ${transfer.progress_percent}%`;
   if(!running&&status.offline_mode)text='Offline mode — online checks and installs are disabled.';
   else if(!running&&lastCheckMessage)text=lastCheckMessage;
-  operation.textContent=text;if(!running&&status.operation.operation_id===ownedOperationId)ownedOperationId=null}
+  operation.textContent=text;const percent=typeof transfer.progress_percent==='number'?transfer.progress_percent:null;
+  operationProgress.hidden=!running||percent===null;if(percent!==null){operationProgress.value=Math.max(0,Math.min(100,percent));
+    operationProgress.textContent=`${percent}%`}
+  if(!running&&status.operation.operation_id===ownedOperationId)ownedOperationId=null}
 function renderSoftware(status){const update=status.software_update;softwareAutomatic.checked=update.automatic;
   softwareAutomatic.disabled=false;softwareCheck.disabled=update.offline;
   softwareStatus.textContent=`State: ${update.state}. ${update.message} `+

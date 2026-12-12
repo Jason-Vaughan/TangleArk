@@ -86,8 +86,11 @@ def test_header_and_offline_help_keep_the_mvp_contract_local() -> None:
     assert INDEX.count('id="brand-library"') == 1
     assert 'id="library-manager-link"' in INDEX
     assert "Open Library Settings" in INDEX
-    assert 'id="installed-library-label"' in INDEX
-    assert "installedLibraryLabel.textContent = `✓ ${library.title}`" in INDEX
+    assert 'id="installed-library-label"' not in INDEX
+    assert 'id="installed-libraries-title">Installed libraries</h3>' in INDEX
+    assert "brandLibrary.textContent = library.title" in INDEX
+    assert 'id="library-operation-title">Download status</h3>' in INDEX
+    assert 'id="library-operation-progress"' in INDEX
     assert 'id="available-libraries-title">Available libraries</h3>' in INDEX
     assert 'id="library-catalog-search"' in INDEX
     assert 'id="local-install-title">Local install</h3>' in INDEX
@@ -168,7 +171,7 @@ def test_help_keyboard_focus_and_responsive_header_contracts() -> None:
     assert "first.focus()" in focus_trap
     assert 'if (event.key !== "Escape") return;' in INDEX
     assert 'helpDialog.addEventListener("close", () => helpButton.focus())' in INDEX
-    assert '"selector library library"' in INDEX
+    assert '"library library library"' in INDEX
     assert '"archive archive archive"' in INDEX
     assert '"settings help theme"' in INDEX
     assert "grid-template-columns: minmax(0, 1fr) auto auto" in INDEX
@@ -669,50 +672,44 @@ def _send(handler: BaseHTTPRequestHandler, body: bytes, content_type: str, csp: 
         "catalog_state",
         "expected_options",
         "expected_label",
-        "expected_installed_label",
+        "expected_active_library",
         "manager_available",
     ),
     [
-        ("one", 1, "Libraries", "✓ Wikipedia", True),
-        ("multiple", 2, "Libraries", "✓ Wikipedia", True),
-        ("empty", 0, "Libraries", "No library", True),
-        ("unavailable", 0, "Libraries", "Unavailable", False),
+        ("one", 1, "Libraries", "Wikipedia", True),
+        ("multiple", 2, "Libraries", "Wikipedia", True),
+        ("empty", 0, "Libraries", "No library installed", True),
+        ("unavailable", 0, "Libraries", "Library unavailable", False),
     ],
 )
 def test_library_control_persists_after_real_browser_catalog_hydration(
     catalog_state: str,
     expected_options: int,
     expected_label: str,
-    expected_installed_label: str,
+    expected_active_library: str,
     manager_available: bool,
 ) -> None:
     """Keep the installed-library control stable for one, many, and failed catalogs."""
     probe = """<script>
       setTimeout(() => {
         const menu = document.querySelector("#library-menu");
-        const installed = document.querySelector("#installed-library-menu");
         const manager = document.querySelector("#library-manager-link");
+        const active = document.querySelector("#brand-library");
         document.body.dataset.libraryMenuVisible = String(
           !menu.hidden && getComputedStyle(menu).display !== "none"
         );
         document.body.dataset.libraryLabel = document.querySelector(
           "#library-menu-label"
         ).textContent;
-        document.body.dataset.installedLabel = document.querySelector(
-          "#installed-library-label"
-        ).textContent;
+        document.body.dataset.activeLibrary = active.textContent;
         const libraryPill = document.querySelector("#library-menu-label").getBoundingClientRect();
-        const installedPill = document.querySelector(
-          "#installed-library-label"
-        ).getBoundingClientRect();
-        document.body.dataset.libraryPillsVisible = String(
+        document.body.dataset.libraryControlCompact = String(
           libraryPill.width > libraryPill.height
-          && installedPill.width > installedPill.height
           && libraryPill.height <= 60
-          && installedPill.height <= 60
-          && installedPill.width < innerWidth * 0.7
+          && getComputedStyle(document.querySelector("#library-menu-label")).whiteSpace === "nowrap"
+          && getComputedStyle(active).whiteSpace === "nowrap"
           && !menu.hidden
-          && !installed.hidden
+          && document.querySelector("#installed-library-menu") === null
         );
         document.body.dataset.libraryOptions = String(
           document.querySelectorAll('#library-picker button[role="option"]').length
@@ -798,8 +795,8 @@ def test_library_control_persists_after_real_browser_catalog_hydration(
 
     assert 'data-library-menu-visible="true"' in completed.stdout
     assert f'data-library-label="{expected_label}"' in completed.stdout
-    assert f'data-installed-label="{expected_installed_label}"' in completed.stdout
-    assert 'data-library-pills-visible="true"' in completed.stdout
+    assert f'data-active-library="{expected_active_library}"' in completed.stdout
+    assert 'data-library-control-compact="true"' in completed.stdout
     assert f'data-library-options="{expected_options}"' in completed.stdout
     assert f'data-library-manager-visible="{str(manager_available).lower()}"' in completed.stdout
 

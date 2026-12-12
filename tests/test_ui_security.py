@@ -91,6 +91,9 @@ def test_header_and_offline_help_keep_the_mvp_contract_local() -> None:
     assert "brandLibrary.textContent = library.title" in INDEX
     assert 'id="library-operation-title">Download status</h3>' in INDEX
     assert 'id="library-operation-progress"' in INDEX
+    assert 'aria-label="Library download progress"' in INDEX
+    assert '<a class="brand" href="/">' in INDEX
+    assert 'aria-label="TangleArk home"' not in INDEX
     assert 'id="available-libraries-title">Available libraries</h3>' in INDEX
     assert 'id="library-catalog-search"' in INDEX
     assert 'id="local-install-title">Local install</h3>' in INDEX
@@ -695,6 +698,7 @@ def test_library_control_persists_after_real_browser_catalog_hydration(
         const menu = document.querySelector("#library-menu");
         const manager = document.querySelector("#library-manager-link");
         const active = document.querySelector("#brand-library");
+        const brand = document.querySelector(".brand");
         document.body.dataset.libraryMenuVisible = String(
           !menu.hidden && getComputedStyle(menu).display !== "none"
         );
@@ -702,6 +706,10 @@ def test_library_control_persists_after_real_browser_catalog_hydration(
           "#library-menu-label"
         ).textContent;
         document.body.dataset.activeLibrary = active.textContent;
+        document.body.dataset.brandAccessible = String(
+          brand.getAttribute("aria-label") === null
+          && brand.textContent.includes(active.textContent)
+        );
         const libraryPill = document.querySelector("#library-menu-label").getBoundingClientRect();
         document.body.dataset.libraryControlCompact = String(
           libraryPill.width > libraryPill.height
@@ -796,6 +804,7 @@ def test_library_control_persists_after_real_browser_catalog_hydration(
     assert 'data-library-menu-visible="true"' in completed.stdout
     assert f'data-library-label="{expected_label}"' in completed.stdout
     assert f'data-active-library="{expected_active_library}"' in completed.stdout
+    assert 'data-brand-accessible="true"' in completed.stdout
     assert 'data-library-control-compact="true"' in completed.stdout
     assert f'data-library-options="{expected_options}"' in completed.stdout
     assert f'data-library-manager-visible="{str(manager_available).lower()}"' in completed.stdout
@@ -944,6 +953,9 @@ def test_unified_libraries_drawer_switches_searches_unlocks_and_gates_actions() 
             document.body.dataset.drawerProgressValue = document.querySelector(
               "#library-operation-progress"
             ).value;
+            document.body.dataset.drawerProgressName = document.querySelector(
+              "#library-operation-progress"
+            ).getAttribute("aria-label");
             document.body.dataset.drawerCancel = String(Array.from(
               document.querySelectorAll('[data-library-id="practical_cooking"] button')
             ).some((button) => button.textContent === "Cancel"));
@@ -1160,6 +1172,7 @@ def test_unified_libraries_drawer_switches_searches_unlocks_and_gates_actions() 
     assert 'data-drawer-local-import="true"' in completed.stdout
     assert 'data-drawer-progress="true"' in completed.stdout
     assert 'data-drawer-progress-value="42"' in completed.stdout
+    assert 'data-drawer-progress-name="Library download progress"' in completed.stdout
     assert 'data-drawer-cancel="true"' in completed.stdout
     assert 'data-drawer-update="Update available"' in completed.stdout
     assert 'data-drawer-remove="true"' in completed.stdout

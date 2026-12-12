@@ -106,6 +106,11 @@ def test_settings_explains_complete_software_update_and_rollback_status() -> Non
 
 def test_settings_shows_live_library_download_progress() -> None:
     assert 'id="operation-progress" max="100" value="0" hidden' in manager_module._MANAGER_HTML
+    assert 'aria-label="Library download progress"' in manager_module._MANAGER_HTML
+    assert (
+        'id="operation" class="notice" role="status" aria-live="polite"'
+        in manager_module._MANAGER_HTML
+    )
     assert "operationProgress=byId('operation-progress')" in manager_module._MANAGER_JS
     assert "operationProgress.hidden=!running||percent===null" in manager_module._MANAGER_JS
     assert "operationProgress.value=Math.max(0,Math.min(100,percent))" in manager_module._MANAGER_JS

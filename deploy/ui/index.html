@@ -1126,7 +1126,7 @@
   <body>
     <main class="page">
       <nav class="topbar" aria-label="Primary navigation">
-        <a class="brand" href="/" aria-label="TangleArk home">
+        <a class="brand" href="/">
           <span class="brand-mark">TangleArk</span>
           <span class="brand-version" id="brand-version" hidden></span>
           <span class="brand-library" id="brand-library" hidden>Wikipedia</span>
@@ -1154,7 +1154,8 @@
                 <h3 id="library-operation-title">Download status</h3>
                 <p class="library-section-intro" id="library-operation-detail" role="status"
                    aria-live="polite">No library download is active.</p>
-                <progress id="library-operation-progress" max="100" value="0" hidden>0%</progress>
+                <progress id="library-operation-progress" max="100" value="0" hidden
+                          aria-label="Library download progress">0%</progress>
               </section>
               <section class="library-section" aria-labelledby="available-libraries-title">
                 <h3 id="available-libraries-title">Available libraries</h3>

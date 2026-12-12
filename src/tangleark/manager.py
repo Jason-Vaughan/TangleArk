@@ -1982,8 +1982,9 @@ _MANAGER_HTML = """<!doctype html>
 <section class="card"><div class="section-title"><h2>Libraries</h2>
 <button id="check-updates" class="secondary" type="button">Check for updates</button>
 <button id="cancel" class="secondary" type="button" hidden>Cancel download</button></div>
-<div id="operation" class="notice">Connect to view local status.</div>
-<progress id="operation-progress" max="100" value="0" hidden>0%</progress>
+<div id="operation" class="notice" role="status" aria-live="polite">Connect to view local status.</div>
+<progress id="operation-progress" max="100" value="0" hidden
+aria-label="Library download progress">0%</progress>
 <div id="libraries"></div></section></div>
 <section class="card settings-locked" id="software-updates" aria-disabled="true"
 aria-describedby="software-unlock-hint"><div class="section-title"><h2>Software updates</h2>

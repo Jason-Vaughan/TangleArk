@@ -1032,8 +1032,14 @@ _MANAGER_HTML = """<!doctype html>
 <button id="cancel" class="secondary" type="button" hidden>Cancel download</button></div>
 <div id="operation" class="notice">Connect to view local status.</div>
 <div id="libraries"></div></section></div>
-<section class="card" id="software-updates"><div class="section-title"><h2>Software updates</h2>
-<button id="software-check" class="secondary" type="button" disabled>Check now</button></div>
+<section class="card settings-locked" id="software-updates" aria-disabled="true"
+aria-describedby="software-unlock-hint"><div class="section-title"><h2>Software updates</h2>
+<span class="check-control" id="software-check-control" tabindex="0"
+data-locked-message="Create or enter your Settings password to unlock Check now.">
+<button id="software-check" class="secondary" type="button" disabled
+title="Create or enter your Settings password to unlock Check now."
+aria-describedby="software-unlock-hint">Check now</button></span></div>
+<p class="locked-callout" id="software-unlock-hint">🔒 Create or enter your Settings password above to unlock Software Updates and Check now.</p>
 <label class="row"><input id="software-automatic" type="checkbox" checked disabled> Automatic software updates (On by default)</label>
 <p id="software-status" class="notice">Automatic updates are On by default. Create or enter your Settings password above to confirm live status or use Check now.</p>
 <button id="software-install" type="button" hidden>Install authenticated update</button>
@@ -1066,6 +1072,13 @@ color:var(--accent);font-size:.78rem;font-weight:850;letter-spacing:.08em;text-t
 .creator-credit{margin:32px 0 8px;color:var(--muted);font-size:.82rem;text-align:center}
 .creator-credit a{color:var(--accent);font-weight:700}
 .auth-field{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin:10px 0}
+.settings-locked{background:#101612;border-color:#536159}.settings-locked>:not(.locked-callout){opacity:.46}
+.locked-callout{padding:10px 12px;border:1px solid #59675f;border-radius:8px;background:#1c2420;
+color:var(--ink);font-weight:700}.check-control{position:relative;display:inline-block}
+.settings-locked .check-control:hover::after,.settings-locked .check-control:focus-visible::after{
+position:absolute;z-index:20;right:0;bottom:calc(100% + 8px);width:max-content;max-width:min(320px,80vw);
+padding:8px 10px;border:1px solid var(--line);border-radius:8px;background:#050806;color:var(--ink);
+content:attr(data-locked-message);font-size:.82rem;font-weight:650;line-height:1.3;opacity:1}
 label{color:var(--muted)}button,input{font:inherit;padding:10px 12px;border-radius:8px}
 button{background:var(--accent);color:#07110b;border:0;font-weight:750;cursor:pointer}
 button.secondary{background:transparent;color:var(--ink);border:1px solid var(--line)}button.danger{color:var(--danger)}
@@ -1135,6 +1148,8 @@ const cancel=byId('cancel'),checkUpdates=byId('check-updates');
 const softwareCheck=byId('software-check'),softwareAutomatic=byId('software-automatic');
 const softwareStatus=byId('software-status'),softwareInstall=byId('software-install');
 const softwareRollback=byId('software-rollback');
+const softwareSection=byId('software-updates'),softwareUnlock=byId('software-unlock-hint');
+const softwareCheckControl=byId('software-check-control');
 const protectedSettings=byId('protected-settings');
 let availableUpdates=new Map(),lastCheckMessage='',offlineMode=false,authMode='password';
 let sessionBearer='',sessionCsrf='';
@@ -1148,8 +1163,14 @@ function renderAuth(mode){authMode=mode;clearAuthFields();
   byId('password-row').hidden=signedIn;byId('legacy-row').hidden=signedIn||!legacy;
   byId('confirm-row').hidden=signedIn||!(setup||legacy);authSubmit.hidden=signedIn;
   protectedSettings.hidden=!signedIn;
+  softwareSection.classList.toggle('settings-locked',!signedIn);
+  softwareSection.setAttribute('aria-disabled',String(!signedIn));softwareUnlock.hidden=signedIn;
+  if(signedIn)softwareCheckControl.removeAttribute('tabindex');else softwareCheckControl.tabIndex=0;
   softwareCheck.disabled=!signedIn;softwareAutomatic.disabled=!signedIn;
   if(!signedIn){softwareInstall.hidden=true;softwareRollback.hidden=true;
+    softwareUnlock.textContent=setup
+      ?'🔒 Create your Settings password above to unlock Software Updates and Check now.'
+      :'🔒 Enter your Settings password above to unlock Software Updates and Check now.';
     softwareStatus.textContent=setup
       ?'Automatic updates are On by default. Create your Settings password above to confirm live status or use Check now.'
       :'Automatic updates are On by default. Enter your Settings password above to confirm live status or use Check now.'}

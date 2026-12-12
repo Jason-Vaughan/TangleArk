@@ -939,8 +939,11 @@ def test_unified_libraries_drawer_switches_searches_unlocks_and_gates_actions() 
               !document.querySelector("#local-install-form").hidden
             );
             document.body.dataset.drawerProgress = String(Boolean(
-              document.querySelector('[data-library-id="practical_cooking"] progress')
+              !document.querySelector("#library-operation-progress").hidden
             ));
+            document.body.dataset.drawerProgressValue = document.querySelector(
+              "#library-operation-progress"
+            ).value;
             document.body.dataset.drawerCancel = String(Array.from(
               document.querySelectorAll('[data-library-id="practical_cooking"] button')
             ).some((button) => button.textContent === "Cancel"));
@@ -1058,6 +1061,15 @@ def test_unified_libraries_drawer_switches_searches_unlocks_and_gates_actions() 
                             },
                         },
                         "operation": payload_operation,
+                        "transfer": {
+                            "schema": 1,
+                            "state": "downloading"
+                            if payload_operation["state"] == "running"
+                            else "ready",
+                            "progress_percent": 42
+                            if payload_operation["state"] == "running"
+                            else 100,
+                        },
                         "capacity": {
                             "free_bytes": 400_000_000_000,
                             "total_bytes": 800_000_000_000,
@@ -1102,8 +1114,8 @@ def test_unified_libraries_drawer_switches_searches_unlocks_and_gates_actions() 
                     collection_id=payload["collection_id"],
                     version=payload["target_version"],
                     phase="receiving",
-                    expected_bytes=23_023_253,
-                    received_bytes=11_511_626,
+                    expected_bytes=None,
+                    received_bytes=0,
                     detail="Receiving reviewed library.",
                 )
                 self._json({"operation": operation}, status=202)
@@ -1147,6 +1159,7 @@ def test_unified_libraries_drawer_switches_searches_unlocks_and_gates_actions() 
     assert 'data-drawer-password-cleared="true"' in completed.stdout
     assert 'data-drawer-local-import="true"' in completed.stdout
     assert 'data-drawer-progress="true"' in completed.stdout
+    assert 'data-drawer-progress-value="42"' in completed.stdout
     assert 'data-drawer-cancel="true"' in completed.stdout
     assert 'data-drawer-update="Update available"' in completed.stdout
     assert 'data-drawer-remove="true"' in completed.stdout

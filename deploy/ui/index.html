@@ -1969,6 +1969,7 @@
           const actions = capabilities?.library_actions;
           const localImport = capabilities?.local_library_import;
           const operation = value?.operation;
+          const transfer = value?.transfer == null ? null : updateStatus(value.transfer);
           const capacity = value?.capacity;
           const actionNames = ["install", "update", "remove", "activate", "cancel"];
           const operationStates = ["idle", "running", "succeeded", "failed", "cancelled"];
@@ -1997,6 +1998,7 @@
             || typeof operation.retryable !== "boolean"
             || !capacity || !Number.isSafeInteger(capacity.free_bytes) || capacity.free_bytes < 0
             || !Number.isSafeInteger(capacity.total_bytes) || capacity.total_bytes < 0
+            || (value?.transfer != null && !transfer)
           ) return null;
           const validImport = localImport?.contract_version === 1
             && typeof localImport.enabled === "boolean"
@@ -2027,6 +2029,7 @@
               error_code: operation.error_code,
               retryable: operation.retryable
             },
+            transfer,
             capacity: {
               free_bytes: capacity.free_bytes,
               total_bytes: capacity.total_bytes,
@@ -2246,10 +2249,13 @@
               actions.className = "library-card-actions";
               if (operationMatches(library)) {
                 const operation = authenticatedStatus.operation;
-                if (operation.expected_bytes) {
+                const progressPercent = authenticatedStatus.transfer?.progress_percent;
+                if (operation.expected_bytes || progressPercent !== null && progressPercent !== undefined) {
                   const progress = document.createElement("progress");
-                  progress.max = operation.expected_bytes;
-                  progress.value = Math.min(operation.received_bytes, operation.expected_bytes);
+                  progress.max = operation.expected_bytes || 100;
+                  progress.value = operation.expected_bytes
+                    ? Math.min(operation.received_bytes, operation.expected_bytes)
+                    : progressPercent;
                   progress.setAttribute("aria-label", `${library.name} progress`);
                   card.append(progress);
                 }
@@ -2475,7 +2481,7 @@
             if (!statusPayload || !catalogPayload) throw new Error("Library Settings returned an unsupported contract.");
             authenticatedStatus = statusPayload;
             authenticatedCatalog = catalogPayload;
-            renderLibraryOperation(statusPayload.operation);
+            renderLibraryOperation(statusPayload.operation, statusPayload.transfer);
             renderCatalog();
             renderLocalInstall();
             const operation = statusPayload.operation;
@@ -2517,7 +2523,7 @@
           }
         }
 
-        function renderLibraryOperation(operation) {
+        function renderLibraryOperation(operation, transfer = null) {
           const visibleStates = new Set(["running", "failed", "cancelled", "succeeded"]);
           if (!operation || !visibleStates.has(operation.state)) {
             libraryOperation.hidden = true;
@@ -2526,10 +2532,10 @@
             return;
           }
           libraryOperation.hidden = false;
-          const label = operation.phase || operation.action || "Library operation";
-          const percent = operation.expected_bytes
+          const label = operation.phase || transfer?.state || operation.action || "Library operation";
+          const percent = transfer?.progress_percent ?? (operation.expected_bytes
             ? Math.min(100, Math.round(operation.received_bytes / operation.expected_bytes * 100))
-            : null;
+            : null);
           libraryOperationDetail.textContent = [
             `${label}: ${operation.state}`,
             percent === null ? null : `${percent}%`,

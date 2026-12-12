@@ -2126,6 +2126,14 @@
           return operation?.state === "running" && operation.collection_id === library.id;
         }
 
+        function ownsLocalImport(operation) {
+          return operation?.action === "import"
+            && validOperationId(localUploadOperationId)
+            && operation.operation_id === localUploadOperationId
+            && validOperationId(localUploadRequestId)
+            && operation.request_id === localUploadRequestId;
+        }
+
         async function performLibraryAction(library, action, snapshot = null) {
           if (!settingsCsrf) {
             pendingLibraryAction = { library, action, snapshot };
@@ -2156,6 +2164,14 @@
               || !validOperationId(operation.operation_id)
             ) {
               libraryCatalogStatus.textContent = "The manager did not provide a cancellable operation receipt.";
+              return;
+            }
+            if (operation.action === "import") {
+              if (!ownsLocalImport(operation)) {
+                libraryCatalogStatus.textContent = "This tab does not own that local import receipt.";
+                return;
+              }
+              await cancelLocalUpload();
               return;
             }
             path = "/libraries/cancel";
@@ -2252,7 +2268,13 @@
                   card.append(progress);
                 }
                 if (operation.cancellable && actionGate("cancel")) {
-                  actions.append(actionButton("Cancel", () => performLibraryAction(library, "cancel")));
+                  if (operation.action === "import") {
+                    if (ownsLocalImport(operation)) {
+                      actions.append(actionButton("Cancel", cancelLocalUpload));
+                    }
+                  } else {
+                    actions.append(actionButton("Cancel", () => performLibraryAction(library, "cancel")));
+                  }
                 }
               } else if (authenticatedStatus?.operation.state === "running") {
                 // The manager serializes mutations; do not offer a second action while one runs.
@@ -2381,7 +2403,12 @@
               localInstallCancel.disabled = false;
               return operation.operation_id;
             }
-            if (matchingImport) continue;
+            if (matchingImport) {
+              authenticatedStatus = status;
+              renderCatalog();
+              await wait(250);
+              continue;
+            }
             await wait(250);
           }
           return null;

@@ -575,6 +575,8 @@ def test_library_projection_and_actions_follow_the_capability_contract() -> None
     assert "pollOperationToTerminal(operationId)" in INDEX
     assert "operation.cancellable === true" in INDEX
     assert "if (error.status !== 409) throw error;" in INDEX
+    assert "operation.request_id === localUploadRequestId" in _function_source("ownsLocalImport")
+    assert "await cancelLocalUpload();" in _function_source("performLibraryAction")
     assert "No library was activated" not in INDEX
     assert "clearLibraryAuthSecrets();" in INDEX
     assert "snapshot.removable" in INDEX
@@ -1269,6 +1271,26 @@ def test_local_import_cancel_binds_receipt_and_polls_authoritative_terminal_stat
             cancelWhenReceipted();
           });
           setTimeout(() => {
+            const catalogState = document.querySelector(
+              '.library-card[data-library-id="practical_cooking"] .library-state'
+            );
+            document.body.dataset.competitorRendered = String(
+              catalogState?.textContent === "receiving"
+            );
+            const catalogCancelButtons = [
+              ...document.querySelectorAll(".library-card .library-card-actions button")
+            ];
+            document.body.dataset.anyCancelControl = String(
+              [cancel, ...catalogCancelButtons].some((button) =>
+                !button.hidden && !button.disabled && button.textContent.trim() === "Cancel"
+              )
+            );
+            document.body.dataset.localCancelControl = String(!cancel.hidden && !cancel.disabled);
+            document.body.dataset.catalogCancelControls = String(
+              catalogCancelButtons.filter((button) =>
+                !button.hidden && !button.disabled && button.textContent.trim() === "Cancel"
+              ).length
+            );
             document.body.dataset.cancelSettled = "true";
           }, 2600);
         }, 700);
@@ -1529,6 +1551,13 @@ def test_local_import_cancel_binds_receipt_and_polls_authoritative_terminal_stat
     assert import_request["request_id"] == owned_request_id
     if scenario == "competitor":
         assert 'data-cancel-receipt-ready="true"' not in completed.stdout
+        assert 'data-competitor-rendered="true"' in completed.stdout
+        assert 'data-local-cancel-control="false"' in completed.stdout
+        catalog_marker = completed.stdout.index("data-catalog-cancel-controls")
+        assert 'data-catalog-cancel-controls="0"' in completed.stdout, completed.stdout[
+            catalog_marker : catalog_marker + 80
+        ]
+        assert 'data-any-cancel-control="false"' in completed.stdout
         assert not any("payload" in request for request in requests)
         assert operation["operation_id"] == "c" * 43
         assert operation["request_id"] == "x" * 43

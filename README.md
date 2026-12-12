@@ -333,7 +333,7 @@ or sudo access merely for convenience. Operator-run setup and tagged upgrades ha
 deployment commands require their own explicit privilege policy.
 
 The archive browser does not guess a manager address. Remote readiness requires one external
-MagicDNS HTTPS origin with the reader at `/` and Settings at `/settings/`.
+remote HTTPS origin with the reader at `/` and Settings at `/settings/`.
 `TANGLEARK_BROWSER_MANAGER_URL` must name that exact credential-free `/settings/` URL, and
 `TANGLEARK_MANAGER_ORIGIN` must name its origin for Host/Origin/CSRF checks. A localhost URL is never
 published to remote clients. Missing, mismatched, or invalid remote values fail setup readiness

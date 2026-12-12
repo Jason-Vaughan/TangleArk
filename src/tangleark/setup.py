@@ -840,7 +840,7 @@ def _ensure_deployment_authorities(env_path: Path) -> dict[str, str]:
             or parsed.hostname.lower().rstrip(".") != hostname
         ):
             raise SetupError(
-                "remote readiness requires reader and /settings/ on the same MagicDNS HTTPS host"
+                "remote readiness requires reader and /settings/ on the same remote HTTPS host"
             )
     if changed:
         atomic_write(

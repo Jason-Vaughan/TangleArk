@@ -1194,11 +1194,11 @@ async function api(path,options={}){options.headers=headers();const response=awa
   const body=await response.json();if(!response.ok)throw Error(body.error||response.status);return body}
 function clearAuthFields(){password.value='';confirmation.value='';accessCode.value=''}
 function renderOnboarding(){if(!onboardingLibrary)return;
-  const size=(onboardingLibrary.size_bytes/1e9).toFixed(1);
+  const size=(onboardingLibrary.size_bytes/1e9).toFixed(1),peak=(onboardingLibrary.size_bytes*2/1e9).toFixed(1);
   if(onboardingLibrary.installed){firstLibrarySummary.textContent=`${onboardingLibrary.name} is already installed${onboardingLibrary.active?' and ready to browse.':'.'}`;
     firstLibraryDetails.textContent=`Installed library version: ${onboardingLibrary.installed_version}. The built-in demo remains available for testing.`}
   else{firstLibrarySummary.textContent=`The built-in demo is ready. ${onboardingLibrary.name} is available as your first offline library.`;
-    firstLibraryDetails.textContent=`Available version: ${onboardingLibrary.version}. Download size: ${size} GB. The large library is optional and is not bundled with TangleArk.`}
+    firstLibraryDetails.textContent=`Available version: ${onboardingLibrary.version}. Download size: ${size} GB. Plan for about ${peak} GB free during installation while TangleArk verifies and promotes the download. The large library is optional and is not bundled with TangleArk.`}
   firstLibraryAction.disabled=false;
   firstLibraryAction.textContent=authMode==='signed-in'?'View library options':authMode==='setup'?'Create password to install':'Sign in to install'}
 function renderAuth(mode){authMode=mode;clearAuthFields();
@@ -1267,9 +1267,9 @@ function renderLibraries(items,status){libraries.replaceChildren();for(const lib
   card.append(element('p',`License: ${library.license.name} (${library.license.spdx})`,'license'));
   const install=action(update?`Download ${update.version}`:(library.installed.length?'Reinstall current':'Install'),async()=>{
     const installSize=update?update.size_bytes:library.size_bytes;
-    const size=(installSize/1e9).toFixed(1),free=(status.capacity.free_bytes/1e9).toFixed(1);
+    const size=(installSize/1e9).toFixed(1),peak=(installSize*2/1e9).toFixed(1),free=(status.capacity.free_bytes/1e9).toFixed(1);
     const fastest=installSize*8/100e6/3600,slowest=installSize*8/25e6/3600;
-    const message=`Download ${size} GB of ${library.name}. ${free} GB is currently free. `+
+    const message=`Download ${size} GB of ${library.name}. Plan for about ${peak} GB free at peak; ${free} GB is currently free. `+
       `Transfer alone is roughly ${duration(slowest)} at 25 Mbps or ${duration(fastest)} at 100 Mbps; `+
       `verification takes additional time. License: ${library.license.spdx}. Continue?`;
     if(!window.confirm(message))return;const payload={collection_id:library.id};

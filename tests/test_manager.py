@@ -525,6 +525,8 @@ def test_manager_assets_use_strict_csp_and_no_html_injection_sink(manager_server
     assert "/api/onboarding" in script
     assert "The built-in demo is ready." in script
     assert "available as your first offline library" in script
+    assert "Plan for about ${peak} GB free during installation" in script
+    assert "Plan for about ${peak} GB free at peak" in script
     assert "is not bundled with TangleArk" in script
     assert "Create password to install" in script
     assert "firstLibraryAction.addEventListener" in script

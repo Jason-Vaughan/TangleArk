@@ -75,15 +75,22 @@ def test_reader_is_an_opaque_hostile_content_boundary() -> None:
 
 def test_header_and_offline_help_keep_the_mvp_contract_local() -> None:
     """Keep Help offline and expose only validated local status metadata."""
-    assert '<span class="brand-library" id="brand-library">Wikipedia</span>' in INDEX
+    assert '<span class="brand-library" id="brand-library" hidden>Wikipedia</span>' in INDEX
     assert 'class="brand-version" id="brand-version" hidden' in INDEX
     assert 'id="about-version">Unavailable</strong>' in INDEX
     assert "Offline · ${library.title} · ${snapshot}" in INDEX
-    assert 'id="library-menu-label">Library: Wikipedia</summary>' in INDEX
+    assert 'id="library-menu-label" aria-controls="library-drawer"' in INDEX
+    assert ">Libraries</summary>" in INDEX
     assert "libraryMenu.hidden = libraries.length < 2" not in INDEX
-    assert "libraryMenuLabel.textContent = `Library: ${library.title}`" in INDEX
+    assert 'libraryMenuLabel.textContent = "Libraries"' in INDEX
+    assert INDEX.count('id="brand-library"') == 1
     assert 'id="library-manager-link"' in INDEX
-    assert "Browse and manage libraries" in INDEX
+    assert "Open Library Settings" in INDEX
+    assert 'id="installed-libraries-title">Installed</h3>' in INDEX
+    assert 'id="available-libraries-title">Available libraries</h3>' in INDEX
+    assert 'id="library-catalog-search"' in INDEX
+    assert 'id="local-install-title">Local install</h3>' in INDEX
+    assert "Local install is unavailable until Settings advertises secure import support." in INDEX
     assert "const realLibraries = libraries.filter" in INDEX
     assert 'aria-haspopup="dialog"' in INDEX
     assert 'aria-controls="help-dialog"' in INDEX
@@ -93,12 +100,13 @@ def test_header_and_offline_help_keep_the_mvp_contract_local() -> None:
     assert "Coming soon" in INDEX
     assert "These are planned capabilities, not controls or features in this release." in INDEX
     for future_capability in (
-        "Downloadable libraries",
         "Maps and ARK mode",
         "Authenticated arm64 offline-update bundles",
         "GitHub issue #18",
     ):
         assert future_capability in INDEX
+    assert "The Libraries drawer switches installed content" in INDEX
+    assert "Downloadable libraries:</strong>" not in INDEX
     assert 'aria-label="Coming soon Help sections"' not in INDEX
     assert '<a href="#help-software-updates">Software updates</a>' in INDEX
     assert '<a href="#help-about">About TangleArk</a>' in INDEX
@@ -159,10 +167,13 @@ def test_help_keyboard_focus_and_responsive_header_contracts() -> None:
     assert "first.focus()" in focus_trap
     assert 'if (event.key !== "Escape") return;' in INDEX
     assert 'helpDialog.addEventListener("close", () => helpButton.focus())' in INDEX
-    assert '"library help theme"' in INDEX
-    assert '"archive archive archive"' in INDEX
-    assert '"settings settings settings"' in INDEX
+    assert '"library archive archive"' in INDEX
+    assert '"settings help theme"' in INDEX
     assert "grid-template-columns: minmax(0, 1fr) auto auto" in INDEX
+    assert 'libraryMenuLabel.setAttribute("aria-expanded", String(libraryMenu.open))' in INDEX
+    assert 'event.key === "Escape"' in INDEX
+    assert 'event.key !== "Tab"' in INDEX
+    assert "libraryMenuLabel.focus()" in INDEX
 
 
 def test_automatic_software_update_help_is_truthful_and_has_no_fake_controls() -> None:
@@ -458,7 +469,7 @@ def test_public_status_parsers_accept_only_the_locked_shapes() -> None:
         "expected_bytes",
         "schema_version",
     ):
-        assert private_name not in INDEX
+        assert private_name not in _function_source("managerStatus")
 
 
 def test_settings_url_accepts_only_https_settings_path_or_loopback_http_root() -> None:
@@ -497,6 +508,64 @@ def test_settings_url_accepts_only_https_settings_path_or_loopback_http_root() -
       console.log(JSON.stringify(vectors.map(canonicalSettingsURL)));
     """
     assert _run_node(source) == [vectors[0], None, *vectors[2:5]] + [None] * (len(vectors) - 5)
+
+
+def test_library_projection_and_actions_follow_the_capability_contract() -> None:
+    """Accept only the bounded public schema and keep credentials out of reader JavaScript."""
+    valid = {
+        "schema": 1,
+        "generated_at": "2026-12-12T20:00:00Z",
+        "settings": {"available": True, "url": "/settings/"},
+        "capabilities": {
+            "catalog": True,
+            "install": True,
+            "update": True,
+            "remove": True,
+            "activate": True,
+            "cancel": True,
+            "local_library_import": {"contract_version": 1, "enabled": True},
+        },
+        "libraries": [
+            {
+                "id": "practical_cooking",
+                "identity": "based.cooking_en_all",
+                "version": "2026-11",
+                "name": "Practical Cooking",
+                "description": "Compact recipes.",
+                "size_bytes": 23_023_253,
+                "category": {"id": "preparedness", "name": "Preparedness"},
+                "update_frequency": "irregular",
+                "license": "Unlicense",
+                "attribution": "Based Cooking contributors",
+            }
+        ],
+    }
+    wrong_schema = {**valid, "schema": 2}
+    foreign_settings = {**valid, "settings": {"available": True, "url": "https://evil.test/"}}
+    oversized = {**valid, "libraries": valid["libraries"] * 1001}
+    source = f"""
+      const maxCatalogEntries = 1000;
+      {_function_source("boundedText")}
+      {_function_source("libraryProjection")}
+      const vectors = {json.dumps([valid, wrong_schema, foreign_settings, oversized])};
+      console.log(JSON.stringify(vectors.map(libraryProjection)));
+    """
+    parsed = _run_node(source)
+    assert parsed[0]["capabilities"]["local_library_import"] is True
+    assert parsed[0]["libraries"][0]["name"] == "Practical Cooking"
+    assert parsed[1:] == [None, None, None]
+
+    assert 'fetch("/status/libraries.json"' in INDEX
+    assert 'credentials: "same-origin"' in INDEX
+    assert '"X-TangleArk-CSRF": settingsCsrf' in INDEX
+    assert '"X-TangleArk-Collection-Id": library.id' in INDEX
+    assert '"Content-Type": "application/octet-stream"' in INDEX
+    assert "Authorization" not in _function_source("settingsRequest")
+    assert "Bearer" not in _function_source("settingsRequest")
+    assert "innerHTML" not in INDEX
+    assert 'operation.state === "succeeded"' in INDEX
+    assert "snapshot.removable" in INDEX
+    assert "window.confirm" in INDEX
 
 
 def test_catalog_and_search_xml_have_byte_and_entry_limits() -> None:
@@ -554,9 +623,10 @@ def _send(handler: BaseHTTPRequestHandler, body: bytes, content_type: str, csp: 
 @pytest.mark.parametrize(
     ("catalog_state", "expected_options", "expected_label", "manager_available"),
     [
-        ("one", 1, "Library: Wikipedia", True),
-        ("multiple", 2, "Library: Wikipedia", True),
-        ("unavailable", 0, "Libraries unavailable", False),
+        ("one", 1, "Libraries", True),
+        ("multiple", 2, "Libraries", True),
+        ("empty", 0, "Libraries", True),
+        ("unavailable", 0, "Libraries", False),
     ],
 )
 def test_library_control_persists_after_real_browser_catalog_hydration(
@@ -590,6 +660,8 @@ def test_library_control_persists_after_real_browser_catalog_hydration(
       <entry><title>Wikipedia</title><language>eng</language><articleCount>1</articleCount>
       <link type='text/html' href='/content/wikipedia_en_all_maxi_2026-11/'/></entry>
     """
+    if catalog_state == "empty":
+        entries = ""
     if catalog_state == "multiple":
         entries += """
           <entry><title>Wikibooks</title><language>eng</language><articleCount>1</articleCount>
@@ -659,6 +731,362 @@ def test_library_control_persists_after_real_browser_catalog_hydration(
     assert f'data-library-label="{expected_label}"' in completed.stdout
     assert f'data-library-options="{expected_options}"' in completed.stdout
     assert f'data-library-manager-visible="{str(manager_available).lower()}"' in completed.stdout
+
+
+@pytest.mark.skipif(
+    _chrome() is None,
+    reason="Chrome/Chromium unavailable for unified Libraries drawer proof",
+)
+def test_unified_libraries_drawer_switches_searches_unlocks_and_gates_actions() -> None:
+    """Exercise the public projection, cookie auth, progress, removal and keyboard closure."""
+    requests: list[dict[str, object]] = []
+    operation = {
+        "state": "idle",
+        "action": None,
+        "collection_id": None,
+        "version": None,
+        "phase": None,
+        "expected_bytes": None,
+        "received_bytes": 0,
+        "detail": None,
+        "error_code": None,
+        "retryable": False,
+        "started_at": None,
+        "finished_at": None,
+    }
+    running_reads = 0
+    projection = {
+        "schema": 1,
+        "generated_at": "2026-12-12T20:00:00Z",
+        "settings": {"available": True, "url": "/settings/"},
+        "capabilities": {
+            "catalog": True,
+            "install": True,
+            "update": True,
+            "remove": True,
+            "activate": True,
+            "cancel": True,
+            "local_library_import": {"contract_version": 1, "enabled": True},
+        },
+        "libraries": [
+            {
+                "id": "practical_cooking",
+                "identity": "based.cooking_en_all",
+                "version": "2026-11",
+                "name": "Practical Cooking",
+                "description": "Compact practical recipes.",
+                "size_bytes": 23_023_253,
+                "category": {"id": "preparedness", "name": "Preparedness"},
+                "update_frequency": "irregular",
+                "license": "Unlicense",
+                "attribution": "Based Cooking contributors",
+            },
+            {
+                "id": "wikipedia_en_all_maxi",
+                "identity": "wikipedia_en_all_maxi",
+                "version": "2026-12",
+                "name": "English Wikipedia",
+                "description": "General reference with images.",
+                "size_bytes": 127_000_000_000,
+                "category": {"id": "knowledge", "name": "Knowledge"},
+                "update_frequency": "irregular",
+                "license": "CC BY-SA 4.0",
+                "attribution": "Wikipedia contributors",
+            },
+        ],
+    }
+    protected_libraries = {
+        "libraries": [
+            {
+                "id": "practical_cooking",
+                "installed": [],
+                "active_version": None,
+                "update_available": False,
+            },
+            {
+                "id": "wikipedia_en_all_maxi",
+                "installed": [
+                    {
+                        "collection_id": "wikipedia_en_all_maxi",
+                        "version": "2026-11",
+                        "size_bytes": 126_000_000_000,
+                        "active": False,
+                        "removable": True,
+                        "remove_block_reason": None,
+                    }
+                ],
+                "active_version": None,
+                "update_available": True,
+            },
+        ]
+    }
+    catalog = b"""<?xml version='1.0'?><feed xmlns='http://www.w3.org/2005/Atom'>
+      <entry><title>Based Cooking</title><language>eng</language><articleCount>321</articleCount>
+      <link type='text/html' href='/content/based.cooking_en_all_2026-11/'/></entry>
+      <entry><title>Wikipedia</title><language>eng</language><articleCount>6900000</articleCount>
+      <link type='text/html' href='/content/wikipedia_en_all_maxi_2026-11/'/></entry>
+    </feed>"""
+    probe = """<script>
+      window.confirm = () => true;
+      setTimeout(() => {
+        const menu = document.querySelector("#library-menu");
+        menu.open = true;
+        setTimeout(() => {
+          document.body.dataset.drawerPill = document.querySelector(
+            "#library-menu-label"
+          ).textContent;
+          document.body.dataset.drawerExpanded = document.querySelector(
+            "#library-menu-label"
+          ).getAttribute("aria-expanded");
+          document.querySelector('button[data-book-id^="based.cooking_"]').click();
+          document.body.dataset.drawerSwitched = document.querySelector(
+            "#archive-status"
+          ).textContent;
+          menu.open = true;
+          const search = document.querySelector("#library-catalog-search");
+          search.value = "Cooking";
+          search.dispatchEvent(new Event("input", {bubbles: true}));
+          document.body.dataset.drawerCards = String(
+            document.querySelectorAll(".library-card").length
+          );
+          const cooking = document.querySelector('[data-library-id="practical_cooking"]');
+          document.body.dataset.drawerMetadata = cooking.querySelector(
+            ".library-card-meta"
+          ).textContent;
+          Array.from(cooking.querySelectorAll("button"))
+            .find((button) => button.textContent.includes("Unlock")).click();
+          document.querySelector("#library-password").value = "correct horse battery";
+          document.querySelector("#library-auth-form").requestSubmit();
+          setTimeout(() => {
+            document.body.dataset.drawerAuthenticated = String(
+              document.querySelector("#library-auth").hidden
+            );
+            document.body.dataset.drawerLocalImport = String(
+              !document.querySelector("#local-install-form").hidden
+            );
+            document.body.dataset.drawerProgress = String(Boolean(
+              document.querySelector('[data-library-id="practical_cooking"] progress')
+            ));
+            document.body.dataset.drawerCancel = String(Array.from(
+              document.querySelectorAll('[data-library-id="practical_cooking"] button')
+            ).some((button) => button.textContent === "Cancel"));
+          }, 1400);
+          setTimeout(() => {
+            search.value = "";
+            search.dispatchEvent(new Event("input", {bubbles: true}));
+            const wikipedia = document.querySelector('[data-library-id="wikipedia_en_all_maxi"]');
+            document.body.dataset.drawerUpdate = wikipedia.querySelector(
+              ".library-state"
+            ).textContent;
+            const remove = Array.from(wikipedia.querySelectorAll("button"))
+              .find((button) => button.textContent.startsWith("Remove"));
+            document.body.dataset.drawerRemove = String(Boolean(remove));
+            remove?.click();
+            menu.dispatchEvent(new KeyboardEvent("keydown", {key: "Escape", bubbles: true}));
+            setTimeout(() => {
+              document.body.dataset.drawerClosed = String(!menu.open);
+              document.body.dataset.drawerFocus = document.activeElement.id;
+            }, 50);
+          }, 3900);
+        }, 50);
+      }, 900);
+    </script>"""
+    instrumented = INDEX.replace("</body>", f"{probe}</body>").encode()
+
+    class DrawerHandler(BaseHTTPRequestHandler):
+        def _json(self, payload: object, *, cookie: bool = False, status: int = 200) -> None:
+            body = json.dumps(payload).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            if cookie:
+                self.send_header(
+                    "Set-Cookie",
+                    "tangleark_settings_session=session; HttpOnly; SameSite=Strict; "
+                    "Path=/settings/",
+                )
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _authenticated(self) -> bool:
+            return "tangleark_settings_session=session" in self.headers.get("Cookie", "")
+
+        def do_GET(self) -> None:
+            nonlocal running_reads
+            path = urlsplit(self.path).path
+            if path == "/":
+                _send(
+                    self,
+                    instrumented,
+                    "text/html; charset=utf-8",
+                    "default-src 'self'; script-src 'self' 'unsafe-inline'; "
+                    "style-src 'self' 'unsafe-inline'; connect-src 'self'; "
+                    "frame-src 'self'; object-src 'none'; base-uri 'none'",
+                )
+            elif path == "/catalog/v2/entries":
+                _send(self, catalog, "application/atom+xml", "default-src 'none'")
+            elif path == "/status/libraries.json":
+                self._json(projection)
+            elif path == "/status/manager.json":
+                self._json(
+                    {
+                        "schema": 3,
+                        "available": True,
+                        "settings_url": f"http://127.0.0.1:{self.server.server_port}/settings/",
+                        "release_version": "v0.1.2",
+                    }
+                )
+            elif path == "/status/update.json":
+                self.send_response(404)
+                self.end_headers()
+            elif path == "/settings/api/auth/state":
+                self._json(
+                    {
+                        "mode": "password",
+                        "authenticated": self._authenticated(),
+                        "csrf": "csrf-session-value" if self._authenticated() else None,
+                    }
+                )
+            elif path == "/settings/api/status" and self._authenticated():
+                payload_operation = dict(operation)
+                if operation["state"] == "running":
+                    running_reads += 1
+                    if running_reads >= 2:
+                        payload_operation.update(
+                            state="succeeded",
+                            phase=None,
+                            received_bytes=23_023_253,
+                            detail="Catalog proof completed.",
+                        )
+                        operation.update(payload_operation)
+                self._json(
+                    {
+                        "capabilities": {
+                            "contract_version": 1,
+                            "library_actions": {
+                                "install": True,
+                                "update": True,
+                                "remove": True,
+                                "activate": True,
+                                "cancel": True,
+                            },
+                            "local_library_import": {
+                                "contract_version": 1,
+                                "enabled": True,
+                                "path": "/settings/api/libraries/import",
+                                "method": "POST",
+                                "content_type": "application/octet-stream",
+                                "requires_content_length": True,
+                                "max_request_bytes": 200_000_000_000,
+                                "stream_buffer_bytes": 1_048_576,
+                            },
+                        },
+                        "operation": payload_operation,
+                        "capacity": {
+                            "free_bytes": 400_000_000_000,
+                            "total_bytes": 800_000_000_000,
+                            "budget_bytes": 700_000_000_000,
+                        },
+                    }
+                )
+            elif path == "/settings/api/libraries" and self._authenticated():
+                self._json(protected_libraries)
+            else:
+                self.send_response(401 if path.startswith("/settings/api/") else 404)
+                self.end_headers()
+
+        def do_POST(self) -> None:
+            path = urlsplit(self.path).path
+            length = int(self.headers.get("Content-Length", "0"))
+            body = self.rfile.read(length)
+            record = {
+                "path": path,
+                "origin": self.headers.get("Origin"),
+                "csrf": self.headers.get("X-TangleArk-CSRF"),
+                "cookie": self.headers.get("Cookie"),
+                "body": body,
+            }
+            requests.append(record)
+            if path == "/settings/api/auth/login":
+                self._json({"authenticated": True, "csrf": "csrf-session-value"}, cookie=True)
+                return
+            if (
+                not self._authenticated()
+                or self.headers.get("X-TangleArk-CSRF") != "csrf-session-value"
+            ):
+                self._json({"error": "authentication rejected", "retryable": False}, status=403)
+                return
+            if path == "/settings/api/libraries/install":
+                payload = json.loads(body)
+                operation.update(
+                    state="running",
+                    action="install",
+                    collection_id=payload["collection_id"],
+                    version=payload["target_version"],
+                    phase="receiving",
+                    expected_bytes=23_023_253,
+                    received_bytes=11_511_626,
+                    detail="Receiving reviewed library.",
+                )
+                self._json({"operation": operation}, status=202)
+            elif path == "/settings/api/libraries/remove":
+                self._json({"ok": True})
+            else:
+                self._json({"error": "not found", "retryable": False}, status=404)
+
+        def log_message(self, _format: str, *_args: object) -> None:
+            return
+
+    with _server(DrawerHandler) as server, tempfile.TemporaryDirectory() as profile:
+        completed = subprocess.run(
+            [
+                _chrome() or "",
+                "--headless=new",
+                "--disable-background-networking",
+                "--disable-component-update",
+                "--disable-default-apps",
+                "--disable-extensions",
+                "--disable-sync",
+                "--no-first-run",
+                f"--user-data-dir={profile}",
+                "--virtual-time-budget=6500",
+                "--dump-dom",
+                f"http://127.0.0.1:{server.server_port}/",
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        expected_origin = f"http://127.0.0.1:{server.server_port}"
+
+    assert 'data-drawer-pill="Libraries"' in completed.stdout
+    assert 'data-drawer-expanded="true"' in completed.stdout
+    assert 'data-drawer-switched="Offline · Based Cooking · Nov 2026"' in completed.stdout
+    assert 'data-drawer-cards="1"' in completed.stdout
+    assert "23 MB" in completed.stdout
+    assert 'data-drawer-authenticated="true"' in completed.stdout
+    assert 'data-drawer-local-import="true"' in completed.stdout
+    assert 'data-drawer-progress="true"' in completed.stdout
+    assert 'data-drawer-cancel="true"' in completed.stdout
+    assert 'data-drawer-update="Update available"' in completed.stdout
+    assert 'data-drawer-remove="true"' in completed.stdout
+    assert 'data-drawer-closed="true"' in completed.stdout
+    assert 'data-drawer-focus="library-menu-label"' in completed.stdout
+    login = next(request for request in requests if request["path"] == "/settings/api/auth/login")
+    install = next(
+        request for request in requests if request["path"] == "/settings/api/libraries/install"
+    )
+    remove = next(
+        request for request in requests if request["path"] == "/settings/api/libraries/remove"
+    )
+    assert login["csrf"] is None
+    assert install["origin"] == expected_origin
+    assert install["csrf"] == "csrf-session-value"
+    assert "tangleark_settings_session=session" in str(install["cookie"])
+    assert remove["origin"] == expected_origin
+    assert remove["csrf"] == "csrf-session-value"
 
 
 @pytest.mark.skipif(

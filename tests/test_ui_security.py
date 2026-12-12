@@ -810,6 +810,26 @@ def test_library_control_persists_after_real_browser_catalog_hydration(
     assert f'data-library-manager-visible="{str(manager_available).lower()}"' in completed.stdout
 
 
+def test_drawer_progress_ignores_stale_transfer_for_partial_local_import() -> None:
+    source = f"""
+      {_function_source("operationProgressPercent")}
+      const staleTransfer = {{state: "ready", progress_percent: 100}};
+      const partialImport = {{
+        state: "running", action: "import", expected_bytes: 100, received_bytes: 42
+      }};
+      const onlineInstall = {{
+        state: "running", action: "install", expected_bytes: null, received_bytes: 0
+      }};
+      const completedImport = {{...partialImport, state: "succeeded"}};
+      console.log(JSON.stringify([
+        operationProgressPercent(partialImport, staleTransfer),
+        operationProgressPercent(onlineInstall, {{state: "downloading", progress_percent: 42}}),
+        operationProgressPercent(completedImport, staleTransfer)
+      ]));
+    """
+    assert _run_node(source) == [42, 42, None]
+
+
 @pytest.mark.skipif(
     _chrome() is None,
     reason="Chrome/Chromium unavailable for unified Libraries drawer proof",

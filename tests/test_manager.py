@@ -7,6 +7,8 @@ import http.client
 import io
 import json
 import os
+import shutil
+import subprocess
 import sys
 import threading
 import time
@@ -42,6 +44,21 @@ from tangleark.manager import (
 ROOT = Path(__file__).parents[1]
 TOKEN = "a" * 32
 REQUEST_ID = "b" * 43
+
+
+def _manager_function_source(name: str) -> str:
+    start = manager_module._MANAGER_JS.index(f"function {name}(")
+    opening = manager_module._MANAGER_JS.index("{", start)
+    depth = 0
+    for offset in range(opening, len(manager_module._MANAGER_JS)):
+        character = manager_module._MANAGER_JS[offset]
+        if character == "{":
+            depth += 1
+        elif character == "}":
+            depth -= 1
+            if depth == 0:
+                return manager_module._MANAGER_JS[start : offset + 1]
+    raise AssertionError(f"unterminated manager JavaScript function: {name}")
 
 
 def _tiny_registry(tmp_path: Path, payload: bytes = b"tiny approved zim") -> Path:
@@ -114,6 +131,30 @@ def test_settings_shows_live_library_download_progress() -> None:
     assert "operationProgress=byId('operation-progress')" in manager_module._MANAGER_JS
     assert "operationProgress.hidden=!running||percent===null" in manager_module._MANAGER_JS
     assert "operationProgress.value=Math.max(0,Math.min(100,percent))" in manager_module._MANAGER_JS
+
+
+def test_settings_progress_ignores_stale_transfer_for_partial_local_import() -> None:
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("Node.js is unavailable for Settings progress contract test")
+    source = f"""
+      {_manager_function_source("libraryProgressPercent")}
+      const staleTransfer = {{state: "ready", progress_percent: 100}};
+      const partialImport = {{operation: {{
+        state: "running", action: "import", expected_bytes: 100, received_bytes: 42
+      }}, transfer: staleTransfer}};
+      const onlineInstall = {{operation: {{
+        state: "running", action: "install", expected_bytes: null, received_bytes: 0
+      }}, transfer: {{state: "downloading", progress_percent: 42}}}};
+      console.log(JSON.stringify([
+        libraryProgressPercent(partialImport),
+        libraryProgressPercent(onlineInstall)
+      ]));
+    """
+    completed = subprocess.run(
+        [node, "-e", source], check=True, capture_output=True, text=True, timeout=10
+    )
+    assert json.loads(completed.stdout) == [42, 42]
 
 
 def test_settings_credits_visual_works_with_a_safe_external_link() -> None:

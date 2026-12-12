@@ -2116,6 +2116,23 @@
           return operation?.state === "running" && operation.collection_id === library.id;
         }
 
+        function operationProgressPercent(operation, transfer = null) {
+          if (!operation || operation.state !== "running") return null;
+          if (
+            operation.action === "import"
+            && Number.isSafeInteger(operation.expected_bytes)
+            && operation.expected_bytes > 0
+            && Number.isSafeInteger(operation.received_bytes)
+            && operation.received_bytes >= 0
+          ) {
+            return Math.min(100, Math.round(operation.received_bytes / operation.expected_bytes * 100));
+          }
+          if (operation.action === "install" && transfer?.progress_percent !== null) {
+            return transfer?.progress_percent ?? null;
+          }
+          return null;
+        }
+
         function ownsLocalImport(operation) {
           return operation?.action === "import"
             && validOperationId(localUploadOperationId)
@@ -2250,13 +2267,11 @@
               actions.className = "library-card-actions";
               if (operationMatches(library)) {
                 const operation = authenticatedStatus.operation;
-                const progressPercent = authenticatedStatus.transfer?.progress_percent;
-                if (operation.expected_bytes || progressPercent !== null && progressPercent !== undefined) {
+                const progressPercent = operationProgressPercent(operation, authenticatedStatus.transfer);
+                if (progressPercent !== null) {
                   const progress = document.createElement("progress");
-                  progress.max = operation.expected_bytes || 100;
-                  progress.value = operation.expected_bytes
-                    ? Math.min(operation.received_bytes, operation.expected_bytes)
-                    : progressPercent;
+                  progress.max = 100;
+                  progress.value = progressPercent;
                   progress.setAttribute("aria-label", `${library.name} progress`);
                   card.append(progress);
                 }
@@ -2534,9 +2549,7 @@
           }
           libraryOperation.hidden = false;
           const label = operation.phase || transfer?.state || operation.action || "Library operation";
-          const percent = transfer?.progress_percent ?? (operation.expected_bytes
-            ? Math.min(100, Math.round(operation.received_bytes / operation.expected_bytes * 100))
-            : null);
+          const percent = operationProgressPercent(operation, transfer);
           libraryOperationDetail.textContent = [
             `${label}: ${operation.state}`,
             percent === null ? null : `${percent}%`,

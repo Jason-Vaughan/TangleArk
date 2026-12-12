@@ -2276,15 +2276,23 @@ function updateOnboardingFromCatalog(items){if(!onboardingLibrary)return;
   onboardingLibrary.active=library.active_version!==null;
   onboardingLibrary.installed_version=library.active_version||(installed[0]&&installed[0].version)||null;
   renderOnboarding()}
+function libraryProgressPercent(status){const op=status.operation||{},transfer=status.transfer||{};
+  if(op.state!=='running')return null;
+  if(op.action==='import'&&Number.isSafeInteger(op.expected_bytes)&&op.expected_bytes>0&&
+    Number.isSafeInteger(op.received_bytes)&&op.received_bytes>=0)
+    return Math.min(100,Math.round(op.received_bytes/op.expected_bytes*100));
+  if(op.action==='install'&&typeof transfer.progress_percent==='number')
+    return Math.max(0,Math.min(100,transfer.progress_percent));
+  return null}
 function renderStatus(status){const running=status.operation.state==='running';
   const cancellable=running&&status.operation.cancellable===true&&status.operation.operation_id===ownedOperationId;
   cancel.hidden=!cancellable;
-  const transfer=status.transfer||{};let text=`${status.operation.action||'Library'}: ${status.operation.state}`;
+  const percent=libraryProgressPercent(status);let text=`${status.operation.action||'Library'}: ${status.operation.state}`;
   if(status.operation.detail)text+=` — ${status.operation.detail}`;
-  if(typeof transfer.progress_percent==='number')text+=` — ${transfer.progress_percent}%`;
+  if(percent!==null)text+=` — ${percent}%`;
   if(!running&&status.offline_mode)text='Offline mode — online checks and installs are disabled.';
   else if(!running&&lastCheckMessage)text=lastCheckMessage;
-  operation.textContent=text;const percent=typeof transfer.progress_percent==='number'?transfer.progress_percent:null;
+  operation.textContent=text;
   operationProgress.hidden=!running||percent===null;if(percent!==null){operationProgress.value=Math.max(0,Math.min(100,percent));
     operationProgress.textContent=`${percent}%`}
   if(!running&&status.operation.operation_id===ownedOperationId)ownedOperationId=null}

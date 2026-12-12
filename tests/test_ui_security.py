@@ -86,7 +86,8 @@ def test_header_and_offline_help_keep_the_mvp_contract_local() -> None:
     assert INDEX.count('id="brand-library"') == 1
     assert 'id="library-manager-link"' in INDEX
     assert "Open Library Settings" in INDEX
-    assert 'id="installed-libraries-title">Installed</h3>' in INDEX
+    assert 'id="installed-library-label"' in INDEX
+    assert "installedLibraryLabel.textContent = `✓ ${library.title}`" in INDEX
     assert 'id="available-libraries-title">Available libraries</h3>' in INDEX
     assert 'id="library-catalog-search"' in INDEX
     assert 'id="local-install-title">Local install</h3>' in INDEX
@@ -167,7 +168,8 @@ def test_help_keyboard_focus_and_responsive_header_contracts() -> None:
     assert "first.focus()" in focus_trap
     assert 'if (event.key !== "Escape") return;' in INDEX
     assert 'helpDialog.addEventListener("close", () => helpButton.focus())' in INDEX
-    assert '"library archive archive"' in INDEX
+    assert '"selector library library"' in INDEX
+    assert '"archive archive archive"' in INDEX
     assert '"settings help theme"' in INDEX
     assert "grid-template-columns: minmax(0, 1fr) auto auto" in INDEX
     assert 'libraryMenuLabel.setAttribute("aria-expanded", String(libraryMenu.open))' in INDEX
@@ -562,6 +564,7 @@ def test_library_projection_and_actions_follow_the_capability_contract() -> None
     assert 'credentials: "same-origin"' in INDEX
     assert '"X-TangleArk-CSRF": settingsCsrf' in INDEX
     assert '"X-TangleArk-Collection-Id": library.id' in INDEX
+    assert '"X-TangleArk-Request-Id": requestId' in INDEX
     assert '"Content-Type": "application/octet-stream"' in INDEX
     assert "Authorization" not in _function_source("settingsRequest")
     assert "Bearer" not in _function_source("settingsRequest")
@@ -570,10 +573,41 @@ def test_library_projection_and_actions_follow_the_capability_contract() -> None
     assert "payload = { operation_id: operation.operation_id }" in INDEX
     assert "body: JSON.stringify({ operation_id: operationId })" in INDEX
     assert "pollOperationToTerminal(operationId)" in INDEX
+    assert "operation.cancellable === true" in INDEX
+    assert "if (error.status !== 409) throw error;" in INDEX
     assert "No library was activated" not in INDEX
     assert "clearLibraryAuthSecrets();" in INDEX
     assert "snapshot.removable" in INDEX
     assert "window.confirm" in INDEX
+
+
+def test_cancel_commit_conflict_still_polls_the_exact_receipt() -> None:
+    """Treat a commit-race 409 as a reason to poll, never as terminal truth."""
+    source = f"""
+      const calls = [];
+      async function settingsRequest(path, options) {{
+        calls.push([path, JSON.parse(options.body).operation_id]);
+        const error = new Error("operation is no longer cancellable");
+        error.status = 409;
+        throw error;
+      }}
+      async function pollOperationToTerminal(operationId) {{
+        calls.push(["poll", operationId]);
+        return {{ operation_id: operationId, state: "succeeded" }};
+      }}
+      async {_function_source("requestCancelAndPoll")}
+      requestCancelAndPoll("{"r" * 43}").then((terminal) => {{
+        console.log(JSON.stringify({{ calls, terminal }}));
+      }});
+    """
+    result = _run_node(source)
+    assert result == {
+        "calls": [
+            ["/libraries/cancel", "r" * 43],
+            ["poll", "r" * 43],
+        ],
+        "terminal": {"operation_id": "r" * 43, "state": "succeeded"},
+    }
 
 
 def test_catalog_and_search_xml_have_byte_and_entry_limits() -> None:
@@ -629,24 +663,32 @@ def _send(handler: BaseHTTPRequestHandler, body: bytes, content_type: str, csp: 
     reason="Chrome/Chromium unavailable for persistent Libraries control proof",
 )
 @pytest.mark.parametrize(
-    ("catalog_state", "expected_options", "expected_label", "manager_available"),
+    (
+        "catalog_state",
+        "expected_options",
+        "expected_label",
+        "expected_installed_label",
+        "manager_available",
+    ),
     [
-        ("one", 1, "Libraries", True),
-        ("multiple", 2, "Libraries", True),
-        ("empty", 0, "Libraries", True),
-        ("unavailable", 0, "Libraries", False),
+        ("one", 1, "Libraries", "✓ Wikipedia", True),
+        ("multiple", 2, "Libraries", "✓ Wikipedia", True),
+        ("empty", 0, "Libraries", "No library", True),
+        ("unavailable", 0, "Libraries", "Unavailable", False),
     ],
 )
 def test_library_control_persists_after_real_browser_catalog_hydration(
     catalog_state: str,
     expected_options: int,
     expected_label: str,
+    expected_installed_label: str,
     manager_available: bool,
 ) -> None:
     """Keep the installed-library control stable for one, many, and failed catalogs."""
     probe = """<script>
       setTimeout(() => {
         const menu = document.querySelector("#library-menu");
+        const installed = document.querySelector("#installed-library-menu");
         const manager = document.querySelector("#library-manager-link");
         document.body.dataset.libraryMenuVisible = String(
           !menu.hidden && getComputedStyle(menu).display !== "none"
@@ -654,6 +696,22 @@ def test_library_control_persists_after_real_browser_catalog_hydration(
         document.body.dataset.libraryLabel = document.querySelector(
           "#library-menu-label"
         ).textContent;
+        document.body.dataset.installedLabel = document.querySelector(
+          "#installed-library-label"
+        ).textContent;
+        const libraryPill = document.querySelector("#library-menu-label").getBoundingClientRect();
+        const installedPill = document.querySelector(
+          "#installed-library-label"
+        ).getBoundingClientRect();
+        document.body.dataset.libraryPillsVisible = String(
+          libraryPill.width > libraryPill.height
+          && installedPill.width > installedPill.height
+          && libraryPill.height <= 60
+          && installedPill.height <= 60
+          && installedPill.width < innerWidth * 0.7
+          && !menu.hidden
+          && !installed.hidden
+        );
         document.body.dataset.libraryOptions = String(
           document.querySelectorAll('#library-picker button[role="option"]').length
         );
@@ -724,6 +782,7 @@ def test_library_control_persists_after_real_browser_catalog_hydration(
                 "--disable-extensions",
                 "--disable-sync",
                 "--no-first-run",
+                "--window-size=390,844",
                 f"--user-data-dir={profile}",
                 "--virtual-time-budget=2500",
                 "--dump-dom",
@@ -737,6 +796,8 @@ def test_library_control_persists_after_real_browser_catalog_hydration(
 
     assert 'data-library-menu-visible="true"' in completed.stdout
     assert f'data-library-label="{expected_label}"' in completed.stdout
+    assert f'data-installed-label="{expected_installed_label}"' in completed.stdout
+    assert 'data-library-pills-visible="true"' in completed.stdout
     assert f'data-library-options="{expected_options}"' in completed.stdout
     assert f'data-library-manager-visible="{str(manager_available).lower()}"' in completed.stdout
 
@@ -750,6 +811,8 @@ def test_unified_libraries_drawer_switches_searches_unlocks_and_gates_actions() 
     requests: list[dict[str, object]] = []
     operation = {
         "operation_id": None,
+        "request_id": None,
+        "cancellable": False,
         "state": "idle",
         "action": None,
         "collection_id": None,
@@ -967,6 +1030,7 @@ def test_unified_libraries_drawer_switches_searches_unlocks_and_gates_actions() 
                     if running_reads >= 2:
                         payload_operation.update(
                             state="succeeded",
+                            cancellable=False,
                             phase=None,
                             received_bytes=23_023_253,
                             detail="Catalog proof completed.",
@@ -1033,6 +1097,7 @@ def test_unified_libraries_drawer_switches_searches_unlocks_and_gates_actions() 
                 payload = json.loads(body)
                 operation.update(
                     operation_id="i" * 43,
+                    cancellable=True,
                     state="running",
                     action="install",
                     collection_id=payload["collection_id"],
@@ -1107,23 +1172,36 @@ def test_unified_libraries_drawer_switches_searches_unlocks_and_gates_actions() 
     _chrome() is None,
     reason="Chrome/Chromium unavailable for local-import cancellation race proof",
 )
-def test_local_import_cancel_binds_receipt_and_polls_authoritative_terminal_state() -> None:
-    """Ignore a stale prior ID, then cancel the accepted import receipt in validation."""
+@pytest.mark.parametrize("scenario", ["owned", "competitor"])
+def test_local_import_cancel_binds_receipt_and_polls_authoritative_terminal_state(
+    scenario: str,
+) -> None:
+    """Cancel only our in-flight receipt; never claim a competing tab's operation."""
+    discovery = _function_source("discoverLocalUploadOperation")
+    assert discovery.index("localInstallStatus.textContent = `Receiving") < discovery.index(
+        "localInstallCancel.hidden = false"
+    )
     requests: list[dict[str, object]] = []
     import_response_sent = False
     cancel_seen = threading.Event()
+    import_started = threading.Event()
+    test_armed = False
+    armed_status_seen = False
+    owned_request_id: str | None = None
     operation = {
-        "operation_id": "s" * 43,
-        "state": "cancelled",
-        "action": "import",
-        "collection_id": "practical_cooking",
-        "version": "2026-11",
+        "operation_id": None,
+        "request_id": None,
+        "cancellable": False,
+        "state": "idle",
+        "action": None,
+        "collection_id": None,
+        "version": None,
         "phase": None,
         "expected_bytes": None,
         "received_bytes": 0,
-        "detail": "An earlier import was cancelled.",
-        "error_code": "cancelled",
-        "retryable": True,
+        "detail": None,
+        "error_code": None,
+        "retryable": False,
         "started_at": None,
         "finished_at": None,
     }
@@ -1169,6 +1247,7 @@ def test_local_import_cancel_binds_receipt_and_polls_authoritative_terminal_stat
           Object.defineProperty(input, "files", {value: [file]});
           const cancel = document.querySelector("#local-install-cancel");
           const cancelWhenReceipted = () => {
+            if (document.body.dataset.cancelReceiptReady) return;
             if (!cancel.hidden && !cancel.disabled) {
               document.body.dataset.cancelReceiptReady = "true";
               cancel.click();
@@ -1183,10 +1262,12 @@ def test_local_import_cancel_binds_receipt_and_polls_authoritative_terminal_stat
             attributes: true,
             attributeFilter: ["disabled", "hidden"]
           });
-          document.querySelector("#local-install-form").dispatchEvent(
-            new SubmitEvent("submit", {bubbles: true, cancelable: true})
-          );
-          cancelWhenReceipted();
+          fetch("/test/arm").then(() => {
+            document.querySelector("#local-install-form").dispatchEvent(
+              new SubmitEvent("submit", {bubbles: true, cancelable: true})
+            );
+            cancelWhenReceipted();
+          });
           setTimeout(() => {
             document.body.dataset.cancelSettled = "true";
           }, 2600);
@@ -1216,6 +1297,7 @@ def test_local_import_cancel_binds_receipt_and_polls_authoritative_terminal_stat
             return "tangleark_settings_session=session" in self.headers.get("Cookie", "")
 
         def do_GET(self) -> None:
+            nonlocal test_armed, armed_status_seen
             path = urlsplit(self.path).path
             if path == "/":
                 _send(
@@ -1244,9 +1326,18 @@ def test_local_import_cancel_binds_receipt_and_polls_authoritative_terminal_stat
                     }
                 )
             elif path == "/settings/api/status" and self._authenticated():
-                if operation["operation_id"] == "s" * 43:
-                    threading.Event().wait(0.05)
-                requests.append({"path": path, "operation": dict(operation)})
+                if test_armed and not armed_status_seen:
+                    armed_status_seen = True
+                elif test_armed and operation["state"] == "idle":
+                    import_started.wait(5)
+                payload_operation = dict(operation)
+                requests.append(
+                    {
+                        "path": path,
+                        "operation": payload_operation,
+                        "import_response_sent": import_response_sent,
+                    }
+                )
                 self._json(
                     {
                         "capabilities": {
@@ -1269,7 +1360,7 @@ def test_local_import_cancel_binds_receipt_and_polls_authoritative_terminal_stat
                                 "stream_buffer_bytes": 1_048_576,
                             },
                         },
-                        "operation": dict(operation),
+                        "operation": payload_operation,
                         "capacity": {
                             "free_bytes": 20_000_000,
                             "total_bytes": 40_000_000,
@@ -1291,17 +1382,27 @@ def test_local_import_cancel_binds_receipt_and_polls_authoritative_terminal_stat
                     }
                 )
             elif path == "/test/wait-for-cancel":
-                cancel_seen.wait(5)
+                cancel_seen.wait(10)
                 self._json({"seen": cancel_seen.is_set()})
+            elif path == "/test/arm":
+                test_armed = True
+                armed_status_seen = False
+                self._json({"armed": True})
             else:
                 self.send_response(404)
                 self.end_headers()
 
         def do_POST(self) -> None:
-            nonlocal import_response_sent
+            nonlocal import_response_sent, owned_request_id
             path = urlsplit(self.path).path
             length = int(self.headers.get("Content-Length", "0"))
-            requests.append({"path": path, "length": length})
+            requests.append(
+                {
+                    "path": path,
+                    "length": length,
+                    "request_id": self.headers.get("X-TangleArk-Request-Id"),
+                }
+            )
             if path == "/settings/api/auth/login":
                 self.rfile.read(length)
                 self._json({"authenticated": True, "csrf": "csrf-session-value"}, cookie=True)
@@ -1313,8 +1414,32 @@ def test_local_import_cancel_binds_receipt_and_polls_authoritative_terminal_stat
                 self._json({"error": "authentication rejected"}, status=403)
                 return
             if path == "/settings/api/libraries/import":
+                owned_request_id = self.headers.get("X-TangleArk-Request-Id")
+                if scenario == "competitor":
+                    operation.update(
+                        operation_id="c" * 43,
+                        request_id="x" * 43,
+                        cancellable=True,
+                        state="running",
+                        action="import",
+                        collection_id="practical_cooking",
+                        version="2026-11",
+                        phase="receiving",
+                        expected_bytes=length,
+                    )
+                    self.rfile.read(length)
+                    self._json(
+                        {
+                            "error": "another library mutation is already running",
+                            "operation": dict(operation),
+                        },
+                        status=409,
+                    )
+                    return
                 operation.update(
                     operation_id="n" * 43,
+                    request_id=owned_request_id,
+                    cancellable=True,
                     state="running",
                     action="import",
                     collection_id="practical_cooking",
@@ -1322,10 +1447,13 @@ def test_local_import_cancel_binds_receipt_and_polls_authoritative_terminal_stat
                     phase="receiving",
                     expected_bytes=length,
                 )
+                import_started.set()
                 body = self.rfile.read(length)
-                operation.update(phase="validating", received_bytes=len(body))
+                operation.update(received_bytes=len(body))
                 # Hold the upload response while the reader discovers the receipt and cancels.
-                threading.Event().wait(1.5)
+                cancel_seen.wait(10)
+                if operation["state"] == "running":
+                    operation.update(phase="validating")
                 self._json({"operation": dict(operation)}, status=202)
                 import_response_sent = True
                 return
@@ -1347,6 +1475,7 @@ def test_local_import_cancel_binds_receipt_and_polls_authoritative_terminal_stat
                     return
                 operation.update(
                     state="cancelled",
+                    cancellable=False,
                     phase=None,
                     detail="Manager confirmed cancellation before activation.",
                     error_code="cancelled",
@@ -1386,20 +1515,46 @@ def test_local_import_cancel_binds_receipt_and_polls_authoritative_terminal_stat
             item["path"],
             item.get("operation", {}).get("state"),
             item.get("operation", {}).get("phase"),
+            item.get("operation", {}).get("operation_id"),
+            item.get("operation", {}).get("request_id"),
         )
         for item in requests
     ]
+    import_request = next(
+        request for request in requests if request["path"] == "/settings/api/libraries/import"
+    )
+    assert isinstance(owned_request_id, str)
+    assert len(owned_request_id) == 43
+    assert all(character.isalnum() or character in "-_" for character in owned_request_id)
+    assert import_request["request_id"] == owned_request_id
+    if scenario == "competitor":
+        assert 'data-cancel-receipt-ready="true"' not in completed.stdout
+        assert not any("payload" in request for request in requests)
+        assert operation["operation_id"] == "c" * 43
+        assert operation["request_id"] == "x" * 43
+        return
+
     assert 'data-cancel-receipt-ready="true"' in completed.stdout, (
         len(request_states),
         request_states[-8:],
     )
-    assert 'data-cancel-request-observed="true"' in completed.stdout
+    assert 'data-cancel-request-observed="true"' in completed.stdout, request_states[-10:]
     cancel = next(request for request in requests if "payload" in request)
     cancel_index = requests.index(cancel)
     assert cancel["payload"] == {"operation_id": "n" * 43}
     assert cancel["csrf"] == "csrf-session-value"
-    assert cancel["phase"] == "validating"
+    assert cancel["phase"] in {"receiving", "validating"}
     assert cancel["import_response_sent"] is False
+    status_receipts = [
+        request["operation"]
+        for request in requests
+        if request.get("path") == "/settings/api/status"
+        and request.get("operation", {}).get("state") == "running"
+    ]
+    assert any(
+        receipt["operation_id"] == "n" * 43 and receipt["request_id"] == owned_request_id
+        for receipt in status_receipts
+    )
     assert any(
         request.get("path") == "/settings/api/status"
         and request.get("operation", {}).get("operation_id") == "n" * 43

@@ -158,11 +158,13 @@
         display: none;
       }
 
-      .library-menu {
+      .library-menu,
+      .installed-menu {
         position: relative;
       }
 
-      .library-menu summary {
+      .library-menu summary,
+      .installed-menu summary {
         min-height: 42px;
         display: inline-flex;
         align-items: center;
@@ -178,18 +180,42 @@
         list-style: none;
       }
 
-      .library-menu summary::-webkit-details-marker {
+      .library-menu summary::-webkit-details-marker,
+      .installed-menu summary::-webkit-details-marker {
         display: none;
       }
 
-      .library-menu summary::after {
+      .library-menu summary::after,
+      .installed-menu summary::after {
         color: var(--muted);
         content: "⌄";
       }
 
       .library-menu[open] summary,
-      .library-menu summary:hover {
+      .library-menu summary:hover,
+      .installed-menu[open] summary,
+      .installed-menu summary:hover {
         background: var(--surface-strong);
+      }
+
+      .installed-menu summary {
+        max-width: 220px;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+
+      .installed-list {
+        position: absolute;
+        z-index: 31;
+        top: calc(100% + 8px);
+        left: 0;
+        width: min(320px, calc(100vw - 32px));
+        padding: 8px;
+        border: 1px solid var(--border);
+        border-radius: 15px;
+        background: var(--surface);
+        box-shadow: var(--shadow);
       }
 
       .library-list {
@@ -208,7 +234,9 @@
       }
 
       .library-list button,
-      .library-list p {
+      .library-list p,
+      .installed-list button,
+      .installed-list p {
         width: 100%;
         margin: 0;
         border: 0;
@@ -219,16 +247,20 @@
         text-align: left;
       }
 
-      .library-list button {
+      .library-list button,
+      .installed-list button {
         cursor: pointer;
       }
 
       .library-list button:hover,
-      .library-list button[aria-selected="true"] {
+      .library-list button[aria-selected="true"],
+      .installed-list button:hover,
+      .installed-list button[aria-selected="true"] {
         background: var(--brand-soft);
       }
 
-      .library-list button[aria-selected="true"]::after {
+      .library-list button[aria-selected="true"]::after,
+      .installed-list button[aria-selected="true"]::after {
         float: right;
         color: var(--brand);
         content: "✓";
@@ -1013,7 +1045,8 @@
           width: 100%;
           display: grid;
           grid-template-areas:
-            "library archive archive"
+            "selector library library"
+            "archive archive archive"
             "settings help theme";
           grid-template-columns: minmax(0, 1fr) auto auto;
         }
@@ -1021,6 +1054,15 @@
         .library-menu {
           grid-area: library;
           min-width: 0;
+        }
+
+        .installed-menu {
+          grid-area: selector;
+          min-width: 0;
+        }
+
+        .installed-menu summary {
+          max-width: 100%;
         }
 
         .library-menu summary {
@@ -1110,6 +1152,16 @@
           <span class="brand-library" id="brand-library" hidden>Wikipedia</span>
         </a>
         <div class="topbar-status">
+          <details class="installed-menu" id="installed-library-menu">
+            <summary id="installed-library-label" aria-controls="installed-library-list"
+                     aria-expanded="false">Loading libraries</summary>
+            <div class="installed-list" id="installed-library-list">
+              <div class="library-picker" id="library-picker" role="listbox"
+                   aria-label="Installed libraries">
+                <p>Loading installed libraries…</p>
+              </div>
+            </div>
+          </details>
           <details class="library-menu" id="library-menu">
             <summary id="library-menu-label" aria-controls="library-drawer"
                      aria-expanded="false">Libraries</summary>
@@ -1119,14 +1171,6 @@
                 <button class="library-menu-close" id="library-menu-close" type="button"
                         aria-label="Close Libraries">×</button>
               </div>
-              <section class="library-section" aria-labelledby="installed-libraries-title">
-                <h3 id="installed-libraries-title">Installed</h3>
-                <p class="library-section-intro">Choose a library to switch immediately.</p>
-                <div class="library-picker" id="library-picker" role="listbox"
-                     aria-label="Installed libraries">
-                  <p>Loading installed libraries…</p>
-                </div>
-              </section>
               <section class="library-section" aria-labelledby="available-libraries-title">
                 <h3 id="available-libraries-title">Available libraries</h3>
                 <p class="library-section-intro" id="library-catalog-intro">
@@ -1416,6 +1460,8 @@
         const pageTitle = document.querySelector("#page-title");
         const librarySummary = document.querySelector("#library-summary");
         const brandLibrary = document.querySelector("#brand-library");
+        const installedLibraryMenu = document.querySelector("#installed-library-menu");
+        const installedLibraryLabel = document.querySelector("#installed-library-label");
         const libraryMenu = document.querySelector("#library-menu");
         const libraryMenuLabel = document.querySelector("#library-menu-label");
         const libraryMenuClose = document.querySelector("#library-menu-close");
@@ -1485,6 +1531,7 @@
         let operationTimer = null;
         let localUploadController = null;
         let localUploadOperationId = null;
+        let localUploadRequestId = null;
         let localCancelRequested = false;
         let pendingSupportReport = "";
         let currentHelpRoute = "";
@@ -1587,6 +1634,13 @@
 
         function validOperationId(value) {
           return typeof value === "string" && /^[A-Za-z0-9_-]{43}$/.test(value) ? value : null;
+        }
+
+        function newRequestId() {
+          const bytes = crypto.getRandomValues(new Uint8Array(32));
+          let binary = "";
+          for (const byte of bytes) binary += String.fromCharCode(byte);
+          return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
         }
 
         function libraryProjection(value) {
@@ -1932,7 +1986,9 @@
           const capacity = value?.capacity;
           const actionNames = ["install", "update", "remove", "activate", "cancel"];
           const operationStates = ["idle", "running", "succeeded", "failed", "cancelled"];
-          const phases = [null, "receiving", "validating", "promoting", "activating", "catalog-proof"];
+          const phases = [
+            null, "receiving", "validating", "promoting", "committing", "activating", "catalog-proof"
+          ];
           if (
             capabilities?.contract_version !== 1
             || !actions || actionNames.some((name) => typeof actions[name] !== "boolean")
@@ -1940,6 +1996,10 @@
             || (operation.state === "idle"
               ? operation.operation_id !== null
               : !validOperationId(operation.operation_id))
+            || typeof operation.cancellable !== "boolean"
+            || !(operation.request_id === null || validOperationId(operation.request_id))
+            || (operation.state !== "idle" && operation.action === "import"
+              && !validOperationId(operation.request_id))
             || !phases.includes(operation.phase)
             || !(operation.action === null || ["install", "import", "activate", "remove"].includes(operation.action))
             || !(operation.collection_id === null || boundedText(operation.collection_id, 160))
@@ -1968,6 +2028,8 @@
             },
             operation: {
               operation_id: operation.operation_id,
+              request_id: operation.request_id,
+              cancellable: operation.cancellable,
               state: operation.state,
               action: operation.action,
               collection_id: operation.collection_id,
@@ -2010,6 +2072,7 @@
           if (!response.ok) {
             const message = boundedText(body?.error, 240) || `Settings returned HTTP ${response.status}`;
             const error = new Error(message);
+            error.status = response.status;
             error.retryable = body?.retryable === true;
             throw error;
           }
@@ -2087,7 +2150,11 @@
             payload = { collection_id: snapshot.collection_id, version: snapshot.version };
           } else if (action === "cancel") {
             const operation = authenticatedStatus?.operation;
-            if (operation?.state !== "running" || !validOperationId(operation.operation_id)) {
+            if (
+              operation?.state !== "running"
+              || operation.cancellable !== true
+              || !validOperationId(operation.operation_id)
+            ) {
               libraryCatalogStatus.textContent = "The manager did not provide a cancellable operation receipt.";
               return;
             }
@@ -2098,7 +2165,11 @@
           }
           libraryCatalogStatus.textContent = `${action === "remove" ? "Removing" : action === "cancel" ? "Cancelling" : "Starting"} ${library.name}…`;
           try {
-            await settingsRequest(path, { method: "POST", body: JSON.stringify(payload) });
+            if (action === "cancel") {
+              await requestCancelAndPoll(payload.operation_id);
+            } else {
+              await settingsRequest(path, { method: "POST", body: JSON.stringify(payload) });
+            }
             await refreshProtectedLibraries();
           } catch (error) {
             libraryCatalogStatus.textContent = error.message;
@@ -2153,6 +2224,7 @@
               const metadata = document.createElement("p");
               metadata.className = "library-card-meta";
               metadata.textContent = [
+                `Version ${library.version}`,
                 formatBytes(library.size_bytes),
                 library.update_frequency ? `Updates ${library.update_frequency}` : null,
                 library.license,
@@ -2179,7 +2251,7 @@
                   progress.setAttribute("aria-label", `${library.name} progress`);
                   card.append(progress);
                 }
-                if (actionGate("cancel")) {
+                if (operation.cancellable && actionGate("cancel")) {
                   actions.append(actionButton("Cancel", () => performLibraryAction(library, "cancel")));
                 }
               } else if (authenticatedStatus?.operation.state === "running") {
@@ -2260,7 +2332,9 @@
             localInstallStatus.textContent = "Secure local import is unavailable in the authenticated manager.";
             return;
           }
-          localInstallStatus.textContent = `Choose a reviewed library and a local ZIM up to ${formatBytes(capability.max_request_bytes)}. Validation happens before activation.`;
+          if (!localUploadController) {
+            localInstallStatus.textContent = `Choose a reviewed library and a local ZIM up to ${formatBytes(capability.max_request_bytes)}. Validation happens before activation.`;
+          }
           localInstallLibrary.replaceChildren(...projection.libraries.map((library) => {
             const option = document.createElement("option");
             option.value = library.id;
@@ -2281,25 +2355,33 @@
           return status;
         }
 
-        async function discoverLocalUploadOperation(library, controller, baselineOperationId) {
+        async function discoverLocalUploadOperation(
+          library, controller, baselineOperationId, requestId
+        ) {
           while (localUploadController === controller && !controller.signal.aborted) {
             const status = await readProtectedStatus();
             const operation = status.operation;
-            if (
-              operation.state === "running"
+            const matchingImport = operation.state === "running"
+              && operation.cancellable === true
               && operation.action === "import"
               && operation.collection_id === library.id
               && operation.version === library.version
-              && operation.operation_id !== baselineOperationId
+              && operation.operation_id !== baselineOperationId;
+            if (
+              matchingImport
+              && operation.request_id === requestId
             ) {
               if (localUploadOperationId && localUploadOperationId !== operation.operation_id) {
                 throw new Error("Library Settings returned mismatched operation receipts.");
               }
               localUploadOperationId = operation.operation_id;
+              authenticatedStatus = status;
+              localInstallStatus.textContent = `Receiving ${library.name} locally. Keep this page open; no network download is used.`;
               localInstallCancel.hidden = false;
               localInstallCancel.disabled = false;
               return operation.operation_id;
             }
+            if (matchingImport) continue;
             await wait(250);
           }
           return null;
@@ -2319,20 +2401,37 @@
           throw new Error("Cancellation is still pending. Check Library Settings before retrying.");
         }
 
-        async function cancelLocalUpload() {
-          const controller = localUploadController;
-          const operationId = localUploadOperationId;
-          if (!controller || !validOperationId(operationId)) return;
-          localCancelRequested = true;
-          localInstallCancel.disabled = true;
-          localInstallStatus.textContent = "Cancelling the exact local operation and waiting for the manager…";
-          controller.abort();
+        async function requestCancelAndPoll(operationId) {
           try {
             await settingsRequest("/libraries/cancel", {
               method: "POST",
               body: JSON.stringify({ operation_id: operationId })
             });
-            const terminal = await pollOperationToTerminal(operationId);
+          } catch (error) {
+            if (error.status !== 409) throw error;
+          }
+          return pollOperationToTerminal(operationId);
+        }
+
+        async function cancelLocalUpload() {
+          const controller = localUploadController;
+          const operationId = localUploadOperationId;
+          const requestId = localUploadRequestId;
+          const current = authenticatedStatus?.operation;
+          if (
+            !controller
+            || !validOperationId(operationId)
+            || current?.operation_id !== operationId
+            || current.request_id !== requestId
+            || current.state !== "running"
+            || current.cancellable !== true
+          ) return;
+          localCancelRequested = true;
+          localInstallCancel.disabled = true;
+          localInstallStatus.textContent = "Cancelling the exact local operation and waiting for the manager…";
+          controller.abort();
+          try {
+            const terminal = await requestCancelAndPoll(operationId);
             await refreshProtectedLibraries();
             localInstallStatus.textContent = terminal.state === "cancelled"
               ? terminal.detail || "The manager confirmed that the local operation was cancelled."
@@ -2344,6 +2443,7 @@
           } finally {
             if (localUploadController === controller) localUploadController = null;
             localUploadOperationId = null;
+            localUploadRequestId = null;
             localCancelRequested = false;
             localInstallCancel.hidden = true;
             localInstallSubmit.disabled = false;
@@ -2373,6 +2473,7 @@
             ) {
               localUploadController = null;
               localUploadOperationId = null;
+              localUploadRequestId = null;
               localInstallCancel.hidden = true;
               localInstallSubmit.disabled = false;
             }
@@ -2588,6 +2689,7 @@
             button.setAttribute("aria-selected", String(button.dataset.bookId === library.bookId));
           });
           brandLibrary.textContent = library.title;
+          installedLibraryLabel.textContent = `✓ ${library.title}`;
           libraryMenuLabel.textContent = "Libraries";
           document.title = copy.documentTitle;
           pageTitle.textContent = copy.heading;
@@ -2618,6 +2720,7 @@
         function showFreshInstall() {
           selectedLibrary = null;
           brandLibrary.textContent = "No library installed";
+          installedLibraryLabel.textContent = "No library";
           document.title = "TangleArk Offline Libraries";
           pageTitle.textContent = "Choose an offline library";
           librarySummary.textContent = "Install a reviewed library to start searching offline.";
@@ -2678,6 +2781,7 @@
             unavailable.className = "library-empty";
             unavailable.textContent = "Installed libraries are unavailable.";
             libraryPicker.replaceChildren(unavailable);
+            installedLibraryLabel.textContent = "Unavailable";
             libraryMenuLabel.textContent = "Libraries";
             archiveStatus.textContent = "Archive status unavailable";
             archiveStatus.title = "The local archive catalog could not be read.";
@@ -2783,9 +2887,11 @@
             return;
           }
           const baselineOperationId = baselineStatus.operation.operation_id;
+          const requestId = newRequestId();
           localUploadController = new AbortController();
           const uploadController = localUploadController;
           localUploadOperationId = null;
+          localUploadRequestId = requestId;
           localCancelRequested = false;
           localInstallCancel.hidden = true;
           localInstallCancel.disabled = true;
@@ -2797,10 +2903,13 @@
             headers: {
               "Content-Type": "application/octet-stream",
               "X-TangleArk-Collection-Id": library.id,
-              "X-TangleArk-Version": library.version
+              "X-TangleArk-Version": library.version,
+              "X-TangleArk-Request-Id": requestId
             }
           });
-          discoverLocalUploadOperation(library, uploadController, baselineOperationId).catch((error) => {
+          discoverLocalUploadOperation(
+            library, uploadController, baselineOperationId, requestId
+          ).catch((error) => {
             if (!uploadController.signal.aborted) localInstallStatus.textContent = error.message;
           });
           try {
@@ -2810,14 +2919,22 @@
             if (acceptedId === baselineOperationId) {
               throw new Error("Library Settings reused a stale operation receipt.");
             }
+            if (response?.operation?.request_id !== requestId) {
+              throw new Error("Library Settings returned an unowned operation receipt.");
+            }
             if (localUploadOperationId && localUploadOperationId !== acceptedId) {
               throw new Error("Library Settings returned mismatched operation receipts.");
             }
             localUploadOperationId = acceptedId;
-            localInstallCancel.hidden = false;
-            localInstallCancel.disabled = false;
             localInstallStatus.textContent = "Upload received. Validation and catalog proof are continuing locally.";
             await refreshProtectedLibraries();
+            const current = authenticatedStatus?.operation;
+            const acceptedCancellable = current?.operation_id === acceptedId
+              && current.request_id === requestId
+              && current.state === "running"
+              && current.cancellable === true;
+            localInstallCancel.hidden = !acceptedCancellable;
+            localInstallCancel.disabled = !acceptedCancellable;
           } catch (error) {
             if (!(error.name === "AbortError" && localCancelRequested)) {
               localInstallStatus.textContent = error.message;
@@ -2829,6 +2946,7 @@
             if (localUploadController === uploadController && !localCancelRequested && !stillRunning) {
               localUploadController = null;
               localUploadOperationId = null;
+              localUploadRequestId = null;
               localInstallCancel.hidden = true;
               localInstallCancel.disabled = true;
             }
@@ -2846,7 +2964,23 @@
         });
         libraryMenu.addEventListener("toggle", () => {
           libraryMenuLabel.setAttribute("aria-expanded", String(libraryMenu.open));
-          if (libraryMenu.open) libraryMenuClose.focus({ preventScroll: true });
+          if (libraryMenu.open) {
+            installedLibraryMenu.open = false;
+            libraryMenuClose.focus({ preventScroll: true });
+          }
+        });
+        installedLibraryMenu.addEventListener("toggle", () => {
+          installedLibraryLabel.setAttribute("aria-expanded", String(installedLibraryMenu.open));
+          if (installedLibraryMenu.open) {
+            libraryMenu.open = false;
+            libraryPicker.querySelector('button[aria-selected="true"]')?.focus({ preventScroll: true });
+          }
+        });
+        installedLibraryMenu.addEventListener("keydown", (event) => {
+          if (event.key !== "Escape" || !installedLibraryMenu.open) return;
+          event.preventDefault();
+          installedLibraryMenu.open = false;
+          installedLibraryLabel.focus();
         });
         libraryMenu.addEventListener("keydown", (event) => {
           if (!libraryMenu.open) return;
@@ -2891,7 +3025,7 @@
           const library = libraries.find((candidate) => candidate.bookId === button.dataset.bookId);
           if (!library) return;
           showLibrary(library);
-          libraryMenu.open = false;
+          installedLibraryMenu.open = false;
           closeReader({ updateHistory: true });
           results.replaceChildren();
           status.textContent = "";

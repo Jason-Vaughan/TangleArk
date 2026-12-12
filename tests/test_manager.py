@@ -491,9 +491,11 @@ def test_manager_assets_use_strict_csp_and_no_html_injection_sink(manager_server
     assert 'id="protected-settings" hidden' in html
     assert '</section></div>\n<section class="card" id="software-updates">' in html
     assert 'id="software-check" class="secondary" type="button" disabled' in html
-    assert 'id="software-automatic" type="checkbox" disabled' in html
+    assert 'id="software-automatic" type="checkbox" checked disabled' in html
+    assert "Automatic software updates (On by default)" in html
     assert "softwareCheck.disabled=!signedIn;softwareAutomatic.disabled=!signedIn" in script
-    assert "Create your Settings password above to view and manage software updates." in script
+    assert "Automatic updates are On by default." in script
+    assert "confirm live status or use Check now" in script
     assert "[hidden]{display:none!important}" in manager_module._MANAGER_CSS
     assert "protectedSettings.hidden=!signedIn" in script
 

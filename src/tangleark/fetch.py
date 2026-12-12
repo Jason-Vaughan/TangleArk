@@ -216,6 +216,7 @@ def acquire_collection(
     cancel_requested: Callable[[], bool] | None = None,
     target_version: str | None = None,
     target_size_bytes: int | None = None,
+    before_commit: Callable[[], None] | None = None,
 ) -> AcquisitionResult:
     """Acquire, verify, validate, and atomically promote one registry collection."""
     registry = load_and_validate_registry(registry_path)
@@ -277,6 +278,7 @@ def acquire_collection(
                 zimcheck_timeout=zimcheck_timeout,
                 progress=progress,
                 cancel_requested=cancel_requested,
+                before_commit=before_commit,
             )
     except Exception as error:
         if progress:
@@ -298,6 +300,7 @@ def _acquire_collection_locked(
     zimcheck_timeout: float,
     progress: _ArchiveProgress | None,
     cancel_requested: Callable[[], bool] | None,
+    before_commit: Callable[[], None] | None,
 ) -> AcquisitionResult:
     """Run one acquisition while the archive-wide mutation lock is held."""
     version = collection["version"]
@@ -469,6 +472,7 @@ def _acquire_collection_locked(
         validation_report=zimcheck.report_json,
         expected_size=expected_size,
         expected_digest=actual_digest,
+        before_commit=before_commit,
     )
     metadata_path.unlink(missing_ok=True)
     if progress:
@@ -813,6 +817,7 @@ def promote_archive(
     validation_report: str | None = None,
     expected_size: int | None = None,
     expected_digest: str | None = None,
+    before_commit: Callable[[], None] | None = None,
 ) -> tuple[Path, Path]:
     """Copy verified bytes into a new immutable inode and atomically publish it."""
     collection_root = archive_root / collection_id
@@ -847,6 +852,8 @@ def promote_archive(
         # is made traversable/readable by the separate Kiwix serving container.
         _set_serving_directory_mode(temporary_directory)
         _fsync_directory(temporary_directory)
+        if before_commit is not None:
+            before_commit()
         os.replace(temporary_directory, final_directory)
         _fsync_directory(collection_root)
         try:

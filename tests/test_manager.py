@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import hashlib
+import http.client
+import io
 import json
 import os
+import sys
 import threading
+import time
 from dataclasses import replace
 from http.server import ThreadingHTTPServer
 from pathlib import Path
@@ -14,6 +18,7 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 import pytest
+import yaml
 
 import tangleark.manager as manager_module
 from tangleark.auth import initialize_fresh_auth
@@ -36,6 +41,37 @@ from tangleark.manager import (
 
 ROOT = Path(__file__).parents[1]
 TOKEN = "a" * 32
+REQUEST_ID = "b" * 43
+
+
+def _tiny_registry(tmp_path: Path, payload: bytes = b"tiny approved zim") -> Path:
+    """Create a reviewed registry entry whose declared size fits a unit fixture."""
+    registry = yaml.safe_load((ROOT / "collections.yaml").read_text(encoding="utf-8"))
+    collection = next(item for item in registry["collections"] if item["id"] == "practical_cooking")
+    registry["collections"] = [collection]
+    registry["categories"] = [
+        item for item in registry["categories"] if item["id"] == collection["category_id"]
+    ]
+    collection["size_bytes"] = len(payload)
+    path = tmp_path / "tiny-collections.yaml"
+    path.write_text(yaml.safe_dump(registry, sort_keys=False), encoding="utf-8")
+    return path
+
+
+def _valid_zimcheck_result() -> SimpleNamespace:
+    """Return bounded pinned-check evidence for local-import unit tests."""
+    report = '{"checks":[],"status":true,"zimcheck_version":"3.8.0"}\n'
+    return SimpleNamespace(
+        version="3.8.0",
+        report_json=report,
+        report_sha256=hashlib.sha256(report.encode()).hexdigest(),
+        checks=(),
+        all_checks_status=True,
+        internal_link_entries=0,
+        internal_links=0,
+        internal_link_articles=0,
+        redundant_entries=0,
+    )
 
 
 def _manager_config(tmp_path: Path, **overrides) -> ManagerConfig:
@@ -467,6 +503,783 @@ def test_status_reports_local_capacity_without_sharing_controls(manager_server: 
     assert "/api/share" not in raw
 
 
+def test_public_library_projection_is_reviewed_bounded_and_contains_no_private_state(
+    tmp_path: Path,
+) -> None:
+    payload = b"tiny approved zim"
+    config = _manager_config(
+        tmp_path,
+        registry_path=_tiny_registry(tmp_path, payload),
+        manager_origin="https://ark.example.test",
+        browser_manager_url="https://ark.example.test/settings/",
+        archive_host_header="ark.example.test",
+    )
+    ManagerState(config)
+
+    projection = json.loads(
+        config.status_path.with_name("libraries.json").read_text(encoding="utf-8")
+    )
+
+    assert projection["schema"] == 1
+    assert projection["settings"] == {"available": True, "url": "/settings/"}
+    assert projection["capabilities"]["local_library_import"] == {
+        "contract_version": 1,
+        "enabled": True,
+    }
+    assert projection["libraries"] == [
+        {
+            "id": "practical_cooking",
+            "identity": "based.cooking_en_all",
+            "version": "2026-11",
+            "name": "Practical Cooking",
+            "description": (
+                "A compact recipe collection for practical meal planning and preparation."
+            ),
+            "size_bytes": len(payload),
+            "category": {"id": "emergency_preparedness", "name": "Emergency Preparedness"},
+            "update_frequency": "irregular",
+            "license": "The Unlicense",
+            "attribution": (
+                "Based Cooking contributors; source content is released into the public domain "
+                "under The Unlicense."
+            ),
+        }
+    ]
+    assert not {
+        "source",
+        "checksum",
+        "installed",
+        "active_version",
+        "operation",
+        "path",
+    }.intersection(projection | projection["libraries"][0])
+
+
+def test_local_import_streams_validates_adopts_activates_and_cleans_staging(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    payload = b"tiny approved zim"
+    identity = "based.cooking_en_all"
+    version = "2026-11"
+    monkeypatch.setattr(
+        manager_module,
+        "validate_with_zimcheck",
+        lambda *args, **kwargs: _valid_zimcheck_result(),
+    )
+    monkeypatch.setattr(
+        manager_module,
+        "urlopen",
+        lambda *_args, **_kwargs: pytest.fail("local import must make no external request"),
+    )
+    state = ManagerState(
+        _manager_config(
+            tmp_path,
+            registry_path=_tiny_registry(tmp_path, payload),
+            reload_callback=lambda: _kiwix_catalog(f"{identity}_{version}"),
+        )
+    )
+    spec = state.import_spec("practical_cooking", version, len(payload))
+    directory = state.begin_import(spec, REQUEST_ID)
+
+    state.receive_import(spec, io.BytesIO(payload), directory)
+    deadline = time.monotonic() + 5
+    while state.operation.state == "running" and time.monotonic() < deadline:
+        time.sleep(0.01)
+
+    assert state.operation.state == "succeeded"
+    assert state.operation.received_bytes == len(payload)
+    assert state.operation.phase == "catalog-proof"
+    assert active_version(state.config.archive_root, identity) == version
+    snapshot = state.config.archive_root / identity / version
+    assert snapshot.stat().st_mode & 0o777 == 0o755
+    assert next(snapshot.glob("*.zim")).read_bytes() == payload
+    assert not list(state.config.staging_root.glob(".local-import-*"))
+    with pytest.raises(ManagerError, match="already has an installed snapshot"):
+        state.import_spec("practical_cooking", version, len(payload))
+
+
+def test_local_import_rejects_short_body_and_removes_owned_staging(tmp_path: Path) -> None:
+    payload = b"tiny approved zim"
+    state = ManagerState(_manager_config(tmp_path, registry_path=_tiny_registry(tmp_path, payload)))
+    spec = state.import_spec("practical_cooking", "2026-11", len(payload))
+    directory = state.begin_import(spec, REQUEST_ID)
+
+    with pytest.raises(ManagerError, match="ended before") as error:
+        state.receive_import(spec, io.BytesIO(payload[:-1]), directory)
+    state.abort_import(directory, error.value)
+
+    assert state.operation.state == "failed"
+    assert state.operation.error_code == "upload_interrupted"
+    assert not directory.exists()
+
+
+def test_local_import_invalid_archive_fails_without_publish_or_residue(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    payload = b"not a zim archive"
+    monkeypatch.setattr(
+        manager_module,
+        "validate_with_zimcheck",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AcquisitionError("hostile output")),
+    )
+    state = ManagerState(_manager_config(tmp_path, registry_path=_tiny_registry(tmp_path, payload)))
+    spec = state.import_spec("practical_cooking", "2026-11", len(payload))
+    directory = state.begin_import(spec, REQUEST_ID)
+    state.receive_import(spec, io.BytesIO(payload), directory)
+    deadline = time.monotonic() + 5
+    while state.operation.state == "running" and time.monotonic() < deadline:
+        time.sleep(0.01)
+
+    assert state.operation.state == "failed"
+    assert state.operation.detail == "local library validation failed"
+    assert state.operation.error_code == "import_validation_failed"
+    assert not list(state.config.archive_root.glob("**/*.zim"))
+    assert not list(state.config.staging_root.glob(".local-import-*"))
+
+
+def test_local_import_cancel_during_receive_is_retryable_and_cleans(tmp_path: Path) -> None:
+    payload = b"tiny approved zim"
+    state = ManagerState(_manager_config(tmp_path, registry_path=_tiny_registry(tmp_path, payload)))
+    spec = state.import_spec("practical_cooking", "2026-11", len(payload))
+    directory = state.begin_import(spec, REQUEST_ID)
+    state.cancel_requested.set()
+
+    with pytest.raises(manager_module.AcquisitionCancelled) as error:
+        state.receive_import(spec, io.BytesIO(payload), directory)
+    state.abort_import(directory, error.value)
+
+    assert state.operation.state == "cancelled"
+    assert state.operation.retryable is True
+    assert not directory.exists()
+
+
+def test_cancel_requires_exact_current_operation_id_and_rejects_stale_tab(
+    tmp_path: Path,
+) -> None:
+    payload = b"tiny approved zim"
+    state = ManagerState(_manager_config(tmp_path, registry_path=_tiny_registry(tmp_path, payload)))
+    spec = state.import_spec("practical_cooking", "2026-11", len(payload))
+    first = state.begin_import(spec, "c" * 43)
+    stale_id = state.operation.operation_id
+    assert isinstance(stale_id, str) and len(stale_id) == 43
+    state.abort_import(first, AcquisitionError("interrupted"))
+    second = state.begin_import(spec, "d" * 43)
+    current_id = state.operation.operation_id
+    assert isinstance(current_id, str) and current_id != stale_id
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _handler(state))
+    origin = f"http://127.0.0.1:{server.server_port}"
+    state.config = replace(state.config, manager_origin=origin)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+
+        def cancel(operation_id: object) -> tuple[int, dict[str, object]]:
+            request = Request(
+                f"{origin}/api/libraries/cancel",
+                data=json.dumps({"operation_id": operation_id}).encode(),
+                method="POST",
+                headers={
+                    "Authorization": f"Bearer {TOKEN}",
+                    "Content-Type": "application/json",
+                    "Origin": origin,
+                    "X-TangleArk-CSRF": TOKEN,
+                },
+            )
+            try:
+                with urlopen(request) as response:
+                    return response.status, json.load(response)
+            except HTTPError as error:
+                return error.code, json.load(error)
+
+        status, body = cancel("invalid")
+        assert status == 400
+        assert body["error"] == "a valid operation_id is required"
+        assert not state.cancel_requested.is_set()
+
+        status, body = cancel(stale_id)
+        assert status == 409
+        assert body["operation"]["operation_id"] == current_id
+        assert body["operation"]["state"] == "running"
+        assert not state.cancel_requested.is_set()
+
+        status, body = cancel(current_id)
+        assert status == 202
+        assert body["operation"]["operation_id"] == current_id
+        assert state.cancel_requested.is_set()
+    finally:
+        state.abort_import(second, manager_module.AcquisitionCancelled("cancelled"))
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+    assert state.operation.operation_id == current_id
+    assert state.operation.state == "cancelled"
+
+
+def test_import_client_abort_after_receipt_does_not_cancel_validation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    payload = b"tiny approved zim"
+    identity = "based.cooking_en_all"
+    version = "2026-11"
+    validation_started = threading.Event()
+    release_validation = threading.Event()
+
+    def blocking_validation(*args, **kwargs):
+        validation_started.set()
+        assert release_validation.wait(timeout=5)
+        return _valid_zimcheck_result()
+
+    monkeypatch.setattr(manager_module, "validate_with_zimcheck", blocking_validation)
+    state = ManagerState(
+        _manager_config(
+            tmp_path,
+            registry_path=_tiny_registry(tmp_path, payload),
+            reload_callback=lambda: _kiwix_catalog(f"{identity}_{version}"),
+        )
+    )
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _handler(state))
+    origin = f"http://127.0.0.1:{server.server_port}"
+    state.config = replace(state.config, manager_origin=origin)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    connection = http.client.HTTPConnection("127.0.0.1", server.server_port)
+    try:
+        connection.putrequest("POST", "/api/libraries/import")
+        connection.putheader("Authorization", f"Bearer {TOKEN}")
+        connection.putheader("Origin", origin)
+        connection.putheader("X-TangleArk-CSRF", TOKEN)
+        connection.putheader("Content-Type", "application/octet-stream")
+        connection.putheader("Content-Length", str(len(payload)))
+        connection.putheader("X-TangleArk-Collection-Id", "practical_cooking")
+        connection.putheader("X-TangleArk-Version", version)
+        connection.putheader("X-TangleArk-Request-Id", REQUEST_ID)
+        connection.endheaders(payload)
+        connection.close()
+
+        assert validation_started.wait(timeout=5)
+        status_request = Request(
+            f"{origin}/api/status", headers={"Authorization": f"Bearer {TOKEN}"}
+        )
+        with urlopen(status_request) as response:
+            operation = json.load(response)["operation"]
+        operation_id = operation["operation_id"]
+        assert operation["request_id"] == REQUEST_ID
+        assert operation["state"] == "running"
+        assert operation["phase"] == "validating"
+        assert isinstance(operation_id, str) and len(operation_id) == 43
+        assert not state.cancel_requested.is_set()
+
+        cancel_request = Request(
+            f"{origin}/api/libraries/cancel",
+            data=json.dumps({"operation_id": operation_id}).encode(),
+            method="POST",
+            headers={
+                "Authorization": f"Bearer {TOKEN}",
+                "Content-Type": "application/json",
+                "Origin": origin,
+                "X-TangleArk-CSRF": TOKEN,
+            },
+        )
+        with urlopen(cancel_request) as response:
+            assert response.status == 202
+            assert json.load(response)["operation"]["operation_id"] == operation_id
+        release_validation.set()
+
+        deadline = time.monotonic() + 5
+        while state.operation.state == "running" and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert state.operation.operation_id == operation_id
+        assert state.operation.state == "cancelled"
+        assert not list(state.config.archive_root.glob("**/*.zim"))
+        assert not list(state.config.staging_root.glob(".local-import-*"))
+    finally:
+        release_validation.set()
+        connection.close()
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
+def test_exact_id_cancel_remains_effective_during_import_promotion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    payload = b"tiny approved zim"
+    promotion_started = threading.Event()
+    monkeypatch.setattr(
+        manager_module,
+        "validate_with_zimcheck",
+        lambda *args, **kwargs: _valid_zimcheck_result(),
+    )
+
+    def blocked_promotion(*args, cancel_requested, **kwargs):
+        promotion_started.set()
+        deadline = time.monotonic() + 5
+        while not cancel_requested() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        if cancel_requested():
+            raise manager_module.AcquisitionCancelled("cancelled during promotion")
+        pytest.fail("promotion did not observe cancellation")
+
+    monkeypatch.setattr(manager_module, "_adopt_snapshot_locked", blocked_promotion)
+    state = ManagerState(_manager_config(tmp_path, registry_path=_tiny_registry(tmp_path, payload)))
+    spec = state.import_spec("practical_cooking", "2026-11", len(payload))
+    directory = state.begin_import(spec, REQUEST_ID)
+    operation_id = state.operation.operation_id
+    state.receive_import(spec, io.BytesIO(payload), directory)
+    assert promotion_started.wait(timeout=5)
+
+    state.cancel_operation(operation_id)
+    deadline = time.monotonic() + 5
+    while state.operation.state == "running" and time.monotonic() < deadline:
+        time.sleep(0.01)
+
+    assert state.operation.operation_id == operation_id
+    assert state.operation.state == "cancelled"
+    assert not list(state.config.archive_root.glob("**/*.zim"))
+    assert not list(state.config.staging_root.glob(".local-import-*"))
+
+
+def test_cancel_after_import_adoption_is_rejected_after_commit_before_activation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    payload = b"tiny approved zim"
+    adopted = threading.Event()
+    release_adoption = threading.Event()
+    monkeypatch.setattr(
+        manager_module,
+        "validate_with_zimcheck",
+        lambda *args, **kwargs: _valid_zimcheck_result(),
+    )
+    original_adopt = manager_module._adopt_snapshot_locked
+
+    def adopt_then_pause(*args, **kwargs):
+        result = original_adopt(*args, **kwargs)
+        adopted.set()
+        assert release_adoption.wait(timeout=5)
+        return result
+
+    monkeypatch.setattr(manager_module, "_adopt_snapshot_locked", adopt_then_pause)
+    state = ManagerState(
+        _manager_config(
+            tmp_path,
+            registry_path=_tiny_registry(tmp_path, payload),
+            reload_callback=lambda: _kiwix_catalog("based.cooking_en_all_2026-11"),
+        )
+    )
+    spec = state.import_spec("practical_cooking", "2026-11", len(payload))
+    directory = state.begin_import(spec, REQUEST_ID)
+    operation_id = state.operation.operation_id
+    state.receive_import(spec, io.BytesIO(payload), directory)
+    assert adopted.wait(timeout=5)
+
+    assert state.operation.phase == "committing"
+    assert state.operation.cancellable is False
+    with pytest.raises(manager_module.OperationConflict, match="current running operation"):
+        state.cancel_operation(operation_id)
+    assert not state.cancel_requested.is_set()
+    release_adoption.set()
+    deadline = time.monotonic() + 5
+    while state.operation.state == "running" and time.monotonic() < deadline:
+        time.sleep(0.01)
+
+    assert state.operation.operation_id == operation_id
+    assert state.operation.state == "succeeded"
+    assert state.operation.cancellable is False
+    assert active_version(state.config.archive_root, "based.cooking_en_all") == "2026-11"
+
+
+def test_cancel_during_activation_is_rejected_after_atomic_commit_boundary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    payload = b"tiny approved zim"
+    identity = "based.cooking_en_all"
+    version = "2026-11"
+    activation_started = threading.Event()
+    release_activation = threading.Event()
+    monkeypatch.setattr(
+        manager_module,
+        "validate_with_zimcheck",
+        lambda *args, **kwargs: _valid_zimcheck_result(),
+    )
+
+    def blocked_reload() -> bytes:
+        activation_started.set()
+        assert release_activation.wait(timeout=5)
+        return _kiwix_catalog(f"{identity}_{version}")
+
+    state = ManagerState(
+        _manager_config(
+            tmp_path,
+            registry_path=_tiny_registry(tmp_path, payload),
+            reload_callback=blocked_reload,
+        )
+    )
+    spec = state.import_spec("practical_cooking", version, len(payload))
+    directory = state.begin_import(spec, REQUEST_ID)
+    operation_id = state.operation.operation_id
+    state.receive_import(spec, io.BytesIO(payload), directory)
+    assert activation_started.wait(timeout=5)
+    assert state.operation.phase == "activating"
+    assert state.operation.cancellable is False
+
+    with pytest.raises(manager_module.OperationConflict, match="current running operation"):
+        state.cancel_operation(operation_id)
+    assert not state.cancel_requested.is_set()
+    release_activation.set()
+    deadline = time.monotonic() + 5
+    while state.operation.state == "running" and time.monotonic() < deadline:
+        time.sleep(0.01)
+
+    assert state.operation.operation_id == operation_id
+    assert state.operation.state == "succeeded"
+    assert active_version(state.config.archive_root, identity) == version
+
+
+def test_online_cancel_before_final_promotion_commit_prevents_publication(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state = _state(tmp_path, lambda: pytest.fail("cancelled install must not activate"))
+    acquired = threading.Event()
+    release_acquisition = threading.Event()
+
+    def acquire(*args, **kwargs):
+        acquired.set()
+        assert release_acquisition.wait(timeout=5)
+        kwargs["before_commit"]()
+        pytest.fail("accepted cancellation must prevent online promotion")
+
+    monkeypatch.setattr(manager_module, "acquire_collection", acquire)
+    state.start_fetch("fixture")
+    operation_id = state.operation.operation_id
+    assert acquired.wait(timeout=5)
+
+    state.cancel_operation(operation_id)
+    release_acquisition.set()
+    deadline = time.monotonic() + 5
+    while state.operation.state == "running" and time.monotonic() < deadline:
+        time.sleep(0.01)
+
+    assert state.operation.operation_id == operation_id
+    assert state.operation.state == "cancelled"
+    assert state.operation.cancellable is False
+    assert active_version(state.config.archive_root, "fixture") is None
+    assert not (state.config.archive_root / "fixture" / "2026-12").exists()
+
+
+def test_two_tabs_with_same_import_metadata_keep_request_ownership_distinct(
+    tmp_path: Path,
+) -> None:
+    payload = b"tiny approved zim"
+    state = ManagerState(_manager_config(tmp_path, registry_path=_tiny_registry(tmp_path, payload)))
+    spec = state.import_spec("practical_cooking", "2026-11", len(payload))
+    first = state.begin_import(spec, REQUEST_ID)
+    first_operation_id = state.operation.operation_id
+    assert state.operation.request_id == REQUEST_ID
+
+    with pytest.raises(ManagerError, match="another library mutation"):
+        state.begin_import(spec, "c" * 43)
+
+    assert state.operation.operation_id == first_operation_id
+    assert state.operation.request_id == REQUEST_ID
+    assert state.operation.request_id != "c" * 43
+    assert list(state.config.staging_root.glob(".local-import-*")) == [first]
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _handler(state))
+    origin = f"http://127.0.0.1:{server.server_port}"
+    state.config = replace(state.config, manager_origin=origin)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        request = Request(
+            f"{origin}/api/libraries/import",
+            data=payload,
+            method="POST",
+            headers={
+                "Authorization": f"Bearer {TOKEN}",
+                "Content-Type": "application/octet-stream",
+                "Origin": origin,
+                "X-TangleArk-CSRF": TOKEN,
+                "X-TangleArk-Collection-Id": "practical_cooking",
+                "X-TangleArk-Version": "2026-11",
+                "X-TangleArk-Request-Id": "c" * 43,
+            },
+        )
+        with pytest.raises(HTTPError) as error:
+            urlopen(request)
+        assert error.value.code == 409
+        conflict = json.load(error.value)["operation"]
+        assert conflict["operation_id"] == first_operation_id
+        assert conflict["request_id"] == REQUEST_ID
+        assert conflict["request_id"] != "c" * 43
+    finally:
+        state.abort_import(first, AcquisitionError("interrupted"))
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
+def test_local_zimcheck_runner_bounds_output_and_honors_cancel(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(manager_module, "_MAX_ZIMCHECK_OUTPUT_BYTES", 32)
+    with pytest.raises(AcquisitionError, match="output exceeded"):
+        manager_module._bounded_process_runner(
+            [sys.executable, "-c", "print('x' * 1000)"],
+            timeout=5,
+            env={},
+            cancel_requested=lambda: False,
+        )
+    with pytest.raises(manager_module.AcquisitionCancelled):
+        manager_module._bounded_process_runner(
+            [sys.executable, "-c", "import time; time.sleep(5)"],
+            timeout=5,
+            env={},
+            cancel_requested=lambda: True,
+        )
+
+
+def test_local_import_http_requires_auth_csrf_and_unambiguous_framing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    payload = b"tiny approved zim"
+    identity = "based.cooking_en_all"
+    version = "2026-11"
+    monkeypatch.setattr(
+        manager_module,
+        "validate_with_zimcheck",
+        lambda *args, **kwargs: _valid_zimcheck_result(),
+    )
+    state = ManagerState(
+        _manager_config(
+            tmp_path,
+            registry_path=_tiny_registry(tmp_path, payload),
+            manager_origin="http://127.0.0.1:8081",
+            reload_callback=lambda: _kiwix_catalog(f"{identity}_{version}"),
+        )
+    )
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _handler(state))
+    origin = f"http://127.0.0.1:{server.server_port}"
+    state.config = replace(state.config, manager_origin=origin)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        request = Request(
+            f"{origin}/api/libraries/import",
+            data=payload,
+            method="POST",
+            headers={
+                "Content-Type": "application/octet-stream",
+                "Origin": origin,
+                "X-TangleArk-Collection-Id": "practical_cooking",
+                "X-TangleArk-Version": version,
+                "X-TangleArk-Request-Id": REQUEST_ID,
+            },
+        )
+        with pytest.raises(HTTPError) as error:
+            urlopen(request)
+        assert error.value.code == 403
+
+        connection = http.client.HTTPConnection("127.0.0.1", server.server_port)
+        connection.putrequest("POST", "/api/libraries/import", skip_host=True)
+        connection.putheader("Host", f"127.0.0.1:{server.server_port}")
+        connection.putheader("Authorization", f"Bearer {TOKEN}")
+        connection.putheader("Origin", origin)
+        connection.putheader("X-TangleArk-CSRF", TOKEN)
+        connection.putheader("Content-Type", "application/octet-stream")
+        connection.putheader("Content-Length", str(len(payload)))
+        connection.putheader("Content-Length", str(len(payload)))
+        connection.putheader("X-TangleArk-Collection-Id", "practical_cooking")
+        connection.putheader("X-TangleArk-Version", version)
+        connection.putheader("X-TangleArk-Request-Id", REQUEST_ID)
+        connection.endheaders(payload)
+        response = connection.getresponse()
+        assert response.status == 400
+        assert json.loads(response.read())["error_code"] == "upload_rejected"
+        connection.close()
+
+        connection = http.client.HTTPConnection("127.0.0.1", server.server_port)
+        connection.putrequest("POST", "/api/libraries/import", skip_host=True)
+        connection.putheader("Host", f"127.0.0.1:{server.server_port}")
+        connection.putheader("Authorization", f"Bearer {TOKEN}")
+        connection.putheader("Origin", origin)
+        connection.putheader("X-TangleArk-CSRF", TOKEN)
+        connection.putheader("Content-Type", "application/octet-stream")
+        connection.putheader("Transfer-Encoding", "chunked")
+        connection.putheader("X-TangleArk-Collection-Id", "practical_cooking")
+        connection.putheader("X-TangleArk-Version", version)
+        connection.putheader("X-TangleArk-Request-Id", REQUEST_ID)
+        connection.endheaders(b"1\r\nx\r\n0\r\n\r\n")
+        response = connection.getresponse()
+        assert response.status == 400
+        assert json.loads(response.read())["error_code"] == "upload_rejected"
+        connection.close()
+
+        for invalid_request_id in (None, "short"):
+            headers = {
+                "Authorization": f"Bearer {TOKEN}",
+                "Content-Type": "application/octet-stream",
+                "Origin": origin,
+                "X-TangleArk-CSRF": TOKEN,
+                "X-TangleArk-Collection-Id": "practical_cooking",
+                "X-TangleArk-Version": version,
+            }
+            if invalid_request_id is not None:
+                headers["X-TangleArk-Request-Id"] = invalid_request_id
+            request = Request(
+                f"{origin}/api/libraries/import",
+                data=payload,
+                method="POST",
+                headers=headers,
+            )
+            with pytest.raises(HTTPError) as error:
+                urlopen(request)
+            assert error.value.code == 400
+            assert json.load(error.value)["error_code"] == "upload_rejected"
+            assert state.operation.state == "idle"
+
+        connection = http.client.HTTPConnection("127.0.0.1", server.server_port)
+        connection.putrequest("POST", "/api/libraries/import", skip_host=True)
+        connection.putheader("Host", f"127.0.0.1:{server.server_port}")
+        connection.putheader("Authorization", f"Bearer {TOKEN}")
+        connection.putheader("Origin", origin)
+        connection.putheader("X-TangleArk-CSRF", TOKEN)
+        connection.putheader("Content-Type", "application/octet-stream")
+        connection.putheader("Content-Length", str(len(payload)))
+        connection.putheader("X-TangleArk-Collection-Id", "practical_cooking")
+        connection.putheader("X-TangleArk-Version", version)
+        connection.putheader("X-TangleArk-Request-Id", REQUEST_ID)
+        connection.putheader("X-TangleArk-Request-Id", "c" * 43)
+        connection.endheaders(payload)
+        response = connection.getresponse()
+        assert response.status == 400
+        assert json.loads(response.read())["error_code"] == "upload_rejected"
+        assert state.operation.state == "idle"
+        connection.close()
+
+        request = Request(
+            f"{origin}/api/libraries/import",
+            data=payload,
+            method="POST",
+            headers={
+                "Authorization": f"Bearer {TOKEN}",
+                "Content-Type": "application/octet-stream",
+                "Origin": origin,
+                "X-TangleArk-CSRF": TOKEN,
+                "X-TangleArk-Collection-Id": "practical_cooking",
+                "X-TangleArk-Version": version,
+                "X-TangleArk-Request-Id": REQUEST_ID,
+                "X-TangleArk-Filename": "../../outside.zim",
+            },
+        )
+        with urlopen(request) as response:
+            assert response.status == 202
+            accepted = json.load(response)["operation"]
+        assert accepted["request_id"] == REQUEST_ID
+        assert accepted["operation_id"] == state.operation.operation_id
+        deadline = time.monotonic() + 5
+        while state.operation.state == "running" and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert state.operation.state == "succeeded"
+        assert not (tmp_path / "outside.zim").exists()
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
+def test_settings_prefix_cookie_and_capability_paths_match_public_contract(tmp_path: Path) -> None:
+    state = ManagerState(
+        _manager_config(
+            tmp_path,
+            manager_origin="http://127.0.0.1:8081",
+            browser_manager_url="http://127.0.0.1:8081/settings/",
+        )
+    )
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _handler(state))
+    origin = f"http://127.0.0.1:{server.server_port}"
+    state.config = replace(
+        state.config,
+        manager_origin=origin,
+        browser_manager_url=f"{origin}/settings/",
+    )
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        request = Request(
+            f"{origin}/settings/api/auth/login",
+            data=json.dumps({"password": TOKEN}).encode(),
+            method="POST",
+            headers={"Content-Type": "application/json", "Origin": origin},
+        )
+        with urlopen(request) as response:
+            auth = json.load(response)
+            cookie = response.headers["Set-Cookie"]
+        assert "Path=/settings/" in cookie
+        assert "HttpOnly" in cookie
+        assert "Secure" not in cookie
+        assert "bearer" not in auth
+
+        request = Request(
+            f"{origin}/settings/api/status",
+            headers={"Cookie": cookie.split(";", 1)[0]},
+        )
+        with urlopen(request) as response:
+            status = json.load(response)
+        capability = status["capabilities"]["local_library_import"]
+        assert capability["enabled"] is True
+        assert capability["path"] == "/settings/api/libraries/import"
+        assert capability["content_type"] == "application/octet-stream"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
+def test_local_import_preflight_rejects_low_disk_and_symlinked_staging(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    payload = b"tiny approved zim"
+    registry = _tiny_registry(tmp_path, payload)
+    state = ManagerState(_manager_config(tmp_path, registry_path=registry))
+    monkeypatch.setattr(
+        manager_module.shutil,
+        "disk_usage",
+        lambda _path: SimpleNamespace(free=0, total=1, used=1),
+    )
+    with pytest.raises(ManagerError, match="insufficient free space"):
+        state.import_spec("practical_cooking", "2026-11", len(payload))
+
+    other = tmp_path / "other-staging"
+    other.mkdir()
+    staging = tmp_path / "unsafe-staging"
+    staging.symlink_to(other, target_is_directory=True)
+    with pytest.raises(ManagerError, match="staging root is unsafe"):
+        ManagerState(
+            _manager_config(
+                tmp_path / "unsafe-state",
+                registry_path=registry,
+                staging_root=staging,
+            )
+        )
+
+
+def test_manager_startup_cleans_only_owned_stale_import_directories(tmp_path: Path) -> None:
+    staging = tmp_path / "staging"
+    stale = staging / ".local-import-stale"
+    unrelated = staging / "operator-files"
+    stale.mkdir(parents=True)
+    unrelated.mkdir()
+    (stale / "upload.zim").write_bytes(b"partial")
+    (unrelated / "keep").write_text("keep", encoding="utf-8")
+
+    ManagerState(_manager_config(tmp_path, staging_root=staging))
+
+    assert not stale.exists()
+    assert (unrelated / "keep").read_text(encoding="utf-8") == "keep"
+
+
 def test_retired_public_share_routes_are_not_available(manager_server: str) -> None:
     request = Request(
         f"{manager_server}/api/share/qr.svg",
@@ -595,10 +1408,12 @@ def test_manager_assets_use_strict_csp_and_no_html_injection_sink(manager_server
     assert "transfer.expected_bytes" not in script
     assert "Manager token" not in html
     assert "localStorage" not in script
-    assert "sessionBearer" in script
+    assert "sessionBearer" not in script
+    assert "sessionCsrf" in script
+    assert "Authorization" not in script
     assert "sessionCsrf" in script
     assert "renderAuth('signed-in')" in script
-    assert "const liveMode=await fetchAuthMode()" in script
+    assert "const liveState=await fetchAuthState()" in script
     assert "if(liveMode!==authMode){renderAuth(liveMode)" in script
     assert "Settings protection changed while this page was open" in script
     assert "catch(error){await initializeAuth();authStatus.textContent=error.message}" in script
@@ -674,7 +1489,11 @@ def test_fresh_settings_password_onboarding_issues_ephemeral_session(tmp_path: P
     thread.start()
     try:
         with urlopen(f"{origin}/api/auth/state") as response:
-            assert json.load(response) == {"mode": "setup"}
+            assert json.load(response) == {
+                "mode": "setup",
+                "authenticated": False,
+                "csrf": None,
+            }
         request = Request(
             f"{origin}/api/auth/setup",
             data=json.dumps(
@@ -688,16 +1507,19 @@ def test_fresh_settings_password_onboarding_issues_ephemeral_session(tmp_path: P
         )
         with urlopen(request) as response:
             session = json.load(response)
-        assert session["bearer"] != session["csrf"]
+            cookie = response.headers["Set-Cookie"]
+        assert session == {"authenticated": True, "csrf": session["csrf"]}
+        assert "HttpOnly" in cookie
+        assert "SameSite=Strict" in cookie
+        cookie_value = cookie.split(";", 1)[0]
         assert TOKEN not in session.values()
         audit = state.config.audit_path.read_text(encoding="utf-8")
         assert "friendly settings password" not in audit
-        assert session["bearer"] not in audit
         assert session["csrf"] not in audit
 
         request = Request(
             f"{origin}/api/status",
-            headers={"Authorization": f"Bearer {session['bearer']}"},
+            headers={"Cookie": cookie_value},
         )
         with urlopen(request) as response:
             assert json.load(response)["release"]["version"] == "Unknown"
@@ -707,7 +1529,7 @@ def test_fresh_settings_password_onboarding_issues_ephemeral_session(tmp_path: P
             data=b"{}",
             method="POST",
             headers={
-                "Authorization": f"Bearer {session['bearer']}",
+                "Cookie": cookie_value,
                 "Content-Type": "application/json",
                 "Origin": origin,
                 "X-TangleArk-CSRF": "wrong",
@@ -716,6 +1538,26 @@ def test_fresh_settings_password_onboarding_issues_ephemeral_session(tmp_path: P
         with pytest.raises(HTTPError) as error:
             urlopen(request)
         assert error.value.code == 403
+
+        request = Request(
+            f"{origin}/api/auth/logout",
+            data=b"{}",
+            method="POST",
+            headers={
+                "Cookie": cookie_value,
+                "Content-Type": "application/json",
+                "Origin": origin,
+                "X-TangleArk-CSRF": session["csrf"],
+            },
+        )
+        with urlopen(request) as response:
+            assert json.load(response) == {"authenticated": False, "csrf": None}
+            assert "Max-Age=0" in response.headers["Set-Cookie"]
+
+        request = Request(f"{origin}/api/status", headers={"Cookie": cookie_value})
+        with pytest.raises(HTTPError) as error:
+            urlopen(request)
+        assert error.value.code == 401
     finally:
         server.shutdown()
         server.server_close()
@@ -1117,6 +1959,7 @@ def test_manager_install_promotes_and_activates_verified_result(
     finished = threading.Event()
 
     def acquire(*args, **kwargs):
+        kwargs["before_commit"]()
         return result
 
     monkeypatch.setattr(manager_module, "acquire_collection", acquire)
@@ -1362,10 +2205,11 @@ def test_manager_forwards_discovered_target_to_verified_acquisition(
 
     def acquire(*args, **kwargs):
         captured.update(kwargs)
+        kwargs["before_commit"]()
         return result
 
     monkeypatch.setattr(manager_module, "acquire_collection", acquire)
-    monkeypatch.setattr(state, "_activate", lambda collection_id, version: None)
+    monkeypatch.setattr(state, "_activate", lambda collection_id, version, **kwargs: None)
     finished = threading.Event()
     original_finish = state._finish
 
@@ -1488,8 +2332,11 @@ def test_manager_restart_durably_records_interrupted_install(tmp_path: Path) -> 
     )
 
     persisted = json.loads(operation_path.read_text(encoding="utf-8"))
-    assert state.operation.state == "interrupted"
-    assert persisted["state"] == "interrupted"
+    assert state.operation.state == "failed"
+    assert state.operation.cancellable is False
+    assert state.operation.error_code == "interrupted"
+    assert state.operation.retryable is True
+    assert persisted["state"] == "failed"
     assert persisted["finished_at"]
     assert '"event": "library_install_interrupted"' in state.config.audit_path.read_text(
         encoding="utf-8"

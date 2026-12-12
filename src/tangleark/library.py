@@ -10,7 +10,7 @@ import re
 import shutil
 import stat
 import tempfile
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -27,6 +27,8 @@ _IDENTITY = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
 _MAX_MANIFEST_BYTES = 1_048_576
 _MAX_VALIDATION_REPORT_BYTES = 16_777_216
+_SERVING_DIRECTORY_MODE = 0o755
+_IMMUTABLE_EVIDENCE_MODE = 0o444
 
 
 class LibraryError(RuntimeError):
@@ -69,6 +71,7 @@ def adopt_snapshot(
     *,
     activate: bool = False,
     replace_active_path: Path | None = None,
+    before_commit: Callable[[], None] | None = None,
 ) -> InstalledSnapshot:
     """Adopt a previously verified snapshot under the archive-wide mutation lease."""
     with mutation_lease(archive_root):
@@ -79,6 +82,7 @@ def adopt_snapshot(
             version,
             activate=activate,
             replace_active_path=replace_active_path,
+            before_commit=before_commit,
         )
 
 
@@ -90,6 +94,8 @@ def _adopt_snapshot_locked(
     *,
     activate: bool = False,
     replace_active_path: Path | None = None,
+    cancel_requested: Callable[[], bool] | None = None,
+    before_commit: Callable[[], None] | None = None,
 ) -> InstalledSnapshot:
     """Adopt a previously verified snapshot into a new, read-only inode.
 
@@ -166,6 +172,7 @@ def _adopt_snapshot_locked(
     if collection_root.exists() and (collection_root.is_symlink() or not collection_root.is_dir()):
         raise LibraryError(f"collection path is unsafe: {collection_root}")
     collection_root.mkdir(exist_ok=True)
+    os.chmod(collection_root, _SERVING_DIRECTORY_MODE)
     target = collection_root / version
     if target.exists():
         raise LibraryError(f"refusing to replace existing snapshot: {target}")
@@ -178,19 +185,39 @@ def _adopt_snapshot_locked(
     try:
         temporary = Path(tempfile.mkdtemp(prefix=f".{version}.adopt-", dir=collection_root))
         adopted_archive = temporary / filename
-        _copy_verified_zim(archive, adopted_archive, digest)
-        (temporary / manifest_path.name).write_bytes(manifest_bytes)
-        (temporary / report_path.name).write_bytes(report_bytes)
+        _copy_verified_zim(
+            archive,
+            adopted_archive,
+            digest,
+            cancel_requested=cancel_requested,
+        )
+        adopted_manifest = temporary / manifest_path.name
+        adopted_report = temporary / report_path.name
+        adopted_manifest.write_bytes(manifest_bytes)
+        adopted_report.write_bytes(report_bytes)
+        os.chmod(adopted_manifest, _IMMUTABLE_EVIDENCE_MODE)
+        os.chmod(adopted_report, _IMMUTABLE_EVIDENCE_MODE)
         for path in temporary.iterdir():
             with path.open("rb") as stream:
                 os.fsync(stream.fileno())
+        # tempfile.mkdtemp deliberately creates private 0700 staging. Only after every
+        # immutable byte is complete and durable may the directory become Kiwix-readable.
+        os.chmod(temporary, _SERVING_DIRECTORY_MODE)
         _fsync_directory(temporary)
+        if cancel_requested is not None and cancel_requested():
+            raise LibraryError("snapshot adoption cancelled")
+        if before_commit is not None:
+            before_commit()
         os.replace(temporary, target)
         _fsync_directory(collection_root)
     except (OSError, LibraryError) as error:
         if temporary is not None:
             shutil.rmtree(temporary, ignore_errors=True)
         raise LibraryError(f"cannot adopt verified snapshot: {error}") from error
+    except Exception:
+        if temporary is not None:
+            shutil.rmtree(temporary, ignore_errors=True)
+        raise
 
     try:
         if activate:
@@ -664,7 +691,13 @@ def _open_bounded_regular_file_at(
         raise
 
 
-def _copy_verified_zim(source: Path, destination: Path, expected_digest: str) -> None:
+def _copy_verified_zim(
+    source: Path,
+    destination: Path,
+    expected_digest: str,
+    *,
+    cancel_requested: Callable[[], bool] | None = None,
+) -> None:
     """Copy and hash a stable source into a new read-only inode."""
     digest = hashlib.sha256()
     source_descriptor = -1
@@ -685,6 +718,8 @@ def _copy_verified_zim(source: Path, destination: Path, expected_digest: str) ->
             destination_descriptor = -1
             copied = 0
             for chunk in iter(lambda: source_stream.read(1024 * 1024), b""):
+                if cancel_requested is not None and cancel_requested():
+                    raise LibraryError("snapshot adoption cancelled")
                 digest.update(chunk)
                 destination_stream.write(chunk)
                 copied += len(chunk)

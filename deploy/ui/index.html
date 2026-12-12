@@ -1484,6 +1484,8 @@
         let pendingLibraryAction = null;
         let operationTimer = null;
         let localUploadController = null;
+        let localUploadOperationId = null;
+        let localCancelRequested = false;
         let pendingSupportReport = "";
         let currentHelpRoute = "";
         let helpViewStack = [];
@@ -1581,6 +1583,10 @@
 
         function boundedText(value, limit = 500) {
           return typeof value === "string" && value.length <= limit ? value : null;
+        }
+
+        function validOperationId(value) {
+          return typeof value === "string" && /^[A-Za-z0-9_-]{43}$/.test(value) ? value : null;
         }
 
         function libraryProjection(value) {
@@ -1931,6 +1937,9 @@
             capabilities?.contract_version !== 1
             || !actions || actionNames.some((name) => typeof actions[name] !== "boolean")
             || !operation || !operationStates.includes(operation.state)
+            || (operation.state === "idle"
+              ? operation.operation_id !== null
+              : !validOperationId(operation.operation_id))
             || !phases.includes(operation.phase)
             || !(operation.action === null || ["install", "import", "activate", "remove"].includes(operation.action))
             || !(operation.collection_id === null || boundedText(operation.collection_id, 160))
@@ -1958,6 +1967,7 @@
               local_library_import: validImport ? localImport : null
             },
             operation: {
+              operation_id: operation.operation_id,
               state: operation.state,
               action: operation.action,
               collection_id: operation.collection_id,
@@ -2028,6 +2038,12 @@
           pendingLibraryAction = null;
         }
 
+        function clearLibraryAuthSecrets() {
+          libraryPassword.value = "";
+          libraryConfirmation.value = "";
+          libraryAccessCode.value = "";
+        }
+
         function actionGate(name) {
           return publicLibraryProjection?.capabilities[name] === true
             && authenticatedStatus?.capabilities.library_actions[name] === true;
@@ -2070,8 +2086,13 @@
             path = "/libraries/remove";
             payload = { collection_id: snapshot.collection_id, version: snapshot.version };
           } else if (action === "cancel") {
+            const operation = authenticatedStatus?.operation;
+            if (operation?.state !== "running" || !validOperationId(operation.operation_id)) {
+              libraryCatalogStatus.textContent = "The manager did not provide a cancellable operation receipt.";
+              return;
+            }
             path = "/libraries/cancel";
-            payload = {};
+            payload = { operation_id: operation.operation_id };
           } else {
             return;
           }
@@ -2250,6 +2271,85 @@
           localInstallLink.hidden = true;
         }
 
+        function wait(milliseconds) {
+          return new Promise((resolve) => setTimeout(resolve, milliseconds));
+        }
+
+        async function readProtectedStatus() {
+          const status = protectedStatus(await settingsRequest("/status"));
+          if (!status) throw new Error("Library Settings returned an unsupported operation contract.");
+          return status;
+        }
+
+        async function discoverLocalUploadOperation(library, controller, baselineOperationId) {
+          while (localUploadController === controller && !controller.signal.aborted) {
+            const status = await readProtectedStatus();
+            const operation = status.operation;
+            if (
+              operation.state === "running"
+              && operation.action === "import"
+              && operation.collection_id === library.id
+              && operation.version === library.version
+              && operation.operation_id !== baselineOperationId
+            ) {
+              if (localUploadOperationId && localUploadOperationId !== operation.operation_id) {
+                throw new Error("Library Settings returned mismatched operation receipts.");
+              }
+              localUploadOperationId = operation.operation_id;
+              localInstallCancel.hidden = false;
+              localInstallCancel.disabled = false;
+              return operation.operation_id;
+            }
+            await wait(250);
+          }
+          return null;
+        }
+
+        async function pollOperationToTerminal(operationId) {
+          for (let attempt = 0; attempt < 240; attempt += 1) {
+            const status = await readProtectedStatus();
+            const operation = status.operation;
+            if (operation.operation_id !== operationId) {
+              throw new Error("The manager rejected a stale operation receipt; refresh before retrying.");
+            }
+            authenticatedStatus = status;
+            if (operation.state !== "running") return operation;
+            await wait(500);
+          }
+          throw new Error("Cancellation is still pending. Check Library Settings before retrying.");
+        }
+
+        async function cancelLocalUpload() {
+          const controller = localUploadController;
+          const operationId = localUploadOperationId;
+          if (!controller || !validOperationId(operationId)) return;
+          localCancelRequested = true;
+          localInstallCancel.disabled = true;
+          localInstallStatus.textContent = "Cancelling the exact local operation and waiting for the manager…";
+          controller.abort();
+          try {
+            await settingsRequest("/libraries/cancel", {
+              method: "POST",
+              body: JSON.stringify({ operation_id: operationId })
+            });
+            const terminal = await pollOperationToTerminal(operationId);
+            await refreshProtectedLibraries();
+            localInstallStatus.textContent = terminal.state === "cancelled"
+              ? terminal.detail || "The manager confirmed that the local operation was cancelled."
+              : terminal.state === "succeeded"
+                ? "The manager reports that validation and activation completed before cancellation."
+                : terminal.detail || "The manager reports that the local operation failed.";
+          } catch (error) {
+            localInstallStatus.textContent = error.message;
+          } finally {
+            if (localUploadController === controller) localUploadController = null;
+            localUploadOperationId = null;
+            localCancelRequested = false;
+            localInstallCancel.hidden = true;
+            localInstallSubmit.disabled = false;
+          }
+        }
+
         async function refreshProtectedLibraries() {
           if (!settingsCsrf) return;
           try {
@@ -2265,6 +2365,17 @@
             renderCatalog();
             renderLocalInstall();
             const operation = statusPayload.operation;
+            if (
+              localUploadOperationId
+              && operation.operation_id === localUploadOperationId
+              && operation.state !== "running"
+              && !localCancelRequested
+            ) {
+              localUploadController = null;
+              localUploadOperationId = null;
+              localInstallCancel.hidden = true;
+              localInstallSubmit.disabled = false;
+            }
             if (operation.state === "running") {
               const received = operation.expected_bytes
                 ? ` ${Math.round(operation.received_bytes / operation.expected_bytes * 100)}%`
@@ -2630,6 +2741,7 @@
           } catch (error) {
             libraryAuthMessage.textContent = error.message;
           } finally {
+            clearLibraryAuthSecrets();
             libraryAuthSubmit.disabled = false;
           }
         });
@@ -2639,7 +2751,7 @@
           pendingLibraryAction = { action: "import" };
           showLibraryAuth();
         });
-        localInstallCancel.addEventListener("click", () => localUploadController?.abort());
+        localInstallCancel.addEventListener("click", cancelLocalUpload);
         localInstallForm.addEventListener("submit", async (event) => {
           event.preventDefault();
           const capability = authenticatedStatus?.capabilities.local_library_import;
@@ -2656,31 +2768,71 @@
             localInstallStatus.textContent = "There is not enough free space for private staging and validation.";
             return;
           }
-          localUploadController = new AbortController();
           localInstallSubmit.disabled = true;
-          localInstallCancel.hidden = false;
-          localInstallStatus.textContent = `Receiving ${library.name} locally. Keep this page open; no network download is used.`;
+          let baselineStatus;
           try {
-            await settingsRequest("/libraries/import", {
-              method: "POST",
-              body: file,
-              signal: localUploadController.signal,
-              headers: {
-                "Content-Type": "application/octet-stream",
-                "X-TangleArk-Collection-Id": library.id,
-                "X-TangleArk-Version": library.version
-              }
-            });
+            baselineStatus = await readProtectedStatus();
+          } catch (error) {
+            localInstallStatus.textContent = error.message;
+            localInstallSubmit.disabled = false;
+            return;
+          }
+          if (baselineStatus.operation.state === "running") {
+            localInstallStatus.textContent = "Another library operation is already running.";
+            localInstallSubmit.disabled = false;
+            return;
+          }
+          const baselineOperationId = baselineStatus.operation.operation_id;
+          localUploadController = new AbortController();
+          const uploadController = localUploadController;
+          localUploadOperationId = null;
+          localCancelRequested = false;
+          localInstallCancel.hidden = true;
+          localInstallCancel.disabled = true;
+          localInstallStatus.textContent = `Receiving ${library.name} locally. Keep this page open; no network download is used.`;
+          const uploadRequest = settingsRequest("/libraries/import", {
+            method: "POST",
+            body: file,
+            signal: uploadController.signal,
+            headers: {
+              "Content-Type": "application/octet-stream",
+              "X-TangleArk-Collection-Id": library.id,
+              "X-TangleArk-Version": library.version
+            }
+          });
+          discoverLocalUploadOperation(library, uploadController, baselineOperationId).catch((error) => {
+            if (!uploadController.signal.aborted) localInstallStatus.textContent = error.message;
+          });
+          try {
+            const response = await uploadRequest;
+            const acceptedId = validOperationId(response?.operation?.operation_id);
+            if (!acceptedId) throw new Error("Library Settings did not return an operation receipt.");
+            if (acceptedId === baselineOperationId) {
+              throw new Error("Library Settings reused a stale operation receipt.");
+            }
+            if (localUploadOperationId && localUploadOperationId !== acceptedId) {
+              throw new Error("Library Settings returned mismatched operation receipts.");
+            }
+            localUploadOperationId = acceptedId;
+            localInstallCancel.hidden = false;
+            localInstallCancel.disabled = false;
             localInstallStatus.textContent = "Upload received. Validation and catalog proof are continuing locally.";
             await refreshProtectedLibraries();
           } catch (error) {
-            localInstallStatus.textContent = error.name === "AbortError"
-              ? "Local upload cancelled. No library was activated."
-              : error.message;
+            if (!(error.name === "AbortError" && localCancelRequested)) {
+              localInstallStatus.textContent = error.message;
+            }
           } finally {
-            localUploadController = null;
-            localInstallSubmit.disabled = false;
-            localInstallCancel.hidden = true;
+            const operation = authenticatedStatus?.operation;
+            const stillRunning = operation?.operation_id === localUploadOperationId
+              && operation.state === "running";
+            if (localUploadController === uploadController && !localCancelRequested && !stillRunning) {
+              localUploadController = null;
+              localUploadOperationId = null;
+              localInstallCancel.hidden = true;
+              localInstallCancel.disabled = true;
+            }
+            if (!localCancelRequested && !stillRunning) localInstallSubmit.disabled = false;
           }
         });
 

@@ -542,12 +542,15 @@ def test_library_projection_and_actions_follow_the_capability_contract() -> None
     }
     wrong_schema = {**valid, "schema": 2}
     foreign_settings = {**valid, "settings": {"available": True, "url": "https://evil.test/"}}
-    oversized = {**valid, "libraries": valid["libraries"] * 1001}
     source = f"""
       const maxCatalogEntries = 1000;
       {_function_source("boundedText")}
       {_function_source("libraryProjection")}
-      const vectors = {json.dumps([valid, wrong_schema, foreign_settings, oversized])};
+      const vectors = {json.dumps([valid, wrong_schema, foreign_settings])};
+      vectors.push({{
+        ...vectors[0],
+        libraries: Array.from({{ length: 1001 }}, () => vectors[0].libraries[0]),
+      }});
       console.log(JSON.stringify(vectors.map(libraryProjection)));
     """
     parsed = _run_node(source)
@@ -564,6 +567,11 @@ def test_library_projection_and_actions_follow_the_capability_contract() -> None
     assert "Bearer" not in _function_source("settingsRequest")
     assert "innerHTML" not in INDEX
     assert 'operation.state === "succeeded"' in INDEX
+    assert "payload = { operation_id: operation.operation_id }" in INDEX
+    assert "body: JSON.stringify({ operation_id: operationId })" in INDEX
+    assert "pollOperationToTerminal(operationId)" in INDEX
+    assert "No library was activated" not in INDEX
+    assert "clearLibraryAuthSecrets();" in INDEX
     assert "snapshot.removable" in INDEX
     assert "window.confirm" in INDEX
 
@@ -741,6 +749,7 @@ def test_unified_libraries_drawer_switches_searches_unlocks_and_gates_actions() 
     """Exercise the public projection, cookie auth, progress, removal and keyboard closure."""
     requests: list[dict[str, object]] = []
     operation = {
+        "operation_id": None,
         "state": "idle",
         "action": None,
         "collection_id": None,
@@ -860,6 +869,9 @@ def test_unified_libraries_drawer_switches_searches_unlocks_and_gates_actions() 
           setTimeout(() => {
             document.body.dataset.drawerAuthenticated = String(
               document.querySelector("#library-auth").hidden
+            );
+            document.body.dataset.drawerPasswordCleared = String(
+              document.querySelector("#library-password").value === ""
             );
             document.body.dataset.drawerLocalImport = String(
               !document.querySelector("#local-install-form").hidden
@@ -1020,6 +1032,7 @@ def test_unified_libraries_drawer_switches_searches_unlocks_and_gates_actions() 
             if path == "/settings/api/libraries/install":
                 payload = json.loads(body)
                 operation.update(
+                    operation_id="i" * 43,
                     state="running",
                     action="install",
                     collection_id=payload["collection_id"],
@@ -1067,6 +1080,7 @@ def test_unified_libraries_drawer_switches_searches_unlocks_and_gates_actions() 
     assert 'data-drawer-cards="1"' in completed.stdout
     assert "23 MB" in completed.stdout
     assert 'data-drawer-authenticated="true"' in completed.stdout
+    assert 'data-drawer-password-cleared="true"' in completed.stdout
     assert 'data-drawer-local-import="true"' in completed.stdout
     assert 'data-drawer-progress="true"' in completed.stdout
     assert 'data-drawer-cancel="true"' in completed.stdout
@@ -1087,6 +1101,311 @@ def test_unified_libraries_drawer_switches_searches_unlocks_and_gates_actions() 
     assert "tangleark_settings_session=session" in str(install["cookie"])
     assert remove["origin"] == expected_origin
     assert remove["csrf"] == "csrf-session-value"
+
+
+@pytest.mark.skipif(
+    _chrome() is None,
+    reason="Chrome/Chromium unavailable for local-import cancellation race proof",
+)
+def test_local_import_cancel_binds_receipt_and_polls_authoritative_terminal_state() -> None:
+    """Ignore a stale prior ID, then cancel the accepted import receipt in validation."""
+    requests: list[dict[str, object]] = []
+    import_response_sent = False
+    cancel_seen = threading.Event()
+    operation = {
+        "operation_id": "s" * 43,
+        "state": "cancelled",
+        "action": "import",
+        "collection_id": "practical_cooking",
+        "version": "2026-11",
+        "phase": None,
+        "expected_bytes": None,
+        "received_bytes": 0,
+        "detail": "An earlier import was cancelled.",
+        "error_code": "cancelled",
+        "retryable": True,
+        "started_at": None,
+        "finished_at": None,
+    }
+    projection = {
+        "schema": 1,
+        "generated_at": "2026-12-12T20:00:00Z",
+        "settings": {"available": True, "url": "/settings/"},
+        "capabilities": {
+            "catalog": True,
+            "install": True,
+            "update": True,
+            "remove": True,
+            "activate": True,
+            "cancel": True,
+            "local_library_import": {"contract_version": 1, "enabled": True},
+        },
+        "libraries": [
+            {
+                "id": "practical_cooking",
+                "identity": "based.cooking_en_all",
+                "version": "2026-11",
+                "name": "Practical Cooking",
+                "description": "Compact practical recipes.",
+                "size_bytes": 1_048_576,
+                "category": {"id": "preparedness", "name": "Preparedness"},
+                "update_frequency": "irregular",
+                "license": "Unlicense",
+                "attribution": "Based Cooking contributors",
+            }
+        ],
+    }
+    probe = """<script>
+      setTimeout(() => {
+        document.querySelector("#library-menu").open = true;
+        document.querySelector("#local-install-link").click();
+        document.querySelector("#library-password").value = "correct horse battery";
+        document.querySelector("#library-auth-form").requestSubmit();
+        setTimeout(() => {
+          const input = document.querySelector("#local-install-file");
+          const file = new File([new Uint8Array(1024 * 1024)], "reviewed.zim", {
+            type: "application/octet-stream"
+          });
+          Object.defineProperty(input, "files", {value: [file]});
+          const cancel = document.querySelector("#local-install-cancel");
+          const cancelWhenReceipted = () => {
+            if (!cancel.hidden && !cancel.disabled) {
+              document.body.dataset.cancelReceiptReady = "true";
+              cancel.click();
+              fetch("/test/wait-for-cancel")
+                .then((response) => response.json())
+                .then((result) => {
+                  document.body.dataset.cancelRequestObserved = String(result.seen);
+                });
+            }
+          };
+          new MutationObserver(cancelWhenReceipted).observe(cancel, {
+            attributes: true,
+            attributeFilter: ["disabled", "hidden"]
+          });
+          document.querySelector("#local-install-form").dispatchEvent(
+            new SubmitEvent("submit", {bubbles: true, cancelable: true})
+          );
+          cancelWhenReceipted();
+          setTimeout(() => {
+            document.body.dataset.cancelSettled = "true";
+          }, 2600);
+        }, 700);
+      }, 800);
+    </script>"""
+    instrumented = INDEX.replace("</body>", f"{probe}</body>").encode()
+
+    class ImportRaceHandler(BaseHTTPRequestHandler):
+        def _json(self, payload: object, *, cookie: bool = False, status: int = 200) -> None:
+            body = json.dumps(payload).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            if cookie:
+                self.send_header(
+                    "Set-Cookie",
+                    "tangleark_settings_session=session; HttpOnly; SameSite=Strict; "
+                    "Path=/settings/",
+                )
+            self.end_headers()
+            with contextlib.suppress(BrokenPipeError, ConnectionResetError):
+                self.wfile.write(body)
+
+        def _authenticated(self) -> bool:
+            return "tangleark_settings_session=session" in self.headers.get("Cookie", "")
+
+        def do_GET(self) -> None:
+            path = urlsplit(self.path).path
+            if path == "/":
+                _send(
+                    self,
+                    instrumented,
+                    "text/html; charset=utf-8",
+                    "default-src 'self'; script-src 'self' 'unsafe-inline'; "
+                    "style-src 'self' 'unsafe-inline'; connect-src 'self'; "
+                    "frame-src 'self'; object-src 'none'; base-uri 'none'",
+                )
+            elif path == "/catalog/v2/entries":
+                _send(
+                    self,
+                    b"<?xml version='1.0'?><feed xmlns='http://www.w3.org/2005/Atom'/>",
+                    "application/atom+xml",
+                    "default-src 'none'",
+                )
+            elif path == "/status/libraries.json":
+                self._json(projection)
+            elif path == "/settings/api/auth/state":
+                self._json(
+                    {
+                        "mode": "password",
+                        "authenticated": self._authenticated(),
+                        "csrf": "csrf-session-value" if self._authenticated() else None,
+                    }
+                )
+            elif path == "/settings/api/status" and self._authenticated():
+                if operation["operation_id"] == "s" * 43:
+                    threading.Event().wait(0.05)
+                requests.append({"path": path, "operation": dict(operation)})
+                self._json(
+                    {
+                        "capabilities": {
+                            "contract_version": 1,
+                            "library_actions": {
+                                "install": True,
+                                "update": True,
+                                "remove": True,
+                                "activate": True,
+                                "cancel": True,
+                            },
+                            "local_library_import": {
+                                "contract_version": 1,
+                                "enabled": True,
+                                "path": "/settings/api/libraries/import",
+                                "method": "POST",
+                                "content_type": "application/octet-stream",
+                                "requires_content_length": True,
+                                "max_request_bytes": 2_000_000,
+                                "stream_buffer_bytes": 1_048_576,
+                            },
+                        },
+                        "operation": dict(operation),
+                        "capacity": {
+                            "free_bytes": 20_000_000,
+                            "total_bytes": 40_000_000,
+                            "budget_bytes": 30_000_000,
+                        },
+                    }
+                )
+            elif path == "/settings/api/libraries" and self._authenticated():
+                self._json(
+                    {
+                        "libraries": [
+                            {
+                                "id": "practical_cooking",
+                                "installed": [],
+                                "active_version": None,
+                                "update_available": False,
+                            }
+                        ]
+                    }
+                )
+            elif path == "/test/wait-for-cancel":
+                cancel_seen.wait(5)
+                self._json({"seen": cancel_seen.is_set()})
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+        def do_POST(self) -> None:
+            nonlocal import_response_sent
+            path = urlsplit(self.path).path
+            length = int(self.headers.get("Content-Length", "0"))
+            requests.append({"path": path, "length": length})
+            if path == "/settings/api/auth/login":
+                self.rfile.read(length)
+                self._json({"authenticated": True, "csrf": "csrf-session-value"}, cookie=True)
+                return
+            if (
+                not self._authenticated()
+                or self.headers.get("X-TangleArk-CSRF") != "csrf-session-value"
+            ):
+                self._json({"error": "authentication rejected"}, status=403)
+                return
+            if path == "/settings/api/libraries/import":
+                operation.update(
+                    operation_id="n" * 43,
+                    state="running",
+                    action="import",
+                    collection_id="practical_cooking",
+                    version="2026-11",
+                    phase="receiving",
+                    expected_bytes=length,
+                )
+                body = self.rfile.read(length)
+                operation.update(phase="validating", received_bytes=len(body))
+                # Hold the upload response while the reader discovers the receipt and cancels.
+                threading.Event().wait(1.5)
+                self._json({"operation": dict(operation)}, status=202)
+                import_response_sent = True
+                return
+            body = self.rfile.read(length)
+            if path == "/settings/api/libraries/cancel":
+                payload = json.loads(body)
+                requests.append(
+                    {
+                        "path": path,
+                        "csrf": self.headers.get("X-TangleArk-CSRF"),
+                        "payload": payload,
+                        "phase": operation["phase"],
+                        "import_response_sent": import_response_sent,
+                    }
+                )
+                cancel_seen.set()
+                if payload.get("operation_id") != operation["operation_id"]:
+                    self._json({"error": "stale operation receipt"}, status=409)
+                    return
+                operation.update(
+                    state="cancelled",
+                    phase=None,
+                    detail="Manager confirmed cancellation before activation.",
+                    error_code="cancelled",
+                    retryable=True,
+                )
+                self._json({"operation": dict(operation)}, status=202)
+                return
+            self._json({"error": "not found"}, status=404)
+
+        def log_message(self, _format: str, *_args: object) -> None:
+            return
+
+    with _server(ImportRaceHandler) as server, tempfile.TemporaryDirectory() as profile:
+        completed = subprocess.run(
+            [
+                _chrome() or "",
+                "--headless=new",
+                "--disable-background-networking",
+                "--disable-component-update",
+                "--disable-default-apps",
+                "--disable-extensions",
+                "--disable-sync",
+                "--no-first-run",
+                f"--user-data-dir={profile}",
+                "--virtual-time-budget=15000",
+                "--dump-dom",
+                f"http://127.0.0.1:{server.server_port}/",
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+
+    request_states = [
+        (
+            item["path"],
+            item.get("operation", {}).get("state"),
+            item.get("operation", {}).get("phase"),
+        )
+        for item in requests
+    ]
+    assert 'data-cancel-receipt-ready="true"' in completed.stdout, (
+        len(request_states),
+        request_states[-8:],
+    )
+    assert 'data-cancel-request-observed="true"' in completed.stdout
+    cancel = next(request for request in requests if "payload" in request)
+    cancel_index = requests.index(cancel)
+    assert cancel["payload"] == {"operation_id": "n" * 43}
+    assert cancel["csrf"] == "csrf-session-value"
+    assert cancel["phase"] == "validating"
+    assert cancel["import_response_sent"] is False
+    assert any(
+        request.get("path") == "/settings/api/status"
+        and request.get("operation", {}).get("operation_id") == "n" * 43
+        and request.get("operation", {}).get("state") == "cancelled"
+        for request in requests[cancel_index + 1 :]
+    )
 
 
 @pytest.mark.skipif(

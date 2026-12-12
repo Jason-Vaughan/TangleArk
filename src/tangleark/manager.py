@@ -579,7 +579,7 @@ def serve(config: ManagerConfig, host: str = "127.0.0.1", port: int = 8081) -> N
     if _normalized_endpoint(config.archive_origin) == _normalized_endpoint(config.manager_origin):
         raise ManagerError("archive origin must not target the authenticated manager listener")
     if urlsplit(config.manager_origin).scheme == "https":
-        validate_browser_manager_route(config.browser_manager_url, config.manager_origin)
+        _validate_browser_publication(config)
     _publish_browser_manager_config(config)
     state = ManagerState(config)
     handler = _handler(state)
@@ -621,6 +621,18 @@ def _manager_authority(origin: str) -> tuple[str, int]:
     return parsed.hostname.lower().rstrip("."), port
 
 
+def _origin_identity(value: str) -> tuple[str, str, int]:
+    """Return a normalized scheme, DNS host, and effective port for an HTTP(S) URL."""
+    parsed = urlsplit(value)
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        raise ManagerError("browser origin must be HTTP(S) with a host")
+    try:
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    except ValueError as error:
+        raise ManagerError("browser origin contains an invalid port") from error
+    return parsed.scheme, parsed.hostname.lower(), port
+
+
 def validate_browser_manager_route(manager_url: str | None, manager_origin: str) -> tuple[str, str]:
     """Validate the one browser-visible Settings route and return its URL and path prefix."""
     if not isinstance(manager_url, str) or not manager_url or manager_url != manager_url.strip():
@@ -629,12 +641,11 @@ def validate_browser_manager_route(manager_url: str | None, manager_origin: str)
         raise ManagerError("TANGLEARK_BROWSER_MANAGER_URL contains unsafe characters")
     try:
         parsed = urlsplit(manager_url)
-        port = parsed.port
         origin = urlsplit(manager_origin)
-        origin_port = origin.port
+        browser_identity = _origin_identity(manager_url)
+        manager_identity = _origin_identity(manager_origin)
     except (TypeError, ValueError) as error:
         raise ManagerError("browser manager URL or manager origin is invalid") from error
-    manager_origin_value = f"{origin.scheme}://{origin.netloc}"
     browser_origin = f"{parsed.scheme}://{parsed.netloc}"
     try:
         ipaddress.ip_address(parsed.hostname or "")
@@ -659,8 +670,7 @@ def validate_browser_manager_route(manager_url: str | None, manager_origin: str)
         or parsed.password is not None
         or parsed.query
         or parsed.fragment
-        or browser_origin != manager_origin_value
-        or port != origin_port
+        or browser_identity != manager_identity
         or not (external_https or (loopback_http and parsed.path in {"", "/", "/settings/"}))
     ):
         raise ManagerError(
@@ -670,6 +680,18 @@ def validate_browser_manager_route(manager_url: str | None, manager_origin: str)
     prefixed = parsed.path == "/settings/"
     canonical_url = manager_url if prefixed else browser_origin + "/"
     return canonical_url, "/settings" if prefixed else ""
+
+
+def _validate_browser_publication(config: ManagerConfig) -> tuple[str, str]:
+    """Validate Settings against both the manager listener and public reader origin."""
+    settings_url, prefix = validate_browser_manager_route(
+        config.browser_manager_url, config.manager_origin
+    )
+    if urlsplit(settings_url).scheme == "https":
+        reader_url = _browser_library_url(config)
+        if _origin_identity(settings_url) != _origin_identity(reader_url):
+            raise ManagerError("remote reader and Settings routes must use the same HTTPS origin")
+    return settings_url, prefix
 
 
 def _normalize_host_header(value: str, manager_origin: str) -> tuple[str, int]:
@@ -993,7 +1015,7 @@ def _initial_setup_allowed(config: ManagerConfig, peer_address: str) -> bool:
         return True
 
     try:
-        validate_browser_manager_route(config.browser_manager_url, config.manager_origin)
+        _validate_browser_publication(config)
     except ManagerError:
         return False
     return True
@@ -1017,9 +1039,7 @@ def _auth_required(payload: dict[str, Any], field: str) -> str:
 def _publish_browser_manager_config(config: ManagerConfig) -> None:
     """Publish only a validated, explicitly configured manager settings origin."""
     try:
-        settings_url, _prefix = validate_browser_manager_route(
-            config.browser_manager_url, config.manager_origin
-        )
+        settings_url, _prefix = _validate_browser_publication(config)
     except ManagerError:
         settings_url = None
     path = config.status_path.with_name("manager.json")

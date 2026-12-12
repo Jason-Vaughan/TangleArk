@@ -324,6 +324,16 @@ def test_start_uses_only_images_pulled_during_the_validated_phase(
             "TANGLEARK_MANAGER_ORIGIN=https://ark.example.test",
             "TANGLEARK_BROWSER_MANAGER_URL=https://ark.example.test/",
         ],
+        [
+            "TANGLEARK_HOSTNAME=ark.example.test",
+            "TANGLEARK_MANAGER_ORIGIN=https://ark.example.test:8443",
+            "TANGLEARK_BROWSER_MANAGER_URL=https://ark.example.test:8443/settings/",
+        ],
+        [
+            "TANGLEARK_HOSTNAME=ark.example.test",
+            "TANGLEARK_MANAGER_ORIGIN=http://ark.example.test",
+            "TANGLEARK_BROWSER_MANAGER_URL=http://ark.example.test/settings/",
+        ],
     ],
 )
 def test_remote_readiness_fails_without_exact_same_origin_settings_route(

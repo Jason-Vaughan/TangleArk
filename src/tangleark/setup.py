@@ -834,13 +834,18 @@ def _ensure_deployment_authorities(env_path: Path) -> dict[str, str]:
         except ManagerError as error:
             raise SetupError(f"remote Settings readiness failed: {error}") from error
         parsed = urlsplit(validated_url)
+        try:
+            settings_port = parsed.port or 443
+        except ValueError as error:
+            raise SetupError("remote Settings readiness failed: invalid port") from error
         if remote_browser and (
             parsed.scheme != "https"
             or parsed.hostname is None
-            or parsed.hostname.lower().rstrip(".") != hostname
+            or parsed.hostname.lower() != hostname
+            or settings_port != 443
         ):
             raise SetupError(
-                "remote readiness requires reader and /settings/ on the same remote HTTPS host"
+                "remote readiness requires reader and /settings/ on the same remote HTTPS origin"
             )
     if changed:
         atomic_write(

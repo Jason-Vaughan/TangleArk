@@ -84,14 +84,14 @@ def test_settings_links_back_to_the_public_https_library(tmp_path: Path) -> None
         manager_origin="https://ark.example.test:8443",
         browser_manager_url="https://ark.example.test:8443/settings/",
         archive_origin="http://127.0.0.1:8080",
-        archive_host_header="ark.example.test",
+        archive_host_header="ark.example.test:8443",
     )
 
     html = _manager_html(config)
 
     assert 'class="back-link"' in html
-    assert 'href="https://ark.example.test/"' in html
-    assert 'href="https://ark.example.test/#help-content"' in html
+    assert 'href="https://ark.example.test:8443/"' in html
+    assert 'href="https://ark.example.test:8443/#help-content"' in html
     assert "Help &amp; installed catalog" in html
     assert "← Back to TangleArk" in html
     assert manager_module._LIBRARY_URL_MARKER not in html
@@ -130,6 +130,7 @@ def test_first_setup_allows_local_or_exact_configured_https_browser(tmp_path: Pa
         tmp_path,
         manager_origin="https://manager.example.test:8443",
         browser_manager_url="https://manager.example.test:8443/settings/",
+        archive_host_header="manager.example.test:8443",
     )
 
     assert _initial_setup_allowed(local, "127.0.0.1") is True
@@ -165,8 +166,9 @@ def test_first_setup_rejects_untrusted_remote_browser_configuration(
 def test_browser_manager_config_requires_an_explicit_matching_secure_origin(tmp_path: Path) -> None:
     config = _manager_config(
         tmp_path,
-        manager_origin="https://manager.example.com",
+        manager_origin="https://manager.example.com:443",
         browser_manager_url="https://manager.example.com/settings/",
+        archive_host_header="manager.example.com",
         release_tag="v0.1.2",
     )
 
@@ -182,6 +184,26 @@ def test_browser_manager_config_requires_an_explicit_matching_secure_origin(tmp_
     serialized = config.status_path.with_name("manager.json").read_text()
     assert TOKEN not in serialized
     assert "csrf" not in serialized.lower()
+
+
+def test_browser_manager_config_rejects_a_different_reader_effective_port(
+    tmp_path: Path,
+) -> None:
+    config = _manager_config(
+        tmp_path,
+        manager_origin="https://manager.example.com:8443",
+        browser_manager_url="https://manager.example.com:8443/settings/",
+        archive_host_header="manager.example.com",
+    )
+
+    _publish_browser_manager_config(config)
+
+    assert json.loads(config.status_path.with_name("manager.json").read_text()) == {
+        "schema": 3,
+        "available": False,
+        "settings_url": None,
+        "release_version": None,
+    }
 
 
 def test_browser_manager_config_allows_an_explicit_matching_loopback_http_origin(

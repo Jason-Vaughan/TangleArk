@@ -414,6 +414,7 @@ def test_public_status_parsers_accept_only_the_locked_shapes() -> None:
         {"schema_version": 1, "state": "ready", "percent": 100},
     ]
     source = f"""
+      const location = {{ origin: "https://settings.example" }};
       {_function_source("exactObject")}
       {_function_source("canonicalSettingsURL")}
       {_function_source("managerStatus")}
@@ -490,11 +491,12 @@ def test_settings_url_accepts_only_https_settings_path_or_loopback_http_root() -
         None,
     ]
     source = f"""
+      const location = {{ origin: "https://settings.example" }};
       {_function_source("canonicalSettingsURL")}
       const vectors = {json.dumps(vectors)};
       console.log(JSON.stringify(vectors.map(canonicalSettingsURL)));
     """
-    assert _run_node(source) == vectors[:5] + [None] * (len(vectors) - 5)
+    assert _run_node(source) == [vectors[0], None, *vectors[2:5]] + [None] * (len(vectors) - 5)
 
 
 def test_catalog_and_search_xml_have_byte_and_entry_limits() -> None:
@@ -578,7 +580,8 @@ def test_library_control_persists_after_real_browser_catalog_hydration(
           document.querySelectorAll('#library-picker button[role="option"]').length
         );
         document.body.dataset.libraryManagerVisible = String(
-          !manager.hidden && manager.getAttribute("href") === "https://settings.example.test/settings/"
+          !manager.hidden
+          && manager.href === new URL("/settings/", location.origin).href
         );
       }, 1000);
     </script>"""
@@ -609,10 +612,17 @@ def test_library_control_persists_after_real_browser_catalog_hydration(
             elif path == "/catalog/v2/entries" and catalog_state != "unavailable":
                 _send(self, catalog, "application/atom+xml", "default-src 'none'")
             elif path == "/status/manager.json" and manager_available:
+                settings_url = f"http://127.0.0.1:{self.server.server_port}/settings/"
                 _send(
                     self,
-                    b'{"schema":3,"available":true,"settings_url":"https://settings.example.test/settings/",'
-                    b'"release_version":"v0.1.2"}',
+                    json.dumps(
+                        {
+                            "schema": 3,
+                            "available": True,
+                            "settings_url": settings_url,
+                            "release_version": "v0.1.2",
+                        }
+                    ).encode(),
                     "application/json",
                     "default-src 'none'",
                 )
@@ -1085,10 +1095,17 @@ def test_help_and_settings_link_behavior_in_a_real_browser() -> None:
                   </feed>"""
                 _send(self, catalog, "application/atom+xml", "default-src 'none'")
             elif path == "/status/manager.json":
+                settings_url = f"http://127.0.0.1:{self.server.server_port}/settings/"
                 _send(
                     self,
-                    b'{"schema":3,"available":true,"settings_url":"https://settings.example.test/settings/",'
-                    b'"release_version":"v0.1.2"}',
+                    json.dumps(
+                        {
+                            "schema": 3,
+                            "available": True,
+                            "settings_url": settings_url,
+                            "release_version": "v0.1.2",
+                        }
+                    ).encode(),
                     "application/json",
                     "default-src 'none'",
                 )
@@ -1140,11 +1157,12 @@ def test_help_and_settings_link_behavior_in_a_real_browser() -> None:
 
     assert 'data-header-fits="true"' in completed.stdout
     assert 'data-settings-visible="true"' in completed.stdout
-    assert 'data-settings-href="https://settings.example.test/settings/"' in completed.stdout
+    expected_settings_url = f"http://127.0.0.1:{server.server_port}/settings/"
+    assert f'data-settings-href="{expected_settings_url}"' in completed.stdout
     assert 'data-header-version="v0.1.2"' in completed.stdout
     assert 'data-about-version="v0.1.2"' in completed.stdout
     assert 'data-settings-safe="true"' in completed.stdout
-    assert 'data-settings-clicked="https://settings.example.test/settings/"' in completed.stdout
+    assert f'data-settings-clicked="{expected_settings_url}"' in completed.stdout
     assert 'data-help-open="true"' in completed.stdout
     assert 'data-focus-open="help-title"' in completed.stdout
     assert 'data-help-landing="true"' in completed.stdout

@@ -203,6 +203,9 @@ def test_interrupted_transfer_resumes_with_compatible_range(archive_server, tmp_
             expected_size=len(state.payload),
         )
     partial_size = destination.stat().st_size
+    metadata = json.loads(destination.with_name(f"{destination.name}.json").read_text())
+    assert metadata["requested_url"] == f"{base_url}/fixture.zim"
+    assert metadata["effective_url"] == f"{base_url}/fixture.zim"
 
     download_with_resume(
         f"{base_url}/fixture.zim",
@@ -212,6 +215,24 @@ def test_interrupted_transfer_resumes_with_compatible_range(archive_server, tmp_
 
     assert destination.read_bytes() == state.payload
     assert f"bytes={partial_size}-" in state.range_headers
+
+
+def test_resume_rejects_unreviewed_effective_redirect_before_request(tmp_path: Path) -> None:
+    destination = tmp_path / "fixture.zim.part"
+    destination.write_bytes(b"partial")
+    source_url = "https://download.kiwix.org/zim/zimit/fixture.zim"
+    metadata = {
+        "source_url": source_url,
+        "requested_url": source_url,
+        "effective_url": "https://127.0.0.1/private/fixture.zim",
+        "expected_size": 100,
+        "etag": '"fixture-v1"',
+        "last_modified": None,
+    }
+    destination.with_name(f"{destination.name}.json").write_text(json.dumps(metadata))
+
+    with pytest.raises(AcquisitionError, match="unsafe address"):
+        download_with_resume(source_url, destination, expected_size=100)
 
 
 def test_ignored_range_restarts_instead_of_appending(archive_server, tmp_path: Path) -> None:
@@ -1521,6 +1542,10 @@ def test_successful_acquisition_atomically_promotes_manifest(
         "sha256": hashlib.sha256(state.payload).hexdigest(),
         "source_url": f"{base_url}/fixture.zim",
         "checksum_url": f"{base_url}/fixture.zim.sha256",
+        "requested_source_url": f"{base_url}/fixture.zim",
+        "effective_source_url": f"{base_url}/fixture.zim",
+        "requested_checksum_url": f"{base_url}/fixture.zim.sha256",
+        "effective_checksum_url": f"{base_url}/fixture.zim.sha256",
     }
     assert (
         manifest["source_metadata"]

@@ -33,10 +33,16 @@ from tangleark.library import (
     active_version,
     catalog,
     deactivate_snapshot,
+    inventory,
     move_to_trash,
     mutation_lease,
 )
-from tangleark.registry import RegistryError, load_and_validate_registry
+from tangleark.registry import (
+    RegistryError,
+    load_and_validate_registry,
+    normalize_collection_identity,
+    structured_version,
+)
 from tangleark.software_update import SoftwareUpdateControl, SoftwareUpdateError
 from tangleark.updates import UpdateCandidate, UpdateDiscoveryError, discover_updates
 
@@ -175,13 +181,21 @@ class ManagerState:
             self.available_updates.clear()
             self.content_checked_at = datetime.now(UTC).isoformat()
         try:
-            candidates = discover_updates(self.config.registry_path)
+            candidates = discover_updates(
+                self.config.registry_path,
+                archive_root=self.config.archive_root,
+            )
         except UpdateDiscoveryError as error:
             raise ManagerError(str(error)) from error
-        self._audit("library_updates_checked", updates=len(candidates))
         with self.lock:
+            candidates = [
+                item
+                for item in candidates
+                if self._is_strictly_newer_install(item.collection_id, item.version)
+            ]
             if check_generation == self._check_generation:
                 self.available_updates = {item.collection_id: item for item in candidates}
+        self._audit("library_updates_checked", updates=len(candidates))
         return [asdict(item) for item in candidates]
 
     def start_fetch(
@@ -204,6 +218,7 @@ class ManagerState:
                     candidate.version != target_version or candidate.size_bytes != target_size_bytes
                 ):
                     raise ManagerError("check online again before installing this update")
+            self._require_strictly_newer_install(collection_id, target_version)
             self._audit("library_install_requested", collection_id=collection_id)
             self.cancel_requested.clear()
             previous_operation = self.operation
@@ -228,6 +243,61 @@ class ManagerState:
             daemon=True,
         )
         thread.start()
+
+    def _require_strictly_newer_install(
+        self, collection_id: str, target_version: str | None
+    ) -> None:
+        """Reject a reinstall or downgrade immediately before acquisition starts."""
+        newest = self._newest_installed_version(collection_id)
+        if newest is None:
+            return
+        requested = target_version or self._registry_collection_version(collection_id)
+        if structured_version(requested) <= structured_version(newest):
+            raise ManagerError(
+                f"requested version {requested} is not newer than installed version {newest}"
+            )
+
+    def _is_strictly_newer_install(self, collection_id: str, target_version: str | None) -> bool:
+        """Return whether a requested version advances the newest installed snapshot."""
+        newest = self._newest_installed_version(collection_id)
+        if newest is None:
+            return True
+        requested = target_version or self._registry_collection_version(collection_id)
+        return structured_version(requested) > structured_version(newest)
+
+    def _registry_collection_version(self, collection_id: str) -> str:
+        """Return one reviewed registry version, leaving unknown ids to acquisition validation."""
+        registry = load_and_validate_registry(self.config.registry_path)
+        collection = next(
+            (item for item in registry["collections"] if item["id"] == collection_id),
+            None,
+        )
+        return collection["version"] if collection is not None else "0000-01"
+
+    def _newest_installed_version(self, collection_id: str) -> str | None:
+        """Return the structurally newest verified snapshot for a registry identity."""
+        try:
+            registry = load_and_validate_registry(self.config.registry_path)
+            collection = next(
+                (item for item in registry["collections"] if item["id"] == collection_id),
+                None,
+            )
+            if collection is None:
+                return None
+            aliases = {
+                normalize_collection_identity(collection["id"]),
+                normalize_collection_identity(collection["identity"]),
+            }
+            versions = [
+                snapshot.version
+                for snapshot in inventory(self.config.archive_root)
+                if normalize_collection_identity(snapshot.collection_id) in aliases
+            ]
+        except (LibraryError, RegistryError) as error:
+            raise ManagerError(str(error)) from error
+        if not versions:
+            return None
+        return max(versions, key=structured_version)
 
     def _fetch(
         self,
@@ -1303,7 +1373,8 @@ function renderLibraries(items,status){libraries.replaceChildren();const grouped
   let install;if(library.install_status==='review_pending'){
     install=element('button','Install disabled — review pending');install.type='button';install.disabled=true;
     card.append(element('p',library.review_note,'meta'))}
-  else install=action(update?`Download ${update.version}`:(installed.length?'Reinstall current':'Install'),async()=>{
+  else if(installed.length&&!update&&!library.update_available){install=element('button','Installed · current');install.type='button';install.disabled=true}
+  else install=action(update?`Download ${update.version}`:(installed.length?`Download ${library.version}`:'Install'),async()=>{
     const installSize=update?update.size_bytes:library.size_bytes;
     const size=(installSize/1e9).toFixed(1),peak=(installSize*2/1e9).toFixed(1),free=(status.capacity.free_bytes/1e9).toFixed(1);
     const fastest=installSize*8/100e6/3600,slowest=installSize*8/25e6/3600;

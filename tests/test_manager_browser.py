@@ -104,7 +104,7 @@ def test_settings_onboarding_clears_failures_and_hides_credentials_after_success
                         const libraryButton = wikipediaCard.querySelector('button');
                         document.body.dataset.libraryControlsExposed = String(
                       !document.querySelector('#protected-settings').hidden
-                      && libraryButton.textContent === 'Reinstall current'
+                      && libraryButton.textContent === 'Download 2026-08'
                     );
                         const categoryNames = [...document.querySelectorAll('.catalog-category>h3')]
                           .map(node => node.textContent);

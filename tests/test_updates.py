@@ -4,9 +4,11 @@ from __future__ import annotations
 
 from io import BytesIO
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
+import tangleark.updates as updates_module
 from tangleark.registry import load_and_validate_registry
 from tangleark.updates import UpdateDiscoveryError, discover_collection_update, discover_updates
 
@@ -87,6 +89,55 @@ def test_current_catalog_version_is_not_reported_as_an_update() -> None:
     assert candidate is None
 
 
+@pytest.mark.parametrize(
+    ("installed", "offered", "expected"),
+    [
+        ("2026-11", "2026-11", None),
+        ("2026-11", "2026-10", None),
+        ("2026-11", "2026-11a", "2026-11a"),
+        ("2026-11a", "2026-12", "2026-12"),
+        ("2026-11a", "2026-11", None),
+    ],
+)
+def test_discovery_requires_structurally_newer_than_installed(
+    installed: str, offered: str, expected: str | None
+) -> None:
+    candidate = discover_collection_update(
+        _collection(),
+        current_version=installed,
+        opener=lambda request, **kwargs: _Response(_feed(version=offered), request.full_url),
+    )
+
+    assert (candidate.version if candidate else None) == expected
+
+
+def test_discover_updates_reconciles_newest_verified_installed_manifest(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    collection = _collection()
+    monkeypatch.setattr(
+        updates_module,
+        "load_and_validate_registry",
+        lambda path: {"collections": [collection]},
+    )
+    monkeypatch.setattr(
+        updates_module,
+        "inventory",
+        lambda root: [
+            SimpleNamespace(collection_id=collection["id"], version="2026-11"),
+            SimpleNamespace(collection_id=collection["identity"], version="2026-11a"),
+        ],
+    )
+
+    candidates = discover_updates(
+        tmp_path / "registry.yaml",
+        archive_root=tmp_path / "archive",
+        opener=lambda request, **kwargs: _Response(_feed(version="2026-11a"), request.full_url),
+    )
+
+    assert candidates == []
+
+
 def test_discovery_rejects_wrong_flavour_and_cross_origin_redirect() -> None:
     collection = _collection()
     with pytest.raises(UpdateDiscoveryError, match=r"exact .* archive"):
@@ -94,7 +145,7 @@ def test_discovery_rejects_wrong_flavour_and_cross_origin_redirect() -> None:
             collection,
             opener=lambda request, **kwargs: _Response(_feed(flavour="nopic"), request.full_url),
         )
-    with pytest.raises(UpdateDiscoveryError, match="redirected outside"):
+    with pytest.raises(UpdateDiscoveryError, match="origin is not reviewed"):
         discover_collection_update(
             collection,
             opener=lambda request, **kwargs: _Response(_feed(), "https://evil.example/catalog"),

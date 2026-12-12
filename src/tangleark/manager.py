@@ -1034,8 +1034,8 @@ _MANAGER_HTML = """<!doctype html>
 <div id="libraries"></div></section></div>
 <section class="card" id="software-updates"><div class="section-title"><h2>Software updates</h2>
 <button id="software-check" class="secondary" type="button" disabled>Check now</button></div>
-<label class="row"><input id="software-automatic" type="checkbox" disabled> Automatic software updates</label>
-<p id="software-status" class="notice">Create or enter your Settings password above to view and manage software updates.</p>
+<label class="row"><input id="software-automatic" type="checkbox" checked disabled> Automatic software updates (On by default)</label>
+<p id="software-status" class="notice">Automatic updates are On by default. Create or enter your Settings password above to confirm live status or use Check now.</p>
 <button id="software-install" type="button" hidden>Install authenticated update</button>
 <button id="software-rollback" class="secondary" type="button" hidden>Restore authenticated previous release</button>
 <p class="meta">Offline-update bundles in v0.1 require amd64/x86_64. Online installation
@@ -1151,8 +1151,8 @@ function renderAuth(mode){authMode=mode;clearAuthFields();
   softwareCheck.disabled=!signedIn;softwareAutomatic.disabled=!signedIn;
   if(!signedIn){softwareInstall.hidden=true;softwareRollback.hidden=true;
     softwareStatus.textContent=setup
-      ?'Create your Settings password above to view and manage software updates.'
-      :'Enter your Settings password above to view and manage software updates.'}
+      ?'Automatic updates are On by default. Create your Settings password above to confirm live status or use Check now.'
+      :'Automatic updates are On by default. Enter your Settings password above to confirm live status or use Check now.'}
   if(signedIn){authStatus.textContent='Signed in to Settings for this browser session.';return}
   byId('password-label').textContent=setup||legacy?'Create Settings password':'Settings password';
   password.autocomplete=setup||legacy?'new-password':'current-password';

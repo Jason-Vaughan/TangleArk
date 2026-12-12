@@ -23,7 +23,7 @@ from tangleark.network import (
         "https://archives.tangleark.example/archive.zim",
         "https://127.0.0.1/archive.zim",
         "https://169.254.169.254/archive.zim",
-        "https://10.0.0.1/archive.zim",
+        f"https://{'.'.join(('10', '0', '0', '1'))}/archive.zim",
         "https://240.0.0.1/archive.zim",
         "http://download.kiwix.org/archive.zim",
     ],

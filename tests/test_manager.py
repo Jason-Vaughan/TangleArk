@@ -375,6 +375,28 @@ def test_archive_content_cannot_read_manager_api_without_token(manager_server: s
     assert error.value.code == 401
 
 
+def test_first_library_onboarding_is_public_and_strictly_bounded(manager_server: str) -> None:
+    with urlopen(f"{manager_server}/api/onboarding") as response:
+        payload = json.load(response)
+
+    assert payload == {
+        "demo_available": True,
+        "library": {
+            "id": "wikipedia_en_all_maxi",
+            "name": "English Wikipedia (maxi)",
+            "description": (
+                "Complete English Wikipedia with images for offline browsing and full-text search."
+            ),
+            "version": "2026-08",
+            "size_bytes": 127_418_087_648,
+            "installed": False,
+            "active": False,
+        },
+    }
+    assert "source" not in payload["library"]
+    assert "installed" in payload["library"]
+
+
 def test_authenticated_catalog_is_readable(manager_server: str) -> None:
     request = Request(
         f"{manager_server}/api/libraries",
@@ -488,6 +510,13 @@ def test_manager_assets_use_strict_csp_and_no_html_injection_sink(manager_server
     assert "clearAuthFields()" in script
     assert "authSubmit.hidden=signedIn" in script
     assert 'id="password-row"' in html
+    assert 'id="first-library"' in html
+    assert "Install your first offline library" in html
+    assert "/api/onboarding" in script
+    assert "The built-in demo is ready." in script
+    assert "is not bundled with TangleArk" in script
+    assert "Create password to install" in script
+    assert "firstLibraryAction.addEventListener" in script
     assert 'id="protected-settings" hidden' in html
     assert '</section></div>\n<section class="card settings-locked" id="software-updates"' in html
     assert 'id="software-check" class="secondary" type="button" disabled' in html

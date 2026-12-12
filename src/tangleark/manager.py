@@ -586,6 +586,12 @@ def _handler(state: ManagerState) -> type[BaseHTTPRequestHandler]:
                 except AuthError as error:
                     self._json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(error)})
                 return
+            if path == "/api/onboarding":
+                try:
+                    self._json(HTTPStatus.OK, _public_onboarding(state))
+                except (LibraryError, RegistryError, OSError) as error:
+                    self._json(HTTPStatus.BAD_REQUEST, {"error": str(error)})
+                return
             if not self._authenticated():
                 self._json(HTTPStatus.UNAUTHORIZED, {"error": "authentication required"})
                 return
@@ -1004,6 +1010,26 @@ def _fsync_directory(path: Path) -> None:
         os.close(descriptor)
 
 
+def _public_onboarding(state: ManagerState) -> dict[str, Any]:
+    """Return a deliberately small, credential-free first-library summary."""
+    libraries = catalog(state.config.registry_path, state.config.archive_root)
+    if not libraries:
+        return {"demo_available": True, "library": None}
+    library = min(libraries, key=lambda item: item["priority"])
+    return {
+        "demo_available": True,
+        "library": {
+            "id": library["id"],
+            "name": library["name"],
+            "description": library["description"],
+            "version": library["version"],
+            "size_bytes": library["size_bytes"],
+            "installed": bool(library["installed"]),
+            "active": library["active_version"] is not None,
+        },
+    }
+
+
 _LIBRARY_URL_MARKER = "__TANGLEARK_LIBRARY_URL__"
 _PREVIEW_MARKER = "__TANGLEARK_PREVIEW_MARKER__"
 
@@ -1026,6 +1052,11 @@ _MANAGER_HTML = """<!doctype html>
 <div id="confirm-row" class="auth-field" hidden><label for="settings-confirmation">Confirm password</label>
 <input id="settings-confirmation" type="password" autocomplete="new-password"></div>
 <button id="auth-submit" type="button">Sign in</button></section>
+<section class="card first-library" id="first-library"><p class="eyebrow">Start here</p>
+<h2>Install your first offline library</h2>
+<p id="first-library-summary" class="notice">Checking your library…</p>
+<p id="first-library-details" class="meta">The small built-in demo works immediately and does not require a download.</p>
+<button id="first-library-action" type="button" disabled>Loading…</button></section>
 <div id="protected-settings" hidden>
 <section class="card"><div class="section-title"><h2>Libraries</h2>
 <button id="check-updates" class="secondary" type="button">Check for updates</button>
@@ -1072,6 +1103,8 @@ color:var(--accent);font-size:.78rem;font-weight:850;letter-spacing:.08em;text-t
 .creator-credit{margin:32px 0 8px;color:var(--muted);font-size:.82rem;text-align:center}
 .creator-credit a{color:var(--accent);font-weight:700}
 .auth-field{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin:10px 0}
+.first-library{border-color:#3f7555;background:linear-gradient(135deg,#17211c,#142a1d)}
+.first-library .eyebrow{margin:0 0 4px}.first-library h2{margin-bottom:8px}
 .settings-locked{background:#101612;border-color:#536159}.settings-locked>:not(.locked-callout){opacity:.46}
 .locked-callout{padding:10px 12px;border:1px solid #59675f;border-radius:8px;background:#1c2420;
 color:var(--ink);font-weight:700}.check-control{position:relative;display:inline-block}
@@ -1151,13 +1184,24 @@ const softwareRollback=byId('software-rollback');
 const softwareSection=byId('software-updates'),softwareUnlock=byId('software-unlock-hint');
 const softwareCheckControl=byId('software-check-control');
 const protectedSettings=byId('protected-settings');
+const firstLibrarySummary=byId('first-library-summary'),firstLibraryDetails=byId('first-library-details');
+const firstLibraryAction=byId('first-library-action'),settingsAuth=byId('settings-auth');
 let availableUpdates=new Map(),lastCheckMessage='',offlineMode=false,authMode='password';
+let onboardingLibrary=null;
 let sessionBearer='',sessionCsrf='';
 const headers=()=>({'Authorization':'Bearer '+sessionBearer,
   'X-TangleArk-CSRF':sessionCsrf,'Content-Type':'application/json'});
 async function api(path,options={}){options.headers=headers();const response=await fetch(path,options);
   const body=await response.json();if(!response.ok)throw Error(body.error||response.status);return body}
 function clearAuthFields(){password.value='';confirmation.value='';accessCode.value=''}
+function renderOnboarding(){if(!onboardingLibrary)return;
+  const size=(onboardingLibrary.size_bytes/1e9).toFixed(1);
+  if(onboardingLibrary.installed){firstLibrarySummary.textContent=`${onboardingLibrary.name} is already installed${onboardingLibrary.active?' and ready to browse.':'.'}`;
+    firstLibraryDetails.textContent=`Installed library version: ${onboardingLibrary.version}. The built-in demo remains available for testing.`}
+  else{firstLibrarySummary.textContent=`The built-in demo is ready. ${onboardingLibrary.name} is not installed yet.`;
+    firstLibraryDetails.textContent=`Next: download ${onboardingLibrary.name} ${onboardingLibrary.version} (${size} GB). The large library is optional and is not bundled with TangleArk.`}
+  firstLibraryAction.disabled=false;
+  firstLibraryAction.textContent=authMode==='signed-in'?'View library options':authMode==='setup'?'Create password to install':'Sign in to install'}
 function renderAuth(mode){authMode=mode;clearAuthFields();
   const setup=mode==='setup',legacy=mode==='legacy',signedIn=mode==='signed-in';
   byId('password-row').hidden=signedIn;byId('legacy-row').hidden=signedIn||!legacy;
@@ -1181,7 +1225,13 @@ function renderAuth(mode){authMode=mode;clearAuthFields();
   authStatus.textContent=setup
     ?'Create your Settings password. This is the only credential you will use here; reading your library never needs it.'
     :legacy?'Enter your existing Settings access code, then create a password. No credential is exposed or sent to the archive site.'
-    :'Enter your Settings password to make protected changes.'}
+    :'Enter your Settings password to make protected changes.';renderOnboarding()}
+async function initializeOnboarding(){try{const response=await fetch('/api/onboarding');const body=await response.json();
+  if(!response.ok)throw Error(body.error||response.status);onboardingLibrary=body.library;
+  if(!onboardingLibrary){firstLibrarySummary.textContent='No offline libraries are currently offered.';
+    firstLibraryDetails.textContent='The built-in demo is ready to browse.';return}renderOnboarding()}
+  catch(error){firstLibrarySummary.textContent=`Library status unavailable: ${error.message}`;
+    firstLibraryDetails.textContent='The built-in demo is still available.'}}
 async function initializeAuth(){try{const response=await fetch('/api/auth/state');const body=await response.json();
   if(!response.ok)throw Error(body.error||response.status);renderAuth(body.mode)}
   catch(error){authStatus.textContent=error.message;authSubmit.disabled=true}}
@@ -1194,6 +1244,9 @@ authSubmit.addEventListener('click',async()=>{authSubmit.disabled=true;try{let r
   const body=await result.json();if(!result.ok)throw Error(body.error||result.status);
   sessionBearer=body.bearer;sessionCsrf=body.csrf;renderAuth('signed-in');await refresh()}
   catch(error){clearAuthFields();authStatus.textContent=error.message}finally{authSubmit.disabled=false}});
+firstLibraryAction.addEventListener('click',()=>{if(authMode==='signed-in'){
+  protectedSettings.scrollIntoView({behavior:'smooth',block:'start'});return}
+  settingsAuth.scrollIntoView({behavior:'smooth',block:'start'});password.focus()});
 const element=(tag,text,className)=>{const node=document.createElement(tag);if(text!==undefined)node.textContent=text;
   if(className)node.className=className;return node};
 function action(label,handler,className){const button=element('button',label,className);button.type='button';
@@ -1279,6 +1332,6 @@ softwareRollback.addEventListener('click',async()=>{softwareRollback.disabled=tr
   softwareStatus.textContent='Authenticating and restoring the previous release…';
   try{await api('/api/software-updates/rollback',{method:'POST',body:'{}'});await refresh()}
   catch(error){softwareStatus.textContent=error.message}finally{softwareRollback.disabled=false}});
-initializeAuth();
+initializeAuth();initializeOnboarding();
 window.setInterval(()=>{if(sessionBearer)refresh()},2000);
 """

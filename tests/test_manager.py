@@ -507,9 +507,15 @@ def test_manager_assets_use_strict_csp_and_no_html_injection_sink(manager_server
     assert "sessionBearer" in script
     assert "sessionCsrf" in script
     assert "renderAuth('signed-in')" in script
+    assert "const liveMode=await fetchAuthMode()" in script
+    assert "if(liveMode!==authMode){renderAuth(liveMode)" in script
+    assert "Settings protection changed while this page was open" in script
+    assert "catch(error){await initializeAuth();authStatus.textContent=error.message}" in script
     assert "clearAuthFields()" in script
     assert "authSubmit.hidden=signedIn" in script
     assert 'id="password-row"' in html
+    assert 'id="password-help"' in html
+    assert "Use 10-256 characters" in html
     assert 'id="first-library"' in html
     assert "Install your first offline library" in html
     assert "/api/onboarding" in script

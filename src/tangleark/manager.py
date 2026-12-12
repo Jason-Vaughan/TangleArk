@@ -1051,6 +1051,7 @@ _MANAGER_HTML = """<!doctype html>
 <input id="settings-password" type="password" autocomplete="current-password"></div>
 <div id="confirm-row" class="auth-field" hidden><label for="settings-confirmation">Confirm password</label>
 <input id="settings-confirmation" type="password" autocomplete="new-password"></div>
+<p id="password-help" class="meta">Use 10-256 characters and enter the same password twice.</p>
 <button id="auth-submit" type="button">Sign in</button></section>
 <section class="card first-library" id="first-library"><p class="eyebrow">Start here</p>
 <h2>Install your first offline library</h2>
@@ -1206,6 +1207,7 @@ function renderAuth(mode){authMode=mode;clearAuthFields();
   const setup=mode==='setup',legacy=mode==='legacy',signedIn=mode==='signed-in';
   byId('password-row').hidden=signedIn;byId('legacy-row').hidden=signedIn||!legacy;
   byId('confirm-row').hidden=signedIn||!(setup||legacy);authSubmit.hidden=signedIn;
+  byId('password-help').hidden=signedIn||!(setup||legacy);
   protectedSettings.hidden=!signedIn;
   softwareSection.classList.toggle('settings-locked',!signedIn);
   softwareSection.setAttribute('aria-disabled',String(!signedIn));softwareUnlock.hidden=signedIn;
@@ -1232,10 +1234,13 @@ async function initializeOnboarding(){try{const response=await fetch('/api/onboa
     firstLibraryDetails.textContent='The built-in demo is ready to browse.';return}renderOnboarding()}
   catch(error){firstLibrarySummary.textContent=`Library status unavailable: ${error.message}`;
     firstLibraryDetails.textContent='The built-in demo is still available.'}}
-async function initializeAuth(){try{const response=await fetch('/api/auth/state');const body=await response.json();
-  if(!response.ok)throw Error(body.error||response.status);renderAuth(body.mode)}
+async function fetchAuthMode(){const response=await fetch('/api/auth/state');const body=await response.json();
+  if(!response.ok)throw Error(body.error||response.status);return body.mode}
+async function initializeAuth(){try{renderAuth(await fetchAuthMode())}
   catch(error){authStatus.textContent=error.message;authSubmit.disabled=true}}
 authSubmit.addEventListener('click',async()=>{authSubmit.disabled=true;try{let result;
+  const liveMode=await fetchAuthMode();if(liveMode!==authMode){renderAuth(liveMode);
+    authStatus.textContent='Settings protection changed while this page was open. The form is refreshed; please enter your password again.';return}
   if(authMode==='password')result=await fetch('/api/auth/login',{method:'POST',headers:{'Content-Type':'application/json'},
     body:JSON.stringify({password:password.value})});
   else{const payload={password:password.value,confirmation:confirmation.value};
@@ -1243,7 +1248,7 @@ authSubmit.addEventListener('click',async()=>{authSubmit.disabled=true;try{let r
     result=await fetch('/api/auth/setup',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)})}
   const body=await result.json();if(!result.ok)throw Error(body.error||result.status);
   sessionBearer=body.bearer;sessionCsrf=body.csrf;renderAuth('signed-in');await refresh()}
-  catch(error){clearAuthFields();authStatus.textContent=error.message}finally{authSubmit.disabled=false}});
+  catch(error){await initializeAuth();authStatus.textContent=error.message}finally{authSubmit.disabled=false}});
 firstLibraryAction.addEventListener('click',()=>{if(authMode==='signed-in'){
   protectedSettings.scrollIntoView({behavior:'smooth',block:'start'});return}
   settingsAuth.scrollIntoView({behavior:'smooth',block:'start'});password.focus()});

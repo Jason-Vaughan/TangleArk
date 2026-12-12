@@ -34,13 +34,21 @@ class _Response(BytesIO):
         self.close()
 
 
-def _feed(*, version: str = "2026-11", flavour: str = "maxi", size: int = 128_000) -> bytes:
+def _feed(
+    *,
+    version: str = "2026-11",
+    flavour: str = "maxi",
+    size: int = 128_000,
+    name: str = "wikipedia_en_all",
+    identity: str | None = None,
+) -> bytes:
+    artifact_identity = identity or f"{name}_{flavour}".rstrip("_")
     return f"""<?xml version="1.0" encoding="UTF-8"?>
 <feed xmlns="http://www.w3.org/2005/Atom" xmlns:dc="http://purl.org/dc/terms/">
-  <entry><id>urn:uuid:test</id><name>wikipedia_en_all</name><flavour>{flavour}</flavour>
+  <entry><id>urn:uuid:test</id><name>{name}</name><flavour>{flavour}</flavour>
     <dc:issued>{version}-01T00:00:00Z</dc:issued>
     <link rel="http://opds-spec.org/acquisition/open-access" type="application/x-zim"
-      href="https://lb.download.kiwix.org/zim/wikipedia/wikipedia_en_all_{flavour}_{version}.zim.meta4"
+      href="https://lb.download.kiwix.org/zim/other/{artifact_identity}_{version}.zim.meta4"
       length="{size}" />
   </entry>
 </feed>""".encode()
@@ -102,10 +110,28 @@ def test_discovery_bounds_catalog_response_and_processes_enabled_registry() -> N
             ),
         )
 
-    candidates = discover_updates(
-        ROOT / "collections.yaml",
-        opener=lambda request, **kwargs: _Response(_feed(), request.full_url),
-    )
+    def opener(request, **kwargs):
+        del kwargs
+        query = request.full_url
+        if "name=based.cooking_en_all" in query:
+            body = _feed(
+                name="based.cooking_en_all",
+                flavour="",
+                identity="based.cooking_en_all",
+                version="2026-11",
+            )
+        elif "name=beready.campaign.gov.uk_en_all" in query:
+            body = _feed(
+                name="beready.campaign.gov.uk_en_all",
+                flavour="",
+                identity="beready.campaign.gov.uk_en_all",
+                version="2026-11a",
+            )
+        else:
+            body = _feed()
+        return _Response(body, request.full_url)
+
+    candidates = discover_updates(ROOT / "collections.yaml", opener=opener)
     assert [candidate.version for candidate in candidates] == ["2026-11"]
 
 

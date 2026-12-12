@@ -56,7 +56,8 @@ class _ArchiveHandler(BaseHTTPRequestHandler):
         state = self.server.state
         state.request_paths.append(self.path)
         if self.path == "/fixture.zim.sha256":
-            payload = f"{state.checksum}  fixture_2026-01.zim\n".encode()
+            checksum_filename = getattr(state, "checksum_filename", "fixture_2026-01.zim")
+            payload = f"{state.checksum}  {checksum_filename}\n".encode()
             self.send_response(200)
             self.send_header("Content-Length", str(len(payload)))
             self.end_headers()
@@ -1147,7 +1148,7 @@ def test_review_pending_catalog_entry_refuses_before_transfer(tmp_path: Path) ->
     with pytest.raises(AcquisitionError, match="Install review pending"):
         acquire_collection(
             registry,
-            "practical_cooking",
+            "field_first_aid_military_medicine",
             archive_root=tmp_path / "archive",
             staging_root=tmp_path / "staging",
         )
@@ -1513,6 +1514,21 @@ def test_successful_acquisition_atomically_promotes_manifest(
     assert result.archive_path.stat().st_mode & 0o222 == 0
     manifest = json.loads(result.manifest_path.read_text())
     assert manifest["sha256"] == hashlib.sha256(state.payload).hexdigest()
+    assert manifest["artifact_binding"] == {
+        "filename": "fixture_2026-01.zim",
+        "version": "2026-01",
+        "content_length": len(state.payload),
+        "sha256": hashlib.sha256(state.payload).hexdigest(),
+        "source_url": f"{base_url}/fixture.zim",
+        "checksum_url": f"{base_url}/fixture.zim.sha256",
+    }
+    assert (
+        manifest["source_metadata"]
+        == _test_registry(base_url, state.payload)["collections"][0]["source"]
+    )
+    assert manifest["license"] == {"name": "Fixture License", "spdx": "MIT"}
+    assert manifest["attribution"] == "Fixture author"
+    assert manifest["disclaimers"] == []
     assert manifest["zimcheck_version"] == "3.8.0"
     assert manifest["zimcheck"] == {
         "policy": "tangleark-official-zim-v1",
@@ -1548,6 +1564,33 @@ def test_successful_acquisition_atomically_promotes_manifest(
     assert json.loads(report)["checks"] == manifest["zimcheck"]["checks"]
     assert "not a cryptographic signature" in manifest["integrity_note"]
     assert not (tmp_path / "staging" / "fixture_2026-01.zim.part").exists()
+
+
+def test_acquisition_binds_publisher_identity_filename_to_internal_collection(
+    archive_server, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    base_url, state = archive_server
+    registry = _test_registry(base_url, state.payload)
+    registry["collections"][0]["identity"] = "publisher.fixture"
+    state.checksum_filename = "publisher.fixture_2026-01.zim"
+    monkeypatch.setattr(fetch_module, "load_and_validate_registry", lambda path: registry)
+    zimcheck = _write_fake_zimcheck(tmp_path, passes=True)
+
+    result = acquire_collection(
+        tmp_path / "registry.yaml",
+        "fixture",
+        archive_root=tmp_path / "archive",
+        staging_root=tmp_path / "staging",
+        budget_bytes=100_000,
+        zimcheck_executable=str(zimcheck),
+    )
+    manifest = json.loads(result.manifest_path.read_text())
+
+    assert result.archive_path.name == "publisher.fixture_2026-01.zim"
+    assert manifest["collection_id"] == "fixture"
+    assert manifest["collection_identity"] == "publisher.fixture"
+    assert manifest["artifact_binding"]["filename"] == result.archive_path.name
+    assert not (tmp_path / "staging" / result.archive_path.name).with_suffix(".zim.part").exists()
 
 
 def test_acquisition_publishes_ready_status_for_local_ui(
@@ -1656,6 +1699,7 @@ def _test_registry(base_url: str, payload: bytes) -> dict:
         "collections": [
             {
                 "id": "fixture",
+                "identity": "fixture",
                 "version": "2026-01",
                 "size_bytes": len(payload),
                 "enabled": True,
@@ -1663,6 +1707,8 @@ def _test_registry(base_url: str, payload: bytes) -> dict:
                     "url_pattern": f"{base_url}/fixture.zim",
                     "checksum_url_pattern": f"{base_url}/fixture.zim.sha256",
                 },
+                "license": {"name": "Fixture License", "spdx": "MIT"},
+                "attribution": "Fixture author",
             }
         ],
     }

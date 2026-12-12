@@ -1293,8 +1293,12 @@ function renderLibraries(items,status){libraries.replaceChildren();const grouped
   if(update)card.append(element('p',`Online update ${update.version} available`,'pill'));
   else if(library.update_available)card.append(element('p','Update available in reviewed registry','pill'));
   card.append(element('p',`Last update check: ${status.content_checked_at||'Not yet checked'}.`,'meta'));
+  if(library.source){const directSource=library.source.url_pattern.replace('{version}',library.version);
+    const checksum=library.source.checksum_url_pattern.replace('{version}',library.version);
+    card.append(element('p',`Direct source: ${directSource}. Checksum: ${checksum}.`,'meta'))}
   if(library.license)card.append(element('p',`License: ${library.license.name} (${library.license.spdx})`,'license'));
   else card.append(element('p','License/redistribution evidence: review pending.','license'));
+  if(library.attribution)card.append(element('p',`Attribution: ${library.attribution}`,'license'));
   for(const warning of library.disclaimers||[])card.append(element('p',warning,'disclaimer'));
   let install;if(library.install_status==='review_pending'){
     install=element('button','Install disabled — review pending');install.type='button';install.disabled=true;

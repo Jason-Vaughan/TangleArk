@@ -229,7 +229,8 @@ def acquire_collection(
 
     version = collection["version"]
     expected_size = collection["size_bytes"]
-    filename = f"{collection_id}_{version}.zim"
+    artifact_identity = collection.get("identity", collection_id)
+    filename = f"{artifact_identity}_{version}.zim"
     part_path = staging_root / f"{filename}.part"
     progress = (
         _ArchiveProgress(status_path, collection_id, version, expected_size)
@@ -284,7 +285,8 @@ def _acquire_collection_locked(
     """Run one acquisition while the archive-wide mutation lock is held."""
     version = collection["version"]
     expected_size = collection["size_bytes"]
-    filename = f"{collection_id}_{version}.zim"
+    artifact_identity = collection.get("identity", collection_id)
+    filename = f"{artifact_identity}_{version}.zim"
     source_url = collection["source"]["url_pattern"].format(version=version)
     checksum_url = collection["source"]["checksum_url_pattern"].format(version=version)
 
@@ -392,12 +394,25 @@ def _acquire_collection_locked(
     manifest = {
         "schema_version": 1,
         "collection_id": collection_id,
+        "collection_identity": artifact_identity,
         "version": version,
         "filename": filename,
         "source_url": source_url,
         "checksum_url": checksum_url,
         "sha256": actual_digest,
         "size_bytes": expected_size,
+        "artifact_binding": {
+            "filename": filename,
+            "version": version,
+            "content_length": expected_size,
+            "sha256": actual_digest,
+            "source_url": source_url,
+            "checksum_url": checksum_url,
+        },
+        "source_metadata": collection["source"],
+        "license": collection.get("license"),
+        "attribution": collection.get("attribution", ""),
+        "disclaimers": collection.get("disclaimers", []),
         "zimcheck_version": zimcheck.version,
         "zimcheck": {
             "policy": _ZIMCHECK_POLICY,

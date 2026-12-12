@@ -28,9 +28,12 @@ collections:
       name: Creative Commons Attribution-ShareAlike 4.0 International
       spdx: CC-BY-SA-4.0
       url: https://creativecommons.org/licenses/by-sa/4.0/
+    attribution: Wikipedia contributors; text is available under CC BY-SA 4.0.
+    disclaimers:
+      - Individual media may have separate license terms shown in article credits.
     size_bytes: 127418087648
-    update_frequency: monthly
-    update_pattern: Monthly (source-dependent; observed pattern, not guaranteed)
+    update_frequency: irregular
+    update_pattern: Updates discovered from Kiwix when available; timing varies and is not guaranteed monthly
     last_catalog_release: "2026-08"
     install_status: cleared
     emergency_usefulness: high
@@ -43,15 +46,27 @@ collections:
     description: A compact recipe collection for practical meal planning and preparation.
     language: en
     version: "2026-11"
-    size_bytes: 22000000
+    source:
+      url_pattern: https://download.kiwix.org/zim/zimit/based.cooking_en_all_{version}.zim
+      checksum_url_pattern: https://download.kiwix.org/zim/zimit/based.cooking_en_all_{version}.zim.sha256
+      discovery:
+        type: kiwix_opds
+        endpoint: https://opds.library.kiwix.org/catalog/v2/entries
+        name: based.cooking_en_all
+        flavour: ""
+    license:
+      name: The Unlicense
+      spdx: Unlicense
+      url: https://unlicense.org/
+    attribution: Based Cooking contributors; source content is released into the public domain under The Unlicense.
+    size_bytes: 23023253
     update_frequency: irregular
-    update_pattern: Observed roughly quarterly/irregular; not a promised schedule
+    update_pattern: Observed Aug→Nov irregular pattern; timing is not promised
     last_catalog_release: "2026-11-09"
-    install_status: review_pending
-    review_note: Install review pending — redistribution/license evidence and registry compatibility are not yet cleared.
+    install_status: cleared
     emergency_usefulness: medium
     priority: 2
-    enabled: false
+    enabled: true
   - id: field_first_aid_military_medicine
     identity: irp.fas.org_en_military-medicine
     category_id: emergency_preparedness
@@ -59,12 +74,12 @@ collections:
     description: Doctrinal and instructional medical manuals for offline reference.
     language: en
     version: "2026-10"
-    size_bytes: 62000000
+    size_bytes: 64986090
     update_frequency: irregular
     update_pattern: Observed roughly semiannual/irregular; not a promised schedule
     last_catalog_release: "2026-10-31"
     install_status: review_pending
-    review_note: Install review pending — redistribution/license evidence and registry compatibility are not yet cleared.
+    review_note: Install review pending — the source provides no collection-wide aggregate redistribution grant.
     disclaimers:
       - Reference material only; not medical advice and not a substitute for trained emergency care.
     emergency_usefulness: critical
@@ -77,18 +92,31 @@ collections:
     description: UK public preparedness guidance for households and communities.
     language: en
     version: "2026-11a"
+    source:
+      url_pattern: https://download.kiwix.org/zim/zimit/beready.campaign.gov.uk_en_all_{version}.zim
+      checksum_url_pattern: https://download.kiwix.org/zim/zimit/beready.campaign.gov.uk_en_all_{version}.zim.sha256
+      discovery:
+        type: kiwix_opds
+        endpoint: https://opds.library.kiwix.org/catalog/v2/entries
+        name: beready.campaign.gov.uk_en_all
+        flavour: ""
+    license:
+      name: Open Government Licence v3.0
+      spdx: OGL-UK-3.0
+      url: https://www.nationalarchives.gov.uk/doc/open-government-licence/version/3/
+    attribution: Contains public sector information licensed under the Open Government Licence v3.0.
     size_bytes: 166069949
     update_frequency: irregular
     update_pattern: Observed irregular/revision-based; not a promised schedule
     last_catalog_release: "2026-11-26"
-    install_status: review_pending
-    review_note: Install review pending — redistribution/license evidence and registry compatibility are not yet cleared.
+    install_status: cleared
     disclaimers:
       - UK jurisdiction; recommendations may not apply elsewhere.
       - Offline reference only; this is not live emergency information.
+      - The OGL excludes departmental logos, military insignia, and third-party rights where identified.
     emergency_usefulness: critical
     priority: 4
-    enabled: false
+    enabled: true
   - id: off_grid_living
     identity: 100r.co_en_all
     category_id: emergency_preparedness
@@ -96,28 +124,28 @@ collections:
     description: Low-tech, self-sufficient living research and field-tested practices.
     language: en
     version: "2026-11"
-    size_bytes: 169000000
+    size_bytes: 177612817
     update_frequency: irregular
     update_pattern: Observed roughly quarterly/irregular; not a promised schedule
     last_catalog_release: "2026-11-24"
     install_status: review_pending
-    review_note: Install review pending — redistribution/license evidence and registry compatibility are not yet cleared.
+    review_note: Install review pending — CC BY-NC-SA 4.0 requires product noncommercial/share-alike confirmation.
     emergency_usefulness: high
     priority: 5
     enabled: false
   - id: sustainable_living_appropriate_technology
-    identity: appropedia_en_all_maxi
+    identity: cd3wdproject.org_en_all
     category_id: emergency_preparedness
     name: Sustainable Living & Appropriate Technology
-    description: Practical knowledge for resilient, sustainable communities and appropriate technology.
+    description: Technical documents covering sustainable development and appropriate technology.
     language: en
-    version: "2026-02"
-    size_bytes: 546000000
+    version: "2026-11"
+    size_bytes: 572637480
     update_frequency: annual
     update_pattern: Observed annual pattern; not a promised schedule
-    last_catalog_release: "2026-02-26"
+    last_catalog_release: "2026-11-07"
     install_status: review_pending
-    review_note: Install review pending — redistribution/license evidence and registry compatibility are not yet cleared.
+    review_note: Install review pending — mixed rights provide no collection-wide redistribution grant.
     emergency_usefulness: high
     priority: 6
     enabled: false

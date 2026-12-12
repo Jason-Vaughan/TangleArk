@@ -90,6 +90,10 @@
         "license": {
           "$ref": "#/$defs/license"
         },
+        "attribution": {
+          "type": "string",
+          "minLength": 1
+        },
         "size_bytes": {
           "type": "integer",
           "minimum": 1
@@ -134,7 +138,7 @@
       "allOf": [
         {
           "if": {"properties": {"install_status": {"const": "cleared"}}},
-          "then": {"required": ["source", "license"]},
+          "then": {"required": ["source", "license", "attribution"]},
           "else": {"required": ["review_note"]}
         }
       ]
@@ -170,10 +174,10 @@
         },
         "name": {
           "type": "string",
-          "pattern": "^[a-z][a-z0-9_]*$"
+          "pattern": "^[a-z0-9][a-z0-9_.-]*$"
         },
         "flavour": {
-          "enum": ["maxi", "mini", "nopic"]
+          "enum": ["", "maxi", "mini", "nopic"]
         }
       }
     },

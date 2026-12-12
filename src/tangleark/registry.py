@@ -274,3 +274,7 @@ def _validate_url_pattern(
         raise RegistryError(
             f"collection {collection_id!r} {field} filename must be {expected_filename!r}"
         )
+    if parsed.hostname != "download.kiwix.org" or port not in {None, 443}:
+        raise RegistryError(
+            f"collection {collection_id!r} {field} must use the official Kiwix download host"
+        )

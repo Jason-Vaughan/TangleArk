@@ -413,8 +413,15 @@ def test_authenticated_catalog_is_readable(manager_server: str) -> None:
     pending = [
         library for library in payload["libraries"] if library["install_status"] == "review_pending"
     ]
-    assert len(pending) == 5
+    assert len(pending) == 3
     assert all(not library["enabled"] for library in pending)
+    cooking = next(
+        library for library in payload["libraries"] if library["id"] == "practical_cooking"
+    )
+    assert cooking["enabled"] is True
+    assert cooking["source"]["url_pattern"].startswith("https://download.kiwix.org/zim/zimit/")
+    assert cooking["license"]["spdx"] == "Unlicense"
+    assert cooking["attribution"]
 
 
 def test_status_reports_local_capacity_without_sharing_controls(manager_server: str) -> None:
@@ -545,6 +552,9 @@ def test_manager_assets_use_strict_csp_and_no_html_injection_sink(manager_server
     assert "catalog-category" in manager_module._MANAGER_CSS
     assert "group.category.name" in script
     assert "formatSize(library.size_bytes)" in script
+    assert "Direct source:" in script
+    assert "Checksum:" in script
+    assert "Attribution:" in script
     assert "Installed · update available" in script
     assert "Installed · current" in script
     assert "stateText='Active'" in script

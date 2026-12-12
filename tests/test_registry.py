@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import pytest
 
@@ -36,9 +37,22 @@ def test_catalog_categories_and_review_gates_are_metadata_driven(valid_registry:
         for collection in valid_registry["collections"]
         if collection["install_status"] == "review_pending"
     ]
-    assert len(pending) == 5
+    assert len(pending) == 3
     assert all(not collection["enabled"] for collection in pending)
     assert all("review pending" in collection["review_note"].lower() for collection in pending)
+    cleared = {
+        collection["id"]
+        for collection in valid_registry["collections"]
+        if collection["install_status"] == "cleared"
+    }
+    assert cleared == {"wikipedia_en_all_maxi", "practical_cooking", "emergency_preparedness_uk"}
+    for collection in valid_registry["collections"]:
+        if collection["install_status"] != "cleared":
+            continue
+        source = collection["source"]
+        assert urlsplit(source["url_pattern"]).hostname == "download.kiwix.org"
+        assert "tangleark" not in source["url_pattern"].lower()
+        assert source["checksum_url_pattern"] == source["url_pattern"] + ".sha256"
 
 
 def test_review_pending_collection_cannot_be_enabled(valid_registry: dict) -> None:
@@ -205,6 +219,15 @@ def test_checksum_pattern_must_be_sibling_sha256(valid_registry: dict) -> None:
         "https://example.test/checksums/{version}.sha256"
     )
     with pytest.raises(RegistryError, match=r"url_pattern plus '\.sha256'"):
+        validate_registry(valid_registry)
+
+
+def test_installable_archive_source_must_use_official_kiwix_host(valid_registry: dict) -> None:
+    collection = valid_registry["collections"][0]
+    filename = f"{collection['identity']}_{{version}}.zim"
+    collection["source"]["url_pattern"] = f"https://archives.tangleark.example/{filename}"
+    collection["source"]["checksum_url_pattern"] = collection["source"]["url_pattern"] + ".sha256"
+    with pytest.raises(RegistryError, match="official Kiwix download host"):
         validate_registry(valid_registry)
 
 

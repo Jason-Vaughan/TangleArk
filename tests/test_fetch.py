@@ -1419,6 +1419,68 @@ def test_promotion_exception_restores_staged_archive(
     assert not list((archive_root / "fixture").glob(".2026-01.promote-*"))
 
 
+def test_promotion_commit_callback_runs_immediately_before_atomic_replace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    archive_root = tmp_path / "archive"
+    archive_root.mkdir()
+    part = tmp_path / "staging" / "fixture.zim.part"
+    part.parent.mkdir()
+    part.write_bytes(b"verified")
+    callback_ran = False
+    real_replace = fetch_module.os.replace
+
+    def before_commit() -> None:
+        nonlocal callback_ran
+        callback_ran = True
+        assert not (archive_root / "fixture" / "2026-01").exists()
+
+    def checked_replace(source, destination) -> None:
+        if Path(destination) == archive_root / "fixture" / "2026-01":
+            assert callback_ran
+        real_replace(source, destination)
+
+    monkeypatch.setattr(fetch_module.os, "replace", checked_replace)
+    archive, _manifest = fetch_module.promote_archive(
+        part,
+        archive_root=archive_root,
+        collection_id="fixture",
+        version="2026-01",
+        filename="fixture.zim",
+        manifest={},
+        before_commit=before_commit,
+    )
+
+    assert callback_ran
+    assert archive.read_bytes() == b"verified"
+
+
+def test_promotion_callback_failure_prevents_atomic_replace(tmp_path: Path) -> None:
+    archive_root = tmp_path / "archive"
+    archive_root.mkdir()
+    part = tmp_path / "staging" / "fixture.zim.part"
+    part.parent.mkdir()
+    part.write_bytes(b"verified")
+
+    def reject_commit() -> None:
+        raise AcquisitionCancelled("accepted cancel wins")
+
+    with pytest.raises(AcquisitionCancelled, match="accepted cancel wins"):
+        fetch_module.promote_archive(
+            part,
+            archive_root=archive_root,
+            collection_id="fixture",
+            version="2026-01",
+            filename="fixture.zim",
+            manifest={},
+            before_commit=reject_commit,
+        )
+
+    assert part.read_bytes() == b"verified"
+    assert not (archive_root / "fixture" / "2026-01").exists()
+    assert not list((archive_root / "fixture").glob(".2026-01.promote-*"))
+
+
 def test_promotion_rejects_path_replacement_before_descriptor_open(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

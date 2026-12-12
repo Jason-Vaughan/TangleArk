@@ -218,6 +218,78 @@ def test_adopt_verified_snapshot_replaces_legacy_active_link_with_isolated_inode
     assert adopted.path.read_bytes() == b"already verified zim"
 
 
+def test_adopt_publishes_traversable_snapshot_under_restrictive_umask(tmp_path: Path) -> None:
+    """Completed adoption fixes mkdtemp's 0700 mode without exposing incomplete bytes."""
+    archive_root = tmp_path / "archive"
+    archive_root.mkdir()
+    source, _, _ = _adoption_source(tmp_path)
+    previous_umask = os.umask(0o077)
+    try:
+        adopted = adopt_snapshot(archive_root, source, "fixture", "2026-01")
+    finally:
+        os.umask(previous_umask)
+
+    snapshot = adopted.path.parent
+    assert snapshot.stat().st_mode & 0o777 == 0o755
+    assert snapshot.parent.stat().st_mode & 0o777 == 0o755
+    assert adopted.path.stat().st_mode & 0o777 == 0o444
+    assert (snapshot / "manifest.json").stat().st_mode & 0o777 == 0o444
+    assert (snapshot / "zimcheck-report.json").stat().st_mode & 0o777 == 0o444
+
+
+def test_adopt_rechecks_cancel_after_copy_before_atomic_replace(tmp_path: Path) -> None:
+    archive_root = tmp_path / "archive"
+    archive_root.mkdir()
+    source, _, _ = _adoption_source(tmp_path)
+    observations = 0
+    commit_called = False
+
+    def cancel_after_copy() -> bool:
+        nonlocal observations
+        observations += 1
+        return observations >= 2
+
+    def before_commit() -> None:
+        nonlocal commit_called
+        commit_called = True
+
+    with pytest.raises(LibraryError, match="adoption cancelled"):
+        library_module._adopt_snapshot_locked(
+            archive_root,
+            source,
+            "fixture",
+            "2026-01",
+            cancel_requested=cancel_after_copy,
+            before_commit=before_commit,
+        )
+
+    assert observations == 2
+    assert commit_called is False
+    assert not (archive_root / "fixture" / "2026-01").exists()
+    assert not list((archive_root / "fixture").glob(".2026-01.adopt-*"))
+
+
+def test_adopt_commit_callback_failure_cleans_private_copy(tmp_path: Path) -> None:
+    archive_root = tmp_path / "archive"
+    archive_root.mkdir()
+    source, _, _ = _adoption_source(tmp_path)
+
+    def reject_commit() -> None:
+        raise RuntimeError("accepted cancel wins")
+
+    with pytest.raises(RuntimeError, match="accepted cancel wins"):
+        library_module._adopt_snapshot_locked(
+            archive_root,
+            source,
+            "fixture",
+            "2026-01",
+            before_commit=reject_commit,
+        )
+
+    assert not (archive_root / "fixture" / "2026-01").exists()
+    assert not list((archive_root / "fixture").glob(".2026-01.adopt-*"))
+
+
 def test_adopt_rejects_tampered_validation_report(tmp_path: Path) -> None:
     archive_root = tmp_path / "archive"
     archive_root.mkdir()

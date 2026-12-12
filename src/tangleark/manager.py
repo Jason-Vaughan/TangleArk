@@ -4,17 +4,24 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import ipaddress
 import json
 import os
 import re
+import secrets
+import selectors
 import shlex
 import shutil
+import stat
 import subprocess
+import tempfile
 import threading
 import time
 import xml.etree.ElementTree as ET
 from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from html import escape
@@ -31,9 +38,11 @@ from tangleark.fetch import (
     AcquisitionError,
     AcquisitionPolicyError,
     acquire_collection,
+    validate_with_zimcheck,
 )
 from tangleark.library import (
     LibraryError,
+    _adopt_snapshot_locked,
     activate_snapshot,
     active_version,
     catalog,
@@ -55,10 +64,19 @@ _MAX_KIWIX_CATALOG_BYTES = 1_048_576
 _MAX_KIWIX_CATALOG_ENTRIES = 2_048
 _CHILD_ENV_KEYS = ("PATH", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR")
 _FORBIDDEN_XML_MARKERS = ("<!DOCTYPE", "<!ENTITY")
+_IMPORT_BUFFER_BYTES = 1024 * 1024
+_IMPORT_RESERVE_BYTES = 16 * 1024 * 1024
+_MAX_ZIMCHECK_OUTPUT_BYTES = 16 * 1024 * 1024
+_SETTINGS_COOKIE = "tangleark_settings_session"
+_OPERATION_ID_RE = re.compile(r"^[A-Za-z0-9_-]{43}$")
 
 
 class ManagerError(RuntimeError):
     """Raised for invalid manager configuration."""
+
+
+class OperationConflict(ManagerError):
+    """Raised when cancellation does not name the current running operation."""
 
 
 @dataclass(frozen=True)
@@ -71,6 +89,11 @@ class CorpusSecurityBoundary:
 
 
 UNTRUSTED_CORPUS_BOUNDARY = CorpusSecurityBoundary()
+
+
+def _new_operation_id() -> str:
+    """Return a fixed-length opaque identifier with enough entropy for operation binding."""
+    return secrets.token_urlsafe(32)
 
 
 @dataclass(frozen=True)
@@ -137,10 +160,19 @@ def parse_reload_command(value: str) -> tuple[str, ...]:
 class Operation:
     """Durable-enough current mutation status for UI polling."""
 
+    operation_id: str | None = None
+    request_id: str | None = None
     state: str = "idle"
+    cancellable: bool = False
     action: str | None = None
     collection_id: str | None = None
+    version: str | None = None
+    phase: str | None = None
+    expected_bytes: int | None = None
+    received_bytes: int = 0
     detail: str | None = None
+    error_code: str | None = None
+    retryable: bool = False
     started_at: str | None = None
     finished_at: str | None = None
 
@@ -155,6 +187,7 @@ class ManagerState:
         self.lock = threading.Lock()
         self.audit_lock = threading.Lock()
         self.cancel_requested = threading.Event()
+        self.revoked_sessions: set[str] = set()
         self.available_updates: dict[str, UpdateCandidate] = {}
         self.content_checked_at: str | None = None
         self._check_generation = 0
@@ -170,12 +203,98 @@ class ManagerState:
             current_release_date=config.release_installed_at,
         )
         if recovered_interruption:
+            self._remove_stale_imports()
             self._publish_operation()
             self._audit(
                 "library_install_interrupted",
                 collection_id=self.operation.collection_id,
                 detail=self.operation.detail,
             )
+        else:
+            self._remove_stale_imports()
+        self._publish_public_libraries()
+
+    def _remove_stale_imports(self) -> None:
+        """Remove only manager-owned private import directories left by interruption."""
+        root = self.config.staging_root
+        if not root.exists():
+            return
+        if root.is_symlink() or not root.is_dir():
+            raise ManagerError("library staging root is unsafe")
+        os.chmod(root, 0o700)
+        if not shutil.rmtree.avoids_symlink_attacks:
+            raise ManagerError("safe orphan cleanup is unavailable on this platform")
+        for candidate in root.iterdir():
+            try:
+                info = candidate.lstat()
+            except OSError:
+                continue
+            if not candidate.name.startswith(".local-import-") or not stat.S_ISDIR(info.st_mode):
+                continue
+            shutil.rmtree(candidate)
+            self._audit("library_import_orphan_removed")
+
+    def _publish_public_libraries(self) -> None:
+        """Atomically publish reviewed non-private catalog metadata for the reader UI."""
+        registry = load_and_validate_registry(self.config.registry_path)
+        categories = {item["id"]: item for item in registry["categories"]}
+        try:
+            settings_url, _prefix = _validate_browser_publication(self.config)
+            settings_path = urlsplit(settings_url).path or "/"
+            settings_available = True
+        except ManagerError:
+            settings_path = None
+            settings_available = False
+        libraries: list[dict[str, Any]] = []
+        for item in registry["collections"]:
+            if item.get("enabled") is not True or item.get("install_status") != "cleared":
+                continue
+            category = categories[item["category_id"]]
+            license_value = item.get("license")
+            libraries.append(
+                {
+                    "id": item["id"],
+                    "identity": item["identity"],
+                    "version": item["version"],
+                    "name": item["name"],
+                    "description": item["description"],
+                    "size_bytes": item["size_bytes"],
+                    "category": {"id": category["id"], "name": category["name"]},
+                    "update_frequency": item.get("update_frequency"),
+                    "license": (
+                        license_value.get("name") if isinstance(license_value, dict) else None
+                    ),
+                    "attribution": item.get("attribution"),
+                }
+            )
+        enabled = settings_available
+        payload = {
+            "schema": 1,
+            "generated_at": datetime.now(UTC).isoformat(),
+            "settings": {"available": settings_available, "url": settings_path},
+            "capabilities": {
+                "catalog": True,
+                "install": enabled and not self.config.offline_mode,
+                "update": enabled and not self.config.offline_mode,
+                "remove": enabled,
+                "activate": enabled,
+                "cancel": enabled,
+                "local_library_import": {"contract_version": 1, "enabled": enabled},
+            },
+            "libraries": libraries,
+        }
+        path = self.config.status_path.with_name("libraries.json")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = path.with_name(".libraries.json.tmp")
+        try:
+            temporary.write_text(json.dumps(payload, sort_keys=True) + "\n", encoding="utf-8")
+            os.chmod(temporary, 0o644)
+            with temporary.open("rb") as stream:
+                os.fsync(stream.fileno())
+            os.replace(temporary, path)
+            _fsync_directory(path.parent)
+        except OSError as error:
+            raise ManagerError(f"cannot publish public library catalog: {error}") from error
 
     def check_updates(self) -> list[dict[str, Any]]:
         """Query the official catalog and cache exact installable update identities."""
@@ -228,7 +347,9 @@ class ManagerState:
             self.cancel_requested.clear()
             previous_operation = self.operation
             self.operation = Operation(
+                operation_id=_new_operation_id(),
                 state="running",
+                cancellable=True,
                 action="install",
                 collection_id=collection_id,
                 started_at=datetime.now(UTC).isoformat(),
@@ -248,6 +369,329 @@ class ManagerState:
             daemon=True,
         )
         thread.start()
+
+    def import_spec(self, collection_id: str, version: str, length: int) -> dict[str, Any]:
+        """Validate immutable reviewed metadata and resource bounds before reading a body."""
+        registry = load_and_validate_registry(self.config.registry_path)
+        collection = next(
+            (item for item in registry["collections"] if item["id"] == collection_id), None
+        )
+        if (
+            collection is None
+            or collection.get("enabled") is not True
+            or collection.get("install_status") != "cleared"
+        ):
+            raise ManagerError("local import requires an enabled reviewed registry entry")
+        if version != collection["version"]:
+            raise ManagerError("local import version does not match the reviewed registry")
+        if length != collection["size_bytes"]:
+            raise ManagerError("local import size does not match the reviewed registry")
+        if length < 1 or length > self.config.budget_bytes:
+            raise ManagerError("local import exceeds the configured request limit")
+        identity = collection["identity"]
+        if self._newest_installed_version(collection_id) is not None:
+            raise ManagerError("the reviewed library already has an installed snapshot")
+        staging_root = self.config.staging_root
+        staging_root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if staging_root.is_symlink() or not staging_root.is_dir():
+            raise ManagerError("library staging root is unsafe")
+        os.chmod(staging_root, 0o700)
+        archive_root = self.config.archive_root
+        archive_root.mkdir(parents=True, exist_ok=True)
+        if staging_root.stat().st_dev != archive_root.stat().st_dev:
+            raise ManagerError("staging and archive roots must share one filesystem")
+        self._require_import_space(length, length)
+        return {"collection": collection, "identity": identity, "length": length}
+
+    def begin_import(self, spec: dict[str, Any], request_id: str) -> Path:
+        """Reserve the mutation state and create one private opaque staging directory."""
+        if not isinstance(request_id, str) or not _OPERATION_ID_RE.fullmatch(request_id):
+            raise ManagerError("local import requires a valid request id")
+        collection = spec["collection"]
+        directory = Path(tempfile.mkdtemp(prefix=".local-import-", dir=self.config.staging_root))
+        os.chmod(directory, 0o700)
+        try:
+            with self.lock:
+                if self.operation.state == "running":
+                    raise OperationConflict("another library mutation is already running")
+                self.cancel_requested.clear()
+                self.operation = Operation(
+                    operation_id=_new_operation_id(),
+                    request_id=request_id,
+                    state="running",
+                    cancellable=True,
+                    action="import",
+                    collection_id=collection["id"],
+                    version=collection["version"],
+                    phase="receiving",
+                    expected_bytes=spec["length"],
+                    started_at=datetime.now(UTC).isoformat(),
+                )
+                self._publish_operation()
+                self._audit(
+                    "library_import_started",
+                    collection_id=collection["id"],
+                    version=collection["version"],
+                    expected_bytes=spec["length"],
+                )
+        except Exception:
+            self._cleanup_import(directory)
+            raise
+        return directory
+
+    def cancel_operation(self, operation_id: object) -> Operation:
+        """Cancel only the exact current operation, atomically rejecting stale tabs."""
+        if not isinstance(operation_id, str) or not _OPERATION_ID_RE.fullmatch(operation_id):
+            raise ManagerError("a valid operation_id is required")
+        with self.lock:
+            current_id = self.operation.operation_id
+            if (
+                self.operation.state != "running"
+                or not self.operation.cancellable
+                or current_id is None
+                or not hmac.compare_digest(operation_id, current_id)
+            ):
+                raise OperationConflict("operation_id is not the current running operation")
+            self.cancel_requested.set()
+            return self.operation
+
+    def _begin_commit(self) -> None:
+        """Atomically close cancellation before activation's irreversible boundary."""
+        with self.lock:
+            if self.operation.state != "running":
+                raise ManagerError("library operation is no longer running")
+            if self.cancel_requested.is_set():
+                raise AcquisitionCancelled("library operation cancelled before commit")
+            previous_phase = self.operation.phase
+            self.operation.cancellable = False
+            self.operation.phase = "committing"
+            try:
+                self._publish_operation()
+            except ManagerError:
+                self.operation.cancellable = True
+                self.operation.phase = previous_phase
+                raise
+
+    def _mark_activating(self) -> None:
+        """Publish activation after commit without reopening cancellation."""
+        with self.lock:
+            if self.operation.state != "running" or self.operation.cancellable:
+                raise ManagerError("library operation did not enter the commit phase")
+            self.operation.phase = "activating"
+            self._publish_operation()
+
+    def receive_import(self, spec: dict[str, Any], stream: Any, directory: Path) -> None:
+        """Stream an exact-size request into a stable private inode without buffering it."""
+        length = spec["length"]
+        path = directory / "upload.zim"
+        descriptor = -1
+        digest = hashlib.sha256()
+        received = 0
+        last_published = 0
+        try:
+            descriptor = os.open(
+                path,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+                0o600,
+            )
+            if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+                raise ManagerError("local import staging inode is not a regular file")
+            with os.fdopen(descriptor, "wb") as destination:
+                descriptor = -1
+                while received < length:
+                    if self.cancel_requested.is_set():
+                        raise AcquisitionCancelled("local import cancelled by operator")
+                    self._require_import_space(length, length - received)
+                    chunk = stream.read(min(_IMPORT_BUFFER_BYTES, length - received))
+                    if not chunk:
+                        raise ManagerError("local import body ended before Content-Length")
+                    destination.write(chunk)
+                    digest.update(chunk)
+                    received += len(chunk)
+                    with self.lock:
+                        self.operation.received_bytes = received
+                        if received == length or received - last_published >= 64 * 1024 * 1024:
+                            self._publish_operation()
+                            last_published = received
+                destination.flush()
+                os.fsync(destination.fileno())
+                info = os.fstat(destination.fileno())
+                if not stat.S_ISREG(info.st_mode) or info.st_size != length:
+                    raise ManagerError("local import staged size is inconsistent")
+                os.fchmod(destination.fileno(), 0o400)
+            with self.lock:
+                self.operation.phase = "validating"
+                self.operation.detail = "upload received; validating offline"
+                self._publish_operation()
+            thread = threading.Thread(
+                target=self._validate_import,
+                args=(spec, directory, path, digest.hexdigest()),
+                daemon=True,
+            )
+            thread.start()
+        except Exception:
+            self._cleanup_import(directory)
+            raise
+        finally:
+            if descriptor >= 0:
+                os.close(descriptor)
+
+    def abort_import(self, directory: Path | None, error: Exception) -> None:
+        """Record an interrupted/cancelled upload and remove only its owned staging tree."""
+        if directory is not None:
+            self._cleanup_import(directory)
+        if isinstance(error, AcquisitionCancelled):
+            self._finish(
+                "cancelled", "local import cancelled", error_code="cancelled", retryable=True
+            )
+        else:
+            self._finish(
+                "failed",
+                "local import was interrupted before validation",
+                error_code="upload_interrupted",
+                retryable=True,
+            )
+
+    def _validate_import(
+        self, spec: dict[str, Any], directory: Path, archive: Path, digest: str
+    ) -> None:
+        """Validate, evidence, atomically adopt, activate, and prove one local import."""
+        collection = spec["collection"]
+        identity = spec["identity"]
+        version = collection["version"]
+        filename = f"{identity}_{version}.zim"
+        try:
+            if self.cancel_requested.is_set():
+                raise AcquisitionCancelled("local import cancelled by operator")
+            before = archive.lstat()
+            if archive.is_symlink() or not stat.S_ISREG(before.st_mode):
+                raise ManagerError("local import staging inode is unsafe")
+            validation = validate_with_zimcheck(
+                archive,
+                executable=self.config.zimcheck_executable,
+                runner=lambda args, **kwargs: _bounded_process_runner(
+                    args,
+                    timeout=float(kwargs["timeout"]),
+                    env=kwargs.get("env"),
+                    cancel_requested=self.cancel_requested.is_set,
+                ),
+            )
+            if self.cancel_requested.is_set():
+                raise AcquisitionCancelled("local import cancelled by operator")
+            after = archive.lstat()
+            if _file_identity(before) != _file_identity(after):
+                raise ManagerError("local import staging inode changed during validation")
+            report = directory / "zimcheck-report.json"
+            report.write_text(validation.report_json, encoding="utf-8")
+            os.chmod(report, 0o444)
+            manifest = {
+                "schema_version": 1,
+                "collection_id": identity,
+                "collection_identity": identity,
+                "version": version,
+                "filename": filename,
+                "sha256": digest,
+                "size_bytes": spec["length"],
+                "source_url": "local-import",
+                "checksum_url": "local-import",
+                "source_metadata": {"type": "reviewed-local-import"},
+                "license": collection.get("license"),
+                "attribution": collection.get("attribution", ""),
+                "disclaimers": collection.get("disclaimers", []),
+                "zimcheck_version": validation.version,
+                "zimcheck": {
+                    "policy": "tangleark-official-zim-v1",
+                    "hard_gate_passed": True,
+                    "all_checks_status": validation.all_checks_status,
+                    "checks": list(validation.checks),
+                    "content_warnings": {
+                        "url_internal_entries": validation.internal_link_entries,
+                        "url_internal_links": validation.internal_links,
+                        "url_internal_articles": validation.internal_link_articles,
+                        "redundant_entries": validation.redundant_entries,
+                    },
+                    "report_filename": report.name,
+                    "report_sha256": validation.report_sha256,
+                },
+                "acquired_at": datetime.now(UTC).isoformat(),
+                "integrity_note": "SHA-256 detects corruption but does not prove provenance.",
+            }
+            manifest_path = directory / "manifest.json"
+            manifest_path.write_text(
+                json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+            )
+            os.chmod(manifest_path, 0o444)
+            destination = directory / filename
+            os.replace(archive, destination)
+            os.chmod(destination, 0o400)
+            for evidence in (destination, manifest_path, report):
+                with evidence.open("rb") as stream:
+                    os.fsync(stream.fileno())
+            _fsync_directory(directory)
+            with self.lock:
+                self.operation.phase = "promoting"
+                self._publish_operation()
+            with mutation_lease(self.config.archive_root):
+                _adopt_snapshot_locked(
+                    self.config.archive_root,
+                    directory,
+                    identity,
+                    version,
+                    cancel_requested=self.cancel_requested.is_set,
+                    before_commit=self._begin_commit,
+                )
+                self._mark_activating()
+                self._activate(identity, version, lease_held=True)
+            self._cleanup_import(directory)
+            self._finish("succeeded", "verified, promoted, activated, and catalog-proven")
+        except AcquisitionCancelled:
+            self._cleanup_import(directory)
+            self._finish(
+                "cancelled", "local import cancelled", error_code="cancelled", retryable=True
+            )
+        except (AcquisitionError, LibraryError, ManagerError, OSError) as error:
+            self._cleanup_import(directory)
+            if self.cancel_requested.is_set():
+                self._finish(
+                    "cancelled", "local import cancelled", error_code="cancelled", retryable=True
+                )
+            else:
+                self._finish(
+                    "failed",
+                    _sanitized_import_error(error),
+                    error_code="import_validation_failed",
+                    retryable=True,
+                )
+        except Exception:
+            self._cleanup_import(directory)
+            self._finish(
+                "failed",
+                "local import failed safely",
+                error_code="import_failed",
+                retryable=True,
+            )
+
+    def _cleanup_import(self, directory: Path) -> None:
+        """Delete one opaque import directory only when it remains under the staging root."""
+        try:
+            if directory.parent != self.config.staging_root or not directory.name.startswith(
+                ".local-import-"
+            ):
+                raise ManagerError("refusing unsafe import cleanup target")
+            if directory.is_symlink():
+                raise ManagerError("refusing symlinked import cleanup target")
+            shutil.rmtree(directory, ignore_errors=False)
+        except FileNotFoundError:
+            return
+
+    def _require_import_space(self, total: int, remaining_upload: int) -> None:
+        """Reserve staging remainder, a full promotion copy, evidence, and safety headroom."""
+        required = remaining_upload + total + _IMPORT_RESERVE_BYTES
+        if (
+            required > self.config.budget_bytes
+            or shutil.disk_usage(self.config.archive_root).free < required
+        ):
+            raise ManagerError("insufficient free space for safe local import")
 
     def _require_strictly_newer_install(
         self, collection_id: str, target_version: str | None
@@ -323,6 +767,7 @@ class ManagerState:
                 zimcheck_executable=self.config.zimcheck_executable,
                 target_version=target_version,
                 target_size_bytes=target_size_bytes,
+                before_commit=self._begin_commit,
             )
         except AcquisitionCancelled as error:
             self._finish("cancelled", str(error))
@@ -340,7 +785,11 @@ class ManagerState:
             self._finish("failed", f"unexpected acquisition failure: {error}")
         else:
             try:
-                self._activate(result.collection_id, result.version)
+                with mutation_lease(self.config.archive_root):
+                    self._mark_activating()
+                    self._activate(result.collection_id, result.version, lease_held=True)
+            except AcquisitionCancelled as error:
+                self._finish("cancelled", str(error), error_code="cancelled", retryable=True)
             except (LibraryError, ManagerError, OSError) as error:
                 self._finish("failed", f"promoted but activation failed: {error}")
             else:
@@ -389,6 +838,21 @@ class ManagerState:
     def remove(self, collection_id: str, version: str) -> Path:
         """Move an inactive snapshot to trash while no other archive mutation runs."""
         self._require_idle()
+        snapshots = [
+            item
+            for item in inventory(self.config.archive_root)
+            if normalize_collection_identity(item.collection_id)
+            == normalize_collection_identity(collection_id)
+        ]
+        target = next((item for item in snapshots if item.version == version), None)
+        if target is None:
+            raise ManagerError("requested installed snapshot is unavailable")
+        if target.active:
+            raise ManagerError("active snapshot cannot be removed")
+        if not any(item.active for item in snapshots):
+            raise ManagerError(
+                "cannot remove the only usable snapshot without an active replacement"
+            )
         self._audit(
             "library_removal_requested",
             collection_id=collection_id,
@@ -505,18 +969,74 @@ class ManagerState:
         return {
             "free_bytes": usage.free,
             "total_bytes": usage.total,
+            "budget_bytes": self.config.budget_bytes,
             "configured_budget_bytes": self.config.budget_bytes,
         }
 
-    def _finish(self, state: str, detail: str) -> None:
+    def capabilities(self, route_prefix: str) -> dict[str, Any]:
+        """Return authenticated action limits; these never replace server authorization."""
+        path = f"{route_prefix}/api/libraries/import" if route_prefix else "/api/libraries/import"
+        return {
+            "contract_version": 1,
+            "library_actions": {
+                "install": not self.config.offline_mode,
+                "update": not self.config.offline_mode,
+                "remove": True,
+                "activate": True,
+                "cancel": True,
+            },
+            "local_library_import": {
+                "contract_version": 1,
+                "enabled": True,
+                "path": path,
+                "method": "POST",
+                "content_type": "application/octet-stream",
+                "requires_content_length": True,
+                "max_request_bytes": max(
+                    0, (self.config.budget_bytes - _IMPORT_RESERVE_BYTES) // 2
+                ),
+                "stream_buffer_bytes": _IMPORT_BUFFER_BYTES,
+            },
+        }
+
+    def private_catalog(self) -> list[dict[str, Any]]:
+        """Add server-authoritative removal state to the authenticated catalog."""
+        result = catalog(self.config.registry_path, self.config.archive_root)
+        for library in result:
+            active = library.get("active_version")
+            for snapshot in library["installed"]:
+                removable = not snapshot["active"] and active is not None
+                snapshot["removable"] = removable
+                snapshot["remove_block_reason"] = (
+                    None
+                    if removable
+                    else "active snapshot"
+                    if snapshot["active"]
+                    else "activate a validated replacement before removal"
+                )
+        return result
+
+    def _finish(
+        self,
+        state: str,
+        detail: str,
+        *,
+        error_code: str | None = None,
+        retryable: bool = False,
+    ) -> None:
         with self.lock:
             self.operation.state = state
+            self.operation.cancellable = False
             self.operation.detail = detail[:500]
+            self.operation.error_code = error_code
+            self.operation.retryable = retryable
+            if state == "succeeded":
+                self.operation.phase = "catalog-proof"
             self.operation.finished_at = datetime.now(UTC).isoformat()
             self._publish_operation()
             try:
                 self._audit(
-                    f"library_install_{state}",
+                    f"library_{self.operation.action or 'mutation'}_{state}",
                     collection_id=self.operation.collection_id,
                     detail=self.operation.detail,
                 )
@@ -531,9 +1051,22 @@ class ManagerState:
             operation = Operation(**payload)
         except (OSError, ValueError, TypeError):
             return Operation(), False
+        if operation.state != "idle" and (
+            not isinstance(operation.operation_id, str)
+            or not _OPERATION_ID_RE.fullmatch(operation.operation_id)
+        ):
+            operation.operation_id = _new_operation_id()
+        if operation.request_id is not None and (
+            not isinstance(operation.request_id, str)
+            or not _OPERATION_ID_RE.fullmatch(operation.request_id)
+        ):
+            operation.request_id = None
         if operation.state == "running":
-            operation.state = "interrupted"
+            operation.state = "failed"
+            operation.cancellable = False
             operation.detail = "manager restarted while the operation was running"
+            operation.error_code = "interrupted"
+            operation.retryable = True
             operation.finished_at = datetime.now(UTC).isoformat()
             return operation, True
         return operation, False
@@ -760,7 +1293,15 @@ def _handler(state: ManagerState) -> type[BaseHTTPRequestHandler]:
                 return
             if path == "/api/auth/state":
                 try:
-                    self._json(HTTPStatus.OK, state.auth.public_state())
+                    payload = state.auth.public_state()
+                    session = self._session()
+                    payload.update(
+                        {
+                            "authenticated": session is not None,
+                            "csrf": session.csrf if session is not None else None,
+                        }
+                    )
+                    self._json(HTTPStatus.OK, payload)
                 except AuthError as error:
                     self._json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(error)})
                 return
@@ -778,6 +1319,7 @@ def _handler(state: ManagerState) -> type[BaseHTTPRequestHandler]:
                     self._json(
                         HTTPStatus.OK,
                         {
+                            "capabilities": state.capabilities(route_prefix),
                             "operation": asdict(state.operation),
                             "transfer": state.transfer_status(),
                             "capacity": state.capacity_status(),
@@ -794,11 +1336,7 @@ def _handler(state: ManagerState) -> type[BaseHTTPRequestHandler]:
                 elif path == "/api/libraries":
                     self._json(
                         HTTPStatus.OK,
-                        {
-                            "libraries": catalog(
-                                state.config.registry_path, state.config.archive_root
-                            )
-                        },
+                        {"libraries": state.private_catalog()},
                     )
                 else:
                     self._json(HTTPStatus.NOT_FOUND, {"error": "not found"})
@@ -816,9 +1354,21 @@ def _handler(state: ManagerState) -> type[BaseHTTPRequestHandler]:
             if not self._authenticated() or not self._csrf_valid():
                 self._json(HTTPStatus.FORBIDDEN, {"error": "authentication or origin rejected"})
                 return
+            if path == "/api/libraries/import":
+                self._handle_import()
+                return
             try:
                 payload = self._read_json()
-                if path == "/api/libraries/check-updates":
+                if path == "/api/auth/logout":
+                    bearer = self._bearer()
+                    state.revoked_sessions.add(bearer)
+                    state._audit("settings_signed_out")
+                    self._json(
+                        HTTPStatus.OK,
+                        {"authenticated": False, "csrf": None},
+                        extra_headers=(("Set-Cookie", self._expired_cookie()),),
+                    )
+                elif path == "/api/libraries/check-updates":
                     self._json(HTTPStatus.OK, {"updates": state.check_updates()})
                 elif path == "/api/software-updates/preference":
                     state.software.set_automatic(payload.get("automatic"))
@@ -852,10 +1402,8 @@ def _handler(state: ManagerState) -> type[BaseHTTPRequestHandler]:
                     )
                     self._json(HTTPStatus.OK, {"ok": True})
                 elif path == "/api/libraries/cancel":
-                    if state.operation.state != "running":
-                        raise ManagerError("no cancellable download is running")
-                    state.cancel_requested.set()
-                    self._json(HTTPStatus.ACCEPTED, {"ok": True})
+                    operation = state.cancel_operation(payload.get("operation_id"))
+                    self._json(HTTPStatus.ACCEPTED, {"operation": asdict(operation)})
                 elif path == "/api/libraries/remove":
                     destination = state.remove(
                         _required(payload, "collection_id"),
@@ -864,6 +1412,11 @@ def _handler(state: ManagerState) -> type[BaseHTTPRequestHandler]:
                     self._json(HTTPStatus.OK, {"ok": True, "trash_path": str(destination)})
                 else:
                     self._json(HTTPStatus.NOT_FOUND, {"error": "not found"})
+            except OperationConflict as error:
+                self._json(
+                    HTTPStatus.CONFLICT,
+                    {"error": str(error), "operation": asdict(state.operation)},
+                )
             except (
                 ManagerError,
                 SoftwareUpdateError,
@@ -875,16 +1428,31 @@ def _handler(state: ManagerState) -> type[BaseHTTPRequestHandler]:
                 self._json(HTTPStatus.BAD_REQUEST, {"error": str(error)})
 
         def _authenticated(self) -> bool:
+            return self._session() is not None
+
+        def _session(self) -> Any:
+            bearer = self._bearer()
+            if not bearer or bearer in state.revoked_sessions:
+                return None
             try:
-                return state.auth.authenticate(self._bearer()) is not None
+                return state.auth.authenticate(bearer)
             except AuthError:
-                return False
+                return None
 
         def _bearer(self) -> str:
             values = self.headers.get_all("Authorization", failobj=[])
-            if len(values) != 1 or not values[0].startswith("Bearer "):
-                return ""
-            return values[0][len("Bearer ") :]
+            cookies = self.headers.get_all("Cookie", failobj=[])
+            cookie_tokens: list[str] = []
+            if len(cookies) == 1:
+                for item in cookies[0].split(";"):
+                    name, separator, value = item.strip().partition("=")
+                    if separator and name == _SETTINGS_COOKIE:
+                        cookie_tokens.append(value)
+            if len(values) == 1 and values[0].startswith("Bearer ") and not cookie_tokens:
+                return values[0][len("Bearer ") :]
+            if not values and len(cookie_tokens) == 1:
+                return cookie_tokens[0]
+            return ""
 
         def _host_valid(self) -> bool:
             """Accept exactly one normalized Host matching the configured manager origin."""
@@ -903,8 +1471,10 @@ def _handler(state: ManagerState) -> type[BaseHTTPRequestHandler]:
             if len(csrf_values) != 1:
                 return False
             try:
-                return self._origin_valid() and state.auth.csrf_valid(
-                    self._bearer(), csrf_values[0]
+                return (
+                    self._origin_valid()
+                    and state.auth.csrf_valid(self._bearer(), csrf_values[0])
+                    and self._bearer() not in state.revoked_sessions
                 )
             except AuthError:
                 return False
@@ -936,7 +1506,8 @@ def _handler(state: ManagerState) -> type[BaseHTTPRequestHandler]:
                 state._audit(event)
                 self._json(
                     HTTPStatus.OK,
-                    {"bearer": session.bearer, "csrf": session.csrf},
+                    {"authenticated": True, "csrf": session.csrf},
+                    extra_headers=(("Set-Cookie", self._session_cookie(session.bearer)),),
                 )
             except (AuthError, ManagerError) as error:
                 state._audit("settings_authentication_rejected")
@@ -945,6 +1516,80 @@ def _handler(state: ManagerState) -> type[BaseHTTPRequestHandler]:
         def _origin_valid(self) -> bool:
             values = self.headers.get_all("Origin", failobj=[])
             return len(values) == 1 and values[0] == state.config.manager_origin
+
+        def _session_cookie(self, bearer: str) -> str:
+            path = route_prefix + "/" if route_prefix else "/"
+            secure = "; Secure" if urlsplit(state.config.manager_origin).scheme == "https" else ""
+            return f"{_SETTINGS_COOKIE}={bearer}; Path={path}; HttpOnly; SameSite=Strict{secure}"
+
+        def _expired_cookie(self) -> str:
+            path = route_prefix + "/" if route_prefix else "/"
+            secure = "; Secure" if urlsplit(state.config.manager_origin).scheme == "https" else ""
+            return f"{_SETTINGS_COOKIE}=; Path={path}; HttpOnly; SameSite=Strict; Max-Age=0{secure}"
+
+        def _handle_import(self) -> None:
+            directory: Path | None = None
+            begun = False
+            try:
+                if self.headers.get_all("Transfer-Encoding", failobj=[]):
+                    raise ManagerError("Transfer-Encoding is not accepted for local import")
+                content_types = self.headers.get_all("Content-Type", failobj=[])
+                lengths = self.headers.get_all("Content-Length", failobj=[])
+                collections = self.headers.get_all("X-TangleArk-Collection-Id", failobj=[])
+                versions = self.headers.get_all("X-TangleArk-Version", failobj=[])
+                request_ids = self.headers.get_all("X-TangleArk-Request-Id", failobj=[])
+                if content_types != ["application/octet-stream"]:
+                    raise ManagerError("local import requires application/octet-stream")
+                if len(lengths) != 1 or not lengths[0].isdigit():
+                    raise ManagerError("local import requires one valid Content-Length")
+                if len(collections) != 1 or len(versions) != 1:
+                    raise ManagerError("local import registry identity headers are required")
+                if len(request_ids) != 1 or not _OPERATION_ID_RE.fullmatch(request_ids[0]):
+                    raise ManagerError("local import requires one valid request id")
+                length = int(lengths[0])
+                spec = state.import_spec(collections[0], versions[0], length)
+                directory = state.begin_import(spec, request_ids[0])
+                begun = True
+                self.connection.settimeout(30)
+                state.receive_import(spec, self.rfile, directory)
+            except OperationConflict as error:
+                self.close_connection = True
+                with suppress(BrokenPipeError, ConnectionResetError):
+                    self._json(
+                        HTTPStatus.CONFLICT,
+                        {"error": str(error), "operation": asdict(state.operation)},
+                    )
+                return
+            except (
+                TimeoutError,
+                AcquisitionCancelled,
+                ManagerError,
+                RegistryError,
+                LibraryError,
+                OSError,
+            ) as error:
+                if begun:
+                    state.abort_import(directory, error)
+                self.close_connection = True
+                with suppress(BrokenPipeError, ConnectionResetError):
+                    self._json(
+                        HTTPStatus.BAD_REQUEST,
+                        {
+                            "error": _sanitized_import_error(error),
+                            "error_code": (
+                                "upload_rejected" if not begun else "upload_interrupted"
+                            ),
+                            "retryable": begun,
+                            "operation": asdict(state.operation) if begun else None,
+                        },
+                    )
+                return
+            self.close_connection = True
+            # A completed upload is server-owned once validation starts. Losing the
+            # response transport must not cancel validation/promotion; an exact-ID
+            # cancellation request remains available on a separate connection.
+            with suppress(BrokenPipeError, ConnectionResetError):
+                self._json(HTTPStatus.ACCEPTED, {"operation": asdict(state.operation)})
 
         def _route_path(self) -> str:
             """Map the validated external Settings prefix onto the loopback handler routes."""
@@ -958,8 +1603,16 @@ def _handler(state: ManagerState) -> type[BaseHTTPRequestHandler]:
             return path
 
         def _read_json(self) -> dict[str, Any]:
+            if self.headers.get_all("Transfer-Encoding", failobj=[]):
+                raise ManagerError("Transfer-Encoding is not accepted")
+            content_types = self.headers.get_all("Content-Type", failobj=[])
+            lengths = self.headers.get_all("Content-Length", failobj=[])
+            if content_types != ["application/json"]:
+                raise ManagerError("JSON requests require application/json")
+            if len(lengths) != 1:
+                raise ManagerError("exactly one Content-Length is required")
             try:
-                length = int(self.headers.get("Content-Length", "0"))
+                length = int(lengths[0])
             except ValueError as error:
                 raise ManagerError("invalid content length") from error
             if not 0 < length <= 65_536:
@@ -972,7 +1625,13 @@ def _handler(state: ManagerState) -> type[BaseHTTPRequestHandler]:
                 raise ManagerError("JSON body must be an object")
             return value
 
-        def _json(self, status: HTTPStatus, payload: dict[str, Any]) -> None:
+        def _json(
+            self,
+            status: HTTPStatus,
+            payload: dict[str, Any],
+            *,
+            extra_headers: tuple[tuple[str, str], ...] = (),
+        ) -> None:
             body = json.dumps(payload, sort_keys=True).encode()
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
@@ -980,6 +1639,8 @@ def _handler(state: ManagerState) -> type[BaseHTTPRequestHandler]:
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("Referrer-Policy", "no-referrer")
+            for name, value in extra_headers:
+                self.send_header(name, value)
             self.end_headers()
             self.wfile.write(body)
 
@@ -1005,6 +1666,119 @@ def _handler(state: ManagerState) -> type[BaseHTTPRequestHandler]:
             return
 
     return Handler
+
+
+def _bounded_process_runner(
+    args: list[str],
+    *,
+    timeout: float,
+    env: dict[str, str] | None,
+    cancel_requested: Callable[[], bool],
+) -> subprocess.CompletedProcess[str]:
+    """Run zimcheck with bounded pipe capture, timeout, cancellation, and process-group kill."""
+    started = time.monotonic()
+    try:
+        process = subprocess.Popen(
+            args,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+            start_new_session=True,
+        )
+    except OSError:
+        raise
+    assert process.stdout is not None and process.stderr is not None
+    stdout_descriptor = process.stdout.fileno()
+    stderr_descriptor = process.stderr.fileno()
+    selector = selectors.DefaultSelector()
+    buffers: dict[int, bytearray] = {
+        stdout_descriptor: bytearray(),
+        stderr_descriptor: bytearray(),
+    }
+    streams = {stdout_descriptor: process.stdout, stderr_descriptor: process.stderr}
+    for descriptor in streams:
+        os.set_blocking(descriptor, False)
+        selector.register(descriptor, selectors.EVENT_READ)
+
+    def stop() -> None:
+        try:
+            os.killpg(process.pid, 9)
+        except (OSError, ProcessLookupError):
+            process.kill()
+
+    def append_output(descriptor: int, chunk: bytes) -> None:
+        buffers[descriptor].extend(chunk)
+        if sum(len(value) for value in buffers.values()) > _MAX_ZIMCHECK_OUTPUT_BYTES:
+            stop()
+            raise AcquisitionError("zimcheck output exceeded the validation limit")
+
+    try:
+        while selector.get_map():
+            if cancel_requested():
+                stop()
+                raise AcquisitionCancelled("local import cancelled by operator")
+            if time.monotonic() - started > timeout:
+                stop()
+                raise AcquisitionError("zimcheck exceeded its validation timeout")
+            for key, _events in selector.select(0.1):
+                descriptor = key.fd
+                try:
+                    chunk = os.read(descriptor, 65_536)
+                except BlockingIOError:
+                    continue
+                if not chunk:
+                    selector.unregister(descriptor)
+                    continue
+                append_output(descriptor, chunk)
+            if process.poll() is not None:
+                for descriptor in list(selector.get_map()):
+                    try:
+                        chunk = os.read(descriptor, 65_536)
+                    except BlockingIOError:
+                        continue
+                    if chunk:
+                        append_output(descriptor, chunk)
+                    else:
+                        selector.unregister(descriptor)
+        returncode = process.wait(timeout=1)
+    finally:
+        selector.close()
+        process.stdout.close()
+        process.stderr.close()
+        if process.poll() is None:
+            stop()
+            process.wait()
+    stdout = bytes(buffers[stdout_descriptor]).decode("utf-8", errors="replace")
+    stderr = bytes(buffers[stderr_descriptor]).decode("utf-8", errors="replace")
+    return subprocess.CompletedProcess(args, returncode, stdout, stderr)
+
+
+def _sanitized_import_error(error: Exception) -> str:
+    """Map local-import failures to bounded messages that reveal no paths or tool output."""
+    message = str(error).lower()
+    if isinstance(error, AcquisitionCancelled):
+        return "local import was cancelled"
+    if "free space" in message or "budget" in message or "no space" in message:
+        return "insufficient free space for safe local import"
+    if "content-length" in message or "body ended" in message or "interrupted" in message:
+        return "local import upload was incomplete"
+    if "registry" in message or "version" in message or "size does not match" in message:
+        return "local import does not match the reviewed catalog entry"
+    if "already" in message or "replace existing" in message:
+        return "this library version is already installed"
+    return "local library validation failed"
+
+
+def _file_identity(value: os.stat_result) -> tuple[int, int, int, int, int]:
+    """Bind a staged inode across validation using mutation-sensitive metadata."""
+    return (
+        value.st_dev,
+        value.st_ino,
+        value.st_size,
+        value.st_mtime_ns,
+        value.st_ctime_ns,
+    )
 
 
 def _initial_setup_allowed(config: ManagerConfig, peer_address: str) -> bool:
@@ -1357,11 +2131,10 @@ const protectedSettings=byId('protected-settings');
 const firstLibrarySummary=byId('first-library-summary'),firstLibraryDetails=byId('first-library-details');
 const firstLibraryAction=byId('first-library-action'),settingsAuth=byId('settings-auth');
 let availableUpdates=new Map(),lastCheckMessage='',offlineMode=false,authMode='password';
-let onboardingLibrary=null;
-let sessionBearer='',sessionCsrf='';
-const headers=()=>({'Authorization':'Bearer '+sessionBearer,
-  'X-TangleArk-CSRF':sessionCsrf,'Content-Type':'application/json'});
-async function api(path,options={}){options.headers=headers();const response=await fetch(path,options);
+let onboardingLibrary=null,currentStatus=null,ownedOperationId=null;
+let sessionCsrf='';
+const headers=()=>({'X-TangleArk-CSRF':sessionCsrf,'Content-Type':'application/json'});
+async function api(path,options={}){options.headers={...headers(),...(options.headers||{})};const response=await fetch(path,options);
   const body=await response.json();if(!response.ok)throw Error(body.error||response.status);return body}
 function clearAuthFields(){password.value='';confirmation.value='';accessCode.value=''}
 function renderOnboarding(){if(!onboardingLibrary)return;
@@ -1403,12 +2176,14 @@ async function initializeOnboarding(){try{const response=await fetch('/api/onboa
     firstLibraryDetails.textContent='The built-in demo is ready to browse.';return}renderOnboarding()}
   catch(error){firstLibrarySummary.textContent=`Library status unavailable: ${error.message}`;
     firstLibraryDetails.textContent='The built-in demo is still available.'}}
-async function fetchAuthMode(){const response=await fetch('/api/auth/state');const body=await response.json();
-  if(!response.ok)throw Error(body.error||response.status);return body.mode}
-async function initializeAuth(){try{renderAuth(await fetchAuthMode())}
+async function fetchAuthState(){const response=await fetch('/api/auth/state');const body=await response.json();
+  if(!response.ok)throw Error(body.error||response.status);return body}
+async function initializeAuth(){try{const state=await fetchAuthState();sessionCsrf=state.csrf||'';
+  renderAuth(state.authenticated?'signed-in':state.mode)}
   catch(error){authStatus.textContent=error.message;authSubmit.disabled=true}}
 authSubmit.addEventListener('click',async()=>{authSubmit.disabled=true;try{let result;
-  const liveMode=await fetchAuthMode();if(liveMode!==authMode){renderAuth(liveMode);
+  const liveState=await fetchAuthState(),liveMode=liveState.authenticated?'signed-in':liveState.mode;
+  if(liveMode!==authMode){renderAuth(liveMode);
     authStatus.textContent='Settings protection changed while this page was open. The form is refreshed; please enter your password again.';return}
   if(authMode==='password')result=await fetch('/api/auth/login',{method:'POST',headers:{'Content-Type':'application/json'},
     body:JSON.stringify({password:password.value})});
@@ -1416,7 +2191,7 @@ authSubmit.addEventListener('click',async()=>{authSubmit.disabled=true;try{let r
     if(authMode==='legacy')payload.access_code=accessCode.value;
     result=await fetch('/api/auth/setup',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)})}
   const body=await result.json();if(!result.ok)throw Error(body.error||result.status);
-  sessionBearer=body.bearer;sessionCsrf=body.csrf;renderAuth('signed-in');await refresh()}
+  sessionCsrf=body.csrf;renderAuth('signed-in');await refresh()}
   catch(error){await initializeAuth();authStatus.textContent=error.message}finally{authSubmit.disabled=false}});
 firstLibraryAction.addEventListener('click',()=>{if(authMode==='signed-in'){
   protectedSettings.scrollIntoView({behavior:'smooth',block:'start'});return}
@@ -1477,7 +2252,10 @@ function renderLibraries(items,status){libraries.replaceChildren();const grouped
       `verification takes additional time. License: ${library.license.spdx}. Continue?`;
     if(!window.confirm(message))return;const payload={collection_id:library.id};
     if(update){payload.target_version=update.version;payload.target_size_bytes=update.size_bytes}
-    await api('/api/libraries/install',{method:'POST',body:JSON.stringify(payload)})});
+    const result=await api('/api/libraries/install',{method:'POST',body:JSON.stringify(payload)});
+    const id=result?.operation?.operation_id;
+    if(!/^[A-Za-z0-9_-]{43}$/.test(id||''))throw new Error('Server returned an invalid operation');
+    ownedOperationId=id});
   install.disabled=install.disabled||status.offline_mode===true||isRunning;card.append(install);
   for(const snapshot of installed){const row=element('div',undefined,'snapshot');
     row.append(element('span',`${snapshot.version} · ${formatSize(snapshot.size_bytes)}`));
@@ -1495,13 +2273,15 @@ function updateOnboardingFromCatalog(items){if(!onboardingLibrary)return;
   onboardingLibrary.active=library.active_version!==null;
   onboardingLibrary.installed_version=library.active_version||(installed[0]&&installed[0].version)||null;
   renderOnboarding()}
-function renderStatus(status){const running=status.operation.state==='running';cancel.hidden=!running;
+function renderStatus(status){const running=status.operation.state==='running';
+  const cancellable=running&&status.operation.cancellable===true&&status.operation.operation_id===ownedOperationId;
+  cancel.hidden=!cancellable;
   const transfer=status.transfer||{};let text=`${status.operation.action||'Library'}: ${status.operation.state}`;
   if(status.operation.detail)text+=` — ${status.operation.detail}`;
   if(typeof transfer.progress_percent==='number')text+=` — ${transfer.progress_percent}%`;
   if(!running&&status.offline_mode)text='Offline mode — online checks and installs are disabled.';
   else if(!running&&lastCheckMessage)text=lastCheckMessage;
-  operation.textContent=text}
+  operation.textContent=text;if(!running&&status.operation.operation_id===ownedOperationId)ownedOperationId=null}
 function renderSoftware(status){const update=status.software_update;softwareAutomatic.checked=update.automatic;
   softwareAutomatic.disabled=false;softwareCheck.disabled=update.offline;
   softwareStatus.textContent=`State: ${update.state}. ${update.message} `+
@@ -1516,7 +2296,7 @@ function renderSoftware(status){const update=status.software_update;softwareAuto
   softwareRollback.hidden=!update.rollback_available;
   softwareInstall.disabled=update.offline}
 async function refresh(){try{const [catalog,status]=await Promise.all([api('/api/libraries'),api('/api/status')]);
-  offlineMode=status.offline_mode===true;checkUpdates.disabled=offlineMode;
+  currentStatus=status;offlineMode=status.offline_mode===true;checkUpdates.disabled=offlineMode;
   renderLibraries(catalog.libraries,status);renderStatus(status);renderSoftware(status)}catch(error){operation.textContent=error.message}}
 checkUpdates.addEventListener('click',async()=>{checkUpdates.disabled=true;availableUpdates.clear();
   lastCheckMessage='';operation.textContent='Checking the official Kiwix catalog…';
@@ -1528,7 +2308,10 @@ checkUpdates.addEventListener('click',async()=>{checkUpdates.disabled=true;avail
       :'You are up to date. No newer snapshot was found.';await refresh()}
   catch(error){availableUpdates.clear();lastCheckMessage='';operation.textContent=`Online check failed: ${error.message}`}
   finally{checkUpdates.disabled=offlineMode}});
-cancel.addEventListener('click',async()=>{try{await api('/api/libraries/cancel',{method:'POST',body:'{}'});await refresh()}
+cancel.addEventListener('click',async()=>{try{const id=ownedOperationId;
+  if(!/^[A-Za-z0-9_-]{43}$/.test(id||'')||currentStatus?.operation?.operation_id!==id)
+    throw new Error('No cancellable operation is available');
+  await api('/api/libraries/cancel',{method:'POST',body:JSON.stringify({operation_id:id})});await refresh()}
   catch(error){operation.textContent=error.message}});
 softwareAutomatic.addEventListener('change',async()=>{try{await api('/api/software-updates/preference',
   {method:'POST',body:JSON.stringify({automatic:softwareAutomatic.checked})});await refresh()}
@@ -1545,5 +2328,5 @@ softwareRollback.addEventListener('click',async()=>{softwareRollback.disabled=tr
   try{await api('/api/software-updates/rollback',{method:'POST',body:'{}'});await refresh()}
   catch(error){softwareStatus.textContent=error.message}finally{softwareRollback.disabled=false}});
 initializeAuth();initializeOnboarding();
-window.setInterval(()=>{if(sessionBearer)refresh()},2000);
+window.setInterval(()=>{if(sessionCsrf)refresh()},2000);
 """

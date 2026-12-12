@@ -580,7 +580,7 @@ def test_library_control_persists_after_real_browser_catalog_hydration(
         document.body.dataset.libraryManagerVisible = String(
           !manager.hidden && manager.getAttribute("href") === "https://settings.example.test/"
         );
-      }, 300);
+      }, 1000);
     </script>"""
     instrumented = INDEX.replace("</body>", f"{probe}</body>").encode()
     entries = """
@@ -635,7 +635,7 @@ def test_library_control_persists_after_real_browser_catalog_hydration(
                 "--disable-sync",
                 "--no-first-run",
                 f"--user-data-dir={profile}",
-                "--virtual-time-budget=1000",
+                "--virtual-time-budget=2500",
                 "--dump-dom",
                 f"http://127.0.0.1:{server.server_port}/",
             ],

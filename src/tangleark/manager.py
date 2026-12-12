@@ -36,7 +36,7 @@ from tangleark.library import (
     move_to_trash,
     mutation_lease,
 )
-from tangleark.registry import RegistryError
+from tangleark.registry import RegistryError, load_and_validate_registry
 from tangleark.software_update import SoftwareUpdateControl, SoftwareUpdateError
 from tangleark.updates import UpdateCandidate, UpdateDiscoveryError, discover_updates
 
@@ -586,6 +586,12 @@ def _handler(state: ManagerState) -> type[BaseHTTPRequestHandler]:
                 except AuthError as error:
                     self._json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(error)})
                 return
+            if path == "/api/onboarding":
+                try:
+                    self._json(HTTPStatus.OK, _public_onboarding(state))
+                except (LibraryError, RegistryError, OSError) as error:
+                    self._json(HTTPStatus.BAD_REQUEST, {"error": str(error)})
+                return
             if not self._authenticated():
                 self._json(HTTPStatus.UNAUTHORIZED, {"error": "authentication required"})
                 return
@@ -1004,6 +1010,24 @@ def _fsync_directory(path: Path) -> None:
         os.close(descriptor)
 
 
+def _public_onboarding(state: ManagerState) -> dict[str, Any]:
+    """Return registry metadata only; never inspect large archives without authentication."""
+    libraries = load_and_validate_registry(state.config.registry_path)["collections"]
+    if not libraries:
+        return {"demo_available": True, "library": None}
+    library = min(libraries, key=lambda item: item["priority"])
+    return {
+        "demo_available": True,
+        "library": {
+            "id": library["id"],
+            "name": library["name"],
+            "description": library["description"],
+            "version": library["version"],
+            "size_bytes": library["size_bytes"],
+        },
+    }
+
+
 _LIBRARY_URL_MARKER = "__TANGLEARK_LIBRARY_URL__"
 _PREVIEW_MARKER = "__TANGLEARK_PREVIEW_MARKER__"
 
@@ -1025,7 +1049,13 @@ _MANAGER_HTML = """<!doctype html>
 <input id="settings-password" type="password" autocomplete="current-password"></div>
 <div id="confirm-row" class="auth-field" hidden><label for="settings-confirmation">Confirm password</label>
 <input id="settings-confirmation" type="password" autocomplete="new-password"></div>
+<p id="password-help" class="meta">Use 10-256 characters and enter the same password twice.</p>
 <button id="auth-submit" type="button">Sign in</button></section>
+<section class="card first-library" id="first-library"><p class="eyebrow">Start here</p>
+<h2>Install your first offline library</h2>
+<p id="first-library-summary" class="notice">Checking your library…</p>
+<p id="first-library-details" class="meta">The small built-in demo works immediately and does not require a download.</p>
+<button id="first-library-action" type="button" disabled>Loading…</button></section>
 <div id="protected-settings" hidden>
 <section class="card"><div class="section-title"><h2>Libraries</h2>
 <button id="check-updates" class="secondary" type="button">Check for updates</button>
@@ -1072,6 +1102,8 @@ color:var(--accent);font-size:.78rem;font-weight:850;letter-spacing:.08em;text-t
 .creator-credit{margin:32px 0 8px;color:var(--muted);font-size:.82rem;text-align:center}
 .creator-credit a{color:var(--accent);font-weight:700}
 .auth-field{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin:10px 0}
+.first-library{border-color:#3f7555;background:linear-gradient(135deg,#17211c,#142a1d)}
+.first-library .eyebrow{margin:0 0 4px}.first-library h2{margin-bottom:8px}
 .settings-locked{background:#101612;border-color:#536159}.settings-locked>:not(.locked-callout){opacity:.46}
 .locked-callout{padding:10px 12px;border:1px solid #59675f;border-radius:8px;background:#1c2420;
 color:var(--ink);font-weight:700}.check-control{position:relative;display:inline-block}
@@ -1151,17 +1183,29 @@ const softwareRollback=byId('software-rollback');
 const softwareSection=byId('software-updates'),softwareUnlock=byId('software-unlock-hint');
 const softwareCheckControl=byId('software-check-control');
 const protectedSettings=byId('protected-settings');
+const firstLibrarySummary=byId('first-library-summary'),firstLibraryDetails=byId('first-library-details');
+const firstLibraryAction=byId('first-library-action'),settingsAuth=byId('settings-auth');
 let availableUpdates=new Map(),lastCheckMessage='',offlineMode=false,authMode='password';
+let onboardingLibrary=null;
 let sessionBearer='',sessionCsrf='';
 const headers=()=>({'Authorization':'Bearer '+sessionBearer,
   'X-TangleArk-CSRF':sessionCsrf,'Content-Type':'application/json'});
 async function api(path,options={}){options.headers=headers();const response=await fetch(path,options);
   const body=await response.json();if(!response.ok)throw Error(body.error||response.status);return body}
 function clearAuthFields(){password.value='';confirmation.value='';accessCode.value=''}
+function renderOnboarding(){if(!onboardingLibrary)return;
+  const size=(onboardingLibrary.size_bytes/1e9).toFixed(1),peak=(onboardingLibrary.size_bytes*2/1e9).toFixed(1);
+  if(onboardingLibrary.installed){firstLibrarySummary.textContent=`${onboardingLibrary.name} is already installed${onboardingLibrary.active?' and ready to browse.':'.'}`;
+    firstLibraryDetails.textContent=`Installed library version: ${onboardingLibrary.installed_version}. The built-in demo remains available for testing.`}
+  else{firstLibrarySummary.textContent=`The built-in demo is ready. ${onboardingLibrary.name} is available as your first offline library.`;
+    firstLibraryDetails.textContent=`Available version: ${onboardingLibrary.version}. Download size: ${size} GB. Plan for about ${peak} GB free during installation while TangleArk verifies and promotes the download. The large library is optional and is not bundled with TangleArk.`}
+  firstLibraryAction.disabled=false;
+  firstLibraryAction.textContent=authMode==='signed-in'?'View library options':authMode==='setup'?'Create password to install':'Sign in to install'}
 function renderAuth(mode){authMode=mode;clearAuthFields();
   const setup=mode==='setup',legacy=mode==='legacy',signedIn=mode==='signed-in';
   byId('password-row').hidden=signedIn;byId('legacy-row').hidden=signedIn||!legacy;
   byId('confirm-row').hidden=signedIn||!(setup||legacy);authSubmit.hidden=signedIn;
+  byId('password-help').hidden=signedIn||!(setup||legacy);
   protectedSettings.hidden=!signedIn;
   softwareSection.classList.toggle('settings-locked',!signedIn);
   softwareSection.setAttribute('aria-disabled',String(!signedIn));softwareUnlock.hidden=signedIn;
@@ -1174,18 +1218,27 @@ function renderAuth(mode){authMode=mode;clearAuthFields();
     softwareStatus.textContent=setup
       ?'Automatic updates are On by default. Create your Settings password above to confirm live status or use Check now.'
       :'Automatic updates are On by default. Enter your Settings password above to confirm live status or use Check now.'}
-  if(signedIn){authStatus.textContent='Signed in to Settings for this browser session.';return}
+  if(signedIn){authStatus.textContent='Signed in to Settings for this browser session.';renderOnboarding();return}
   byId('password-label').textContent=setup||legacy?'Create Settings password':'Settings password';
   password.autocomplete=setup||legacy?'new-password':'current-password';
   authSubmit.textContent=setup?'Create password':legacy?'Replace access code with password':'Sign in';
   authStatus.textContent=setup
     ?'Create your Settings password. This is the only credential you will use here; reading your library never needs it.'
     :legacy?'Enter your existing Settings access code, then create a password. No credential is exposed or sent to the archive site.'
-    :'Enter your Settings password to make protected changes.'}
-async function initializeAuth(){try{const response=await fetch('/api/auth/state');const body=await response.json();
-  if(!response.ok)throw Error(body.error||response.status);renderAuth(body.mode)}
+    :'Enter your Settings password to make protected changes.';renderOnboarding()}
+async function initializeOnboarding(){try{const response=await fetch('/api/onboarding');const body=await response.json();
+  if(!response.ok)throw Error(body.error||response.status);onboardingLibrary=body.library;
+  if(!onboardingLibrary){firstLibrarySummary.textContent='No offline libraries are currently offered.';
+    firstLibraryDetails.textContent='The built-in demo is ready to browse.';return}renderOnboarding()}
+  catch(error){firstLibrarySummary.textContent=`Library status unavailable: ${error.message}`;
+    firstLibraryDetails.textContent='The built-in demo is still available.'}}
+async function fetchAuthMode(){const response=await fetch('/api/auth/state');const body=await response.json();
+  if(!response.ok)throw Error(body.error||response.status);return body.mode}
+async function initializeAuth(){try{renderAuth(await fetchAuthMode())}
   catch(error){authStatus.textContent=error.message;authSubmit.disabled=true}}
 authSubmit.addEventListener('click',async()=>{authSubmit.disabled=true;try{let result;
+  const liveMode=await fetchAuthMode();if(liveMode!==authMode){renderAuth(liveMode);
+    authStatus.textContent='Settings protection changed while this page was open. The form is refreshed; please enter your password again.';return}
   if(authMode==='password')result=await fetch('/api/auth/login',{method:'POST',headers:{'Content-Type':'application/json'},
     body:JSON.stringify({password:password.value})});
   else{const payload={password:password.value,confirmation:confirmation.value};
@@ -1193,7 +1246,10 @@ authSubmit.addEventListener('click',async()=>{authSubmit.disabled=true;try{let r
     result=await fetch('/api/auth/setup',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)})}
   const body=await result.json();if(!result.ok)throw Error(body.error||result.status);
   sessionBearer=body.bearer;sessionCsrf=body.csrf;renderAuth('signed-in');await refresh()}
-  catch(error){clearAuthFields();authStatus.textContent=error.message}finally{authSubmit.disabled=false}});
+  catch(error){await initializeAuth();authStatus.textContent=error.message}finally{authSubmit.disabled=false}});
+firstLibraryAction.addEventListener('click',()=>{if(authMode==='signed-in'){
+  protectedSettings.scrollIntoView({behavior:'smooth',block:'start'});return}
+  settingsAuth.scrollIntoView({behavior:'smooth',block:'start'});password.focus()});
 const element=(tag,text,className)=>{const node=document.createElement(tag);if(text!==undefined)node.textContent=text;
   if(className)node.className=className;return node};
 function action(label,handler,className){const button=element('button',label,className);button.type='button';
@@ -1211,9 +1267,9 @@ function renderLibraries(items,status){libraries.replaceChildren();for(const lib
   card.append(element('p',`License: ${library.license.name} (${library.license.spdx})`,'license'));
   const install=action(update?`Download ${update.version}`:(library.installed.length?'Reinstall current':'Install'),async()=>{
     const installSize=update?update.size_bytes:library.size_bytes;
-    const size=(installSize/1e9).toFixed(1),free=(status.capacity.free_bytes/1e9).toFixed(1);
+    const size=(installSize/1e9).toFixed(1),peak=(installSize*2/1e9).toFixed(1),free=(status.capacity.free_bytes/1e9).toFixed(1);
     const fastest=installSize*8/100e6/3600,slowest=installSize*8/25e6/3600;
-    const message=`Download ${size} GB of ${library.name}. ${free} GB is currently free. `+
+    const message=`Download ${size} GB of ${library.name}. Plan for about ${peak} GB free at peak; ${free} GB is currently free. `+
       `Transfer alone is roughly ${duration(slowest)} at 25 Mbps or ${duration(fastest)} at 100 Mbps; `+
       `verification takes additional time. License: ${library.license.spdx}. Continue?`;
     if(!window.confirm(message))return;const payload={collection_id:library.id};
@@ -1229,7 +1285,13 @@ function renderLibraries(items,status){libraries.replaceChildren();for(const lib
       {method:'POST',body:JSON.stringify({collection_id:library.id,version:snapshot.version,online:true})}),'secondary'));
       row.append(action('Remove',()=>api('/api/libraries/remove',
         {method:'POST',body:JSON.stringify({collection_id:library.id,version:snapshot.version})}),'secondary danger'))}
-    card.append(row)}libraries.append(card)}}
+    card.append(row)}libraries.append(card)}updateOnboardingFromCatalog(items)}
+function updateOnboardingFromCatalog(items){if(!onboardingLibrary)return;
+  const library=items.find(item=>item.id===onboardingLibrary.id);if(!library)return;
+  const installed=library.installed||[];onboardingLibrary.installed=installed.length>0;
+  onboardingLibrary.active=library.active_version!==null;
+  onboardingLibrary.installed_version=library.active_version||(installed[0]&&installed[0].version)||null;
+  renderOnboarding()}
 function renderStatus(status){const running=status.operation.state==='running';cancel.hidden=!running;
   const transfer=status.transfer||{};let text=`${status.operation.action||'Library'}: ${status.operation.state}`;
   if(status.operation.detail)text+=` — ${status.operation.detail}`;
@@ -1279,6 +1341,6 @@ softwareRollback.addEventListener('click',async()=>{softwareRollback.disabled=tr
   softwareStatus.textContent='Authenticating and restoring the previous release…';
   try{await api('/api/software-updates/rollback',{method:'POST',body:'{}'});await refresh()}
   catch(error){softwareStatus.textContent=error.message}finally{softwareRollback.disabled=false}});
-initializeAuth();
+initializeAuth();initializeOnboarding();
 window.setInterval(()=>{if(sessionBearer)refresh()},2000);
 """

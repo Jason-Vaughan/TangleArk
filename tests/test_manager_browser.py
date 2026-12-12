@@ -87,6 +87,23 @@ def test_settings_onboarding_clears_failures_and_hides_credentials_after_success
                   !document.querySelector('#settings-password').value
                   && !document.querySelector('#settings-confirmation').value
                   && !document.querySelector('#access-code').value
+                    );
+                    const firstAction = document.querySelector('#first-library-action');
+                    const firstDetails = document.querySelector('#first-library-details');
+                    waitFor(
+                  () => firstAction.textContent === 'View library options'
+                    && firstDetails.textContent.includes('2026-01'),
+                  () => {
+                    document.body.dataset.onboardingUnlocked = 'true';
+                        document.body.dataset.installedVersionAccurate = String(
+                          !firstDetails.textContent.includes('Installed library version: 2026-08')
+                        );
+                        const libraryButton = document.querySelector('#libraries button');
+                        document.body.dataset.libraryControlsExposed = String(
+                      !document.querySelector('#protected-settings').hidden
+                      && libraryButton.textContent === 'Reinstall current'
+                    );
+                  }
                 );
               }
             );
@@ -110,12 +127,47 @@ def test_settings_onboarding_clears_failures_and_hides_credentials_after_success
                 _send(self, 200, manager_module._MANAGER_CSS.encode(), "text/css")
             elif path == "/api/auth/state":
                 _send(self, 200, b'{"mode":"setup"}', "application/json")
+            elif path == "/api/onboarding":
+                onboarding = {
+                    "demo_available": True,
+                    "library": {
+                        "id": "wikipedia_en_all_maxi",
+                        "name": "English Wikipedia",
+                        "description": "Offline encyclopedia.",
+                        "version": "2026-08",
+                        "size_bytes": 127_418_087_648,
+                    },
+                }
+                _send(self, 200, json.dumps(onboarding).encode(), "application/json")
             elif path == "/api/libraries":
-                _send(self, 200, b'{"libraries":[]}', "application/json")
+                catalog = {
+                    "libraries": [
+                        {
+                            "id": "wikipedia_en_all_maxi",
+                            "name": "English Wikipedia",
+                            "description": "Offline encyclopedia.",
+                            "version": "2026-08",
+                            "size_bytes": 127_418_087_648,
+                            "update_frequency": "monthly",
+                            "update_available": True,
+                            "license": {"name": "CC BY-SA 4.0", "spdx": "CC-BY-SA-4.0"},
+                            "installed": [
+                                {
+                                    "version": "2026-01",
+                                    "size_bytes": 120_000_000_000,
+                                    "active": True,
+                                }
+                            ],
+                            "active_version": "2026-01",
+                        }
+                    ]
+                }
+                _send(self, 200, json.dumps(catalog).encode(), "application/json")
             elif path == "/api/status":
                 status = {
                     "operation": {"state": "idle", "action": None, "detail": None},
                     "transfer": {},
+                    "capacity": {"free_bytes": 500_000_000_000},
                     "offline_mode": False,
                     "software_update": {
                         "automatic": True,
@@ -185,6 +237,9 @@ def test_settings_onboarding_clears_failures_and_hides_credentials_after_success
     assert 'data-failure-cleared="true"' in completed.stdout
     assert 'data-signed-fields-hidden="true"' in completed.stdout
     assert 'data-success-cleared="true"' in completed.stdout
+    assert 'data-onboarding-unlocked="true"' in completed.stdout
+    assert 'data-installed-version-accurate="true"' in completed.stdout
+    assert 'data-library-controls-exposed="true"' in completed.stdout
     assert Handler.payloads[-1] == {
         "password": "friendly settings password",
         "confirmation": "friendly settings password",

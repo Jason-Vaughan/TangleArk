@@ -55,7 +55,7 @@ def _send(handler: BaseHTTPRequestHandler, status: int, body: bytes, content_typ
 
 
 @pytest.mark.skipif(_chrome() is None, reason="Chrome/Chromium unavailable for Settings UX proof")
-def test_settings_onboarding_clears_failures_and_hides_credentials_after_success() -> None:
+def test_settings_access_clears_failures_and_hides_credentials_after_success() -> None:
     probe = """<script>
       window.addEventListener('DOMContentLoaded', () => {
         const waitFor = (condition, action) => condition()
@@ -87,39 +87,17 @@ def test_settings_onboarding_clears_failures_and_hides_credentials_after_success
                   !document.querySelector('#settings-password').value
                   && !document.querySelector('#settings-confirmation').value
                   && !document.querySelector('#access-code').value
-                    );
-                    const firstAction = document.querySelector('#first-library-action');
-                    const firstDetails = document.querySelector('#first-library-details');
-                    waitFor(
-                  () => firstAction.textContent === 'View library options'
-                    && firstDetails.textContent.includes('2026-01'),
-                  () => {
-                    document.body.dataset.onboardingUnlocked = 'true';
-                        document.body.dataset.installedVersionAccurate = String(
-                          !firstDetails.textContent.includes('Installed library version: 2026-08')
-                        );
-                        const wikipediaCard = [...document.querySelectorAll('.library')].find(
-                          card => card.querySelector('h4').textContent === 'English Wikipedia'
-                        );
-                        const libraryButton = wikipediaCard.querySelector('button');
-                        document.body.dataset.libraryControlsExposed = String(
-                      !document.querySelector('#protected-settings').hidden
-                      && libraryButton.textContent === 'Download 2026-08'
-                    );
-                        const categoryNames = [...document.querySelectorAll('.catalog-category>h3')]
-                          .map(node => node.textContent);
-                        const pendingCard = [...document.querySelectorAll('.library')].find(
-                          card => card.querySelector('h4').textContent === 'Practical Cooking'
-                        );
-                        document.body.dataset.metadataCategories = String(
-                          categoryNames.includes('Emergency Preparedness')
-                          && categoryNames.includes('Knowledge Archival')
-                        );
-                        document.body.dataset.reviewPendingDisabled = String(
-                          pendingCard.querySelector('button').disabled
-                          && pendingCard.textContent.includes('Install disabled — review pending')
-                        );
-                  }
+                );
+                document.body.dataset.softwareUnlocked = String(
+                  !document.querySelector('#software-updates').classList.contains('settings-locked')
+                  && !document.querySelector('#software-check').disabled
+                  && !document.querySelector('#software-automatic').disabled
+                );
+                document.body.dataset.libraryControlsRemoved = String(
+                  !document.querySelector('#first-library')
+                  && !document.querySelector('#protected-settings')
+                  && !document.querySelector('#libraries')
+                  && !document.querySelector('#check-updates')
                 );
               }
             );
@@ -302,11 +280,8 @@ def test_settings_onboarding_clears_failures_and_hides_credentials_after_success
     assert 'data-failure-cleared="true"' in completed.stdout
     assert 'data-signed-fields-hidden="true"' in completed.stdout
     assert 'data-success-cleared="true"' in completed.stdout
-    assert 'data-onboarding-unlocked="true"' in completed.stdout
-    assert 'data-installed-version-accurate="true"' in completed.stdout
-    assert 'data-library-controls-exposed="true"' in completed.stdout
-    assert 'data-metadata-categories="true"' in completed.stdout
-    assert 'data-review-pending-disabled="true"' in completed.stdout
+    assert 'data-software-unlocked="true"' in completed.stdout
+    assert 'data-library-controls-removed="true"' in completed.stdout
     assert Handler.payloads[-1] == {
         "password": "friendly settings password",
         "confirmation": "friendly settings password",

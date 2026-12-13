@@ -35,12 +35,13 @@ identifies the library while the compact status reports only readiness and snaps
 
 ## Operator and network boundary
 
-Archive pages are active, untrusted content. They remain on the read-only browser origin and have
-no credential or same-origin access to management. The operator manager binds loopback on a
-different port, verifies the Settings password through a private salted scrypt record, and issues
-ephemeral in-memory browser sessions. Mutations additionally require the exact manager origin plus
-an independent matching CSRF value. Credential state remains outside authenticated release slots
-and outside the status tree mounted into the archive-serving stack.
+Archive pages are active, untrusted content. They remain on a read-only content origin and have no
+same-origin access to management. The trusted TangleArk shell, Libraries drawer, Settings, and
+manager API share the trusted app origin; the operator manager binds loopback behind that boundary.
+Settings and library controls are immediately usable without credentials or browser sessions;
+mutations still require the exact app/manager origin and the content origin receives no mutation
+CORS access. Release signature verification, archive checksums, full zimcheck validation, staging,
+and rollback gates remain independent and mandatory.
 
 The manager presents offered collections, installed immutable snapshots, storage/licence facts,
 and update state. Install/update always delegates to the same resumable checksum, full-zimcheck,
@@ -55,17 +56,17 @@ retriever, preserve source/version/path citations, and report insufficient evide
 inventing an answer.
 
 V1 has no built-in public sharing or tunnel runtime. Archive serving is loopback by default and may
-use an explicitly approved LAN bind through setup's validation gates; the authenticated manager
-stays on its separate loopback origin. Optional remote sharing outside the v1 core is deferred to
+use an explicitly approved LAN bind through setup's validation gates; the manager stays behind the
+trusted app-origin `/settings/` route and is reached by Caddy over a local Unix socket. Optional remote sharing outside the v1 core is deferred to
 the [post-v1 roadmap](roadmap.md#6-roadmap).
 
 ## Current delivery direction
 
 The v0.1.0 release packages three linked improvements:
 
-1. Clean Linux setup from a tagged source release, including preflight, generated secrets, the
+1. Clean Linux setup from a tagged source release, including preflight, generated configuration, the
    offline fixture, digest-pinned image pulls, and a healthy local browser.
-2. A separate authenticated library manager for catalog and safe snapshot lifecycle operations.
+2. A separate local library manager for catalog and safe snapshot lifecycle operations.
 3. Loopback-by-default archive serving with explicitly gated LAN binding and no public ingress.
 
 The release acceptance criteria are encoded in repository tests and clean-host gates;

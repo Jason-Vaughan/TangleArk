@@ -6,10 +6,10 @@
 
 ## Context
 
-ZIM archives can contain JavaScript and must be treated as untrusted content. Serving a future
-authenticated `/admin` or privileged `/api` on the archive's origin would let archive JavaScript
-make same-origin requests with the browser's credentials. The current Caddy routes are inert
-placeholders that return `503`, so they carry no credentials and expose no service today.
+ZIM archives can contain JavaScript and must be treated as untrusted content. Serving a privileged
+`/admin` or `/api` on the archive's origin would let archive JavaScript make same-origin requests
+to those controls. The current Caddy routes are inert placeholders that return `503`, so they
+expose no service today.
 
 ## Options considered
 
@@ -22,14 +22,17 @@ placeholders that return `503`, so they carry no credentials and expose no servi
 
 ## Decision
 
-Keep archive browsing on its own origin. Before `/api` or `/admin` becomes an active service, move
-it to a separate origin and listener. Do not attach authentication credentials or privileged
-handlers to the archive origin. The current reserved paths may remain explicit unavailable routes
-or redirect users to the separate origin, but they must not proxy privileged application traffic.
+Keep Kiwix/ZIM article content on its own hostile-content origin. The trusted TangleArk shell,
+Libraries drawer, Settings, and manager API use the trusted app origin, with Caddy reaching the
+manager through a local Unix socket and no manager TCP listener. Do not attach privileged handlers or mutation CORS access to
+the content origin. Reserved paths there remain explicitly unavailable or redirect only to safe,
+non-mutating app routes.
 
 Host firewall rules must expose only the listeners intended for the selected operating mode.
-Authentication, CSRF controls, and restrictive CORS remain required on the privileged origin; the
-origin split does not replace them.
+Strict Host validation, exact-origin CSRF enforcement, and restrictive CORS remain required on the
+trusted app origin. Remote Kiwix/ZIM content must use a distinct origin. Settings itself has no user
+credential, login, session, or unlock flow; the origin split and explicit publication gates are its
+access boundary.
 
 ## Consequences
 

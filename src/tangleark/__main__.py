@@ -10,7 +10,6 @@ from collections.abc import Sequence
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
-from tangleark.auth import AuthError, reset_settings_password
 from tangleark.backup import (
     BackupError,
     assess_resilience,
@@ -210,15 +209,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     manager_parser = subcommands.add_parser("manager", help="run the local operator service")
     manager_commands = manager_parser.add_subparsers(dest="manager_command", required=True)
-    serve_parser = manager_commands.add_parser("serve", help="serve authenticated management UI")
+    serve_parser = manager_commands.add_parser("serve", help="serve the local management UI")
     serve_parser.add_argument("--registry", type=Path, default=Path("collections.yaml"))
     serve_parser.add_argument("--archive-root", type=Path, default=Path("archive"))
     serve_parser.add_argument("--staging-root", type=Path, default=Path("staging"))
     serve_parser.add_argument("--status-json", type=Path, default=Path("deploy/status/update.json"))
     serve_parser.add_argument("--audit-log", type=Path, default=Path("deploy/status/audit.jsonl"))
-    serve_parser.add_argument(
-        "--auth-state", type=Path, default=Path("deploy/private/settings-auth.json")
-    )
     serve_parser.add_argument("--archive-origin", default="http://127.0.0.1:8080")
     serve_parser.add_argument("--archive-host-header", default="localhost")
     serve_parser.add_argument("--manager-origin", default="http://127.0.0.1:8081")
@@ -227,15 +223,8 @@ def build_parser() -> argparse.ArgumentParser:
     serve_parser.add_argument("--zimcheck", default="zimcheck")
     serve_parser.add_argument("--host", default="127.0.0.1")
     serve_parser.add_argument("--port", type=int, default=8081)
-    serve_parser.add_argument("--token-env", default="TANGLEARK_MANAGER_TOKEN")
+    serve_parser.add_argument("--unix-socket", type=Path)
     serve_parser.add_argument("--offline", action="store_true")
-    reset_parser = manager_commands.add_parser(
-        "reset-settings-password", help="require a new host-local Settings password"
-    )
-    reset_parser.add_argument(
-        "--auth-state", type=Path, default=Path("deploy/private/settings-auth.json")
-    )
-    reset_parser.add_argument("--audit-log", type=Path, default=Path("deploy/status/audit.jsonl"))
     helper_parser = subcommands.add_parser("software-update-helper", help=argparse.SUPPRESS)
     helper_parser.add_argument("--project-root", type=Path, required=True)
     helper_parser.add_argument("--status-root", type=Path, required=True)
@@ -392,9 +381,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             if args.execute:
                 start(plan)
             LOGGER.info(
-                "Setup %s for %s; browser: http://%s:%d/; manager: http://127.0.0.1:8081/ (%s)",
+                "Setup %s for %s; browser: http://%s:%d/; settings: http://%s:%d/settings/ (%s)",
                 "started" if args.execute else "validated",
                 plan.architecture,
+                args.hostname,
+                args.port,
                 args.hostname,
                 args.port,
                 env_path,
@@ -429,17 +420,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         return 0
 
-    if args.command == "manager" and args.manager_command == "reset-settings-password":
-        try:
-            reset_settings_password(args.auth_state.resolve(), args.audit_log.resolve())
-        except (AuthError, OSError) as error:
-            LOGGER.error("%s", error)
-            return 2
-        LOGGER.info("Settings password reset recorded; create a new password from this host")
-        return 0
-
     if args.command == "manager" and args.manager_command == "serve":
-        token = os.environ.get(args.token_env, "")
         manager_origin = os.environ.get("TANGLEARK_MANAGER_ORIGIN", args.manager_origin)
         try:
             runtime_mode = os.environ.get("TANGLEARK_RUNTIME_MODE", "offline")
@@ -458,7 +439,6 @@ def main(argv: Sequence[str] | None = None) -> int:
                     staging_root=args.staging_root,
                     status_path=args.status_json,
                     audit_path=args.audit_log,
-                    token=token,
                     archive_origin=args.archive_origin,
                     archive_host_header=args.archive_host_header,
                     manager_origin=manager_origin,
@@ -473,11 +453,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                     release_installed_at=os.environ.get(
                         "TANGLEARK_RELEASE_INSTALLED_AT", "Unknown"
                     ),
-                    auth_path=args.auth_state.resolve(),
                     preview_label=os.environ.get("TANGLEARK_PREVIEW_LABEL") or None,
                 ),
                 host=args.host,
                 port=args.port,
+                unix_socket=args.unix_socket,
             )
         except (ManagerError, OSError) as error:
             LOGGER.error("%s", error)

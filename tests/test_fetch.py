@@ -877,7 +877,7 @@ def test_zimcheck_runs_uncapped_all_check_json_mode(
     archive.write_bytes(b"fixture")
     commands: list[list[str]] = []
     environments: list[dict[str, str]] = []
-    monkeypatch.setenv("TANGLEARK_MANAGER_TOKEN", "do-not-forward")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "do-not-forward")
     monkeypatch.setenv("TANGLEARK_PRIVATE_TOKEN", "do-not-forward")
     monkeypatch.setenv("CF_ACCESS_CLIENT_SECRET", "do-not-forward")
 
@@ -891,7 +891,7 @@ def test_zimcheck_runs_uncapped_all_check_json_mode(
     validate_with_zimcheck(archive, runner=runner)
 
     assert commands[1] == ["zimcheck", "-A", "-J", "-W", "8", str(archive)]
-    assert all("TANGLEARK_MANAGER_TOKEN" not in environment for environment in environments)
+    assert all("AWS_SECRET_ACCESS_KEY" not in environment for environment in environments)
     assert all("TANGLEARK_PRIVATE_TOKEN" not in environment for environment in environments)
     assert all("CF_ACCESS_CLIENT_SECRET" not in environment for environment in environments)
 

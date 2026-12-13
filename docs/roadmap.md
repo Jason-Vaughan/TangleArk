@@ -74,8 +74,11 @@ full-text search still work. That is the Archive-Only mode, by construction.
 6. Cache passage embeddings keyed by `(zim content hash, path, section)`. Because keys are
    content hashes, a new ZIM release re-embeds only changed passages.
 
-**Security posture:** archives are untrusted input. Caddy is the read-only archive entry and the
-manager is a separate loopback listener with bearer authentication plus origin/CSRF enforcement.
+**Security posture:** archives are untrusted input. Caddy is the read-only archive entry and reaches
+the manager through a local Unix socket with strict Host and exact-origin CSRF enforcement. The
+trusted shell, Libraries drawer, Settings, and manager API share the app origin; Kiwix/ZIM article
+content uses a distinct origin with no mutation CORS access. Controls are immediately usable
+without a user credential or unlock flow.
 Retrieved text is passed to the LLM as quoted data, never as instructions; the retriever has no
 side-effecting tools. Containers run as non-root with read-only archive mounts. V1 has no built-in
 public tunnel: archive serving is loopback by default and setup permits LAN binding only through its
@@ -133,7 +136,7 @@ wave starts, in the TangleArk repo.
 | Wave | Delivers | Exit test |
 |---|---|---|
 | **W0** (this doc) | Assessment, architecture, storage, tech, roadmap | Operator approval |
-| **W1 — Archive MVP** | Public product repo and releases; registry schema; storage budget; resumable fetch + SHA-256 + `zimcheck`; Kiwix + Caddy; **English Wikipedia**; persistent multi-library browser; Linux setup; separate authenticated library manager; loopback-by-default and explicitly gated LAN serving; backup job | Clean-host fixture install plus browse/search with configured external routes denied |
+| **W1 — Archive MVP** | Public product repo and releases; registry schema; storage budget; resumable fetch + SHA-256 + `zimcheck`; Kiwix + Caddy; **English Wikipedia**; persistent multi-library browser; Linux setup; separate credential-free library manager; loopback-by-default and explicitly gated LAN serving; backup job | Clean-host fixture install plus browse/search with configured external routes denied |
 | **W2 — Retrieval MVP** | Retriever API + MCP (reuse openzim-mcp if it fits); citations contract; English eval set with known answers; benchmark FTS vs FTS+rerank vs small vector subset | Measured retrieval quality on the eval set, not answer plausibility |
 | **W3 — Research UI** | Open WebUI evaluation + integration (or thin custom UI); strict-grounded mode; safety-critical answer framing | Offline Q&A with valid local citations |
 | **W4 — Collections** | Medical/emergency + technical sets via the registry | Each collection browsable, searchable, retrievable |
@@ -163,7 +166,7 @@ internet unplugged. Everything after makes it smarter; nothing after is needed f
 | Abrupt power loss | Interrupted writes during acquisition or promotion | Atomic promotion and recovery are required; deployment owners provide appropriate power-loss tolerance |
 | No independent backup | Single failure domain for archives and configuration | Report `single_copy` until a verified restore from an independent target succeeds |
 | Archive capacity contention | Acquisition or optional model growth exhausts storage | Enforce separate configurable budgets and refuse acquisition without staging and retention headroom |
-| Unintended network exposure | Management or future inference becomes reachable outside its approved boundary | Archive listener requires explicit binding; management remains loopback-only; deployment policy is tested against controlled sinks |
+| Unintended network exposure | Management or future inference becomes reachable outside its approved boundary | Archive listener requires explicit binding; management has no TCP listener and stays behind the app-origin proxy; deployment policy is tested against controlled sinks |
 | Hostile ZIM content | Archive JavaScript or text attempts to cross trust boundaries | Isolate archive content from privileged origins; checksums are integrity only; future RAG treats corpus text as data, never instructions |
 | Workload contention | Search or future indexing becomes slow under concurrent load | Measure resource use and make heavy jobs schedulable and limitable without assuming one init system |
 | Ollama has no rerank API | Reranker needs another server | Embedding-cosine rerank first; sidecar only if benchmarks justify |
@@ -171,7 +174,7 @@ internet unplugged. Everything after makes it smarter; nothing after is needed f
 
 **Open assumptions** (vetoable):
 - `[ASSUMPTION: TangleArk may serve plain HTTP on an explicitly approved local network; optional remote transport remains outside v1 core | MED | user can override]`
-- `[ASSUMPTION: Single shared admin credential is enough initially; no per-user accounts for browsing | MED | user can override]`
+- `[ASSUMPTION: Settings stays credential-free on the trusted app origin, archive content stays on a distinct hostile origin, and explicit publication gates plus exact-origin mutation checks remain enforced | MED | user can override]`
 - `[ASSUMPTION: Open WebUI's branding-clause licence is acceptable | LOW | user can override]`
 - `[ASSUMPTION: Deployment listeners are allocated and conflict-checked by the deployment owner before use | LOW]`
 - `[ASSUMPTION: English Wikipedia maxi (with images), not nopic, is the initial pack | LOW]`

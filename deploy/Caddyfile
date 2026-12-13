@@ -4,7 +4,7 @@
 }
 
 http://{$TANGLEARK_HOSTNAME:localhost}:8080 {
-	@public_status path /status/update.json /status/manager.json
+	@public_status path /status/update.json /status/manager.json /status/libraries.json
 	handle @public_status {
 		header {
 			Cache-Control "no-store"
@@ -24,16 +24,14 @@ http://{$TANGLEARK_HOSTNAME:localhost}:8080 {
 		respond "TangleArk route reserved; service not configured.\n" 503
 	}
 
+	@settings path /settings /settings/*
+	handle @settings {
+		reverse_proxy unix//srv/status/manager.sock
+	}
+
 	@archive_content path /content/*
 	handle @archive_content {
-		header {
-			Content-Security-Policy "default-src 'none'; base-uri 'none'; connect-src 'self'; font-src 'self' data:; form-action 'none'; frame-ancestors 'self'; frame-src 'self' blob:; img-src 'self' data: blob:; media-src 'self' data: blob:; object-src 'none'; script-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; worker-src 'self' blob:"
-			Permissions-Policy "camera=(), geolocation=(), microphone=(), payment=(), usb=()"
-			Referrer-Policy "no-referrer"
-			X-Content-Type-Options "nosniff"
-			X-Frame-Options "SAMEORIGIN"
-		}
-		reverse_proxy kiwix:8080
+		redir {$TANGLEARK_BROWSER_CONTENT_ORIGIN:http://content.localhost:8080}{uri} 307
 	}
 
 	handle {
@@ -45,6 +43,22 @@ http://{$TANGLEARK_HOSTNAME:localhost}:8080 {
 		X-Content-Type-Options nosniff
 		Referrer-Policy no-referrer
 	}
+
+	log {
+		output stdout
+		format console
+	}
+}
+
+http://{$TANGLEARK_CONTENT_HOSTNAME:content.localhost}:8080 {
+	header {
+		Content-Security-Policy "default-src 'none'; base-uri 'none'; connect-src 'self'; font-src 'self' data:; form-action 'none'; frame-ancestors *; frame-src 'self' blob:; img-src 'self' data: blob:; media-src 'self' data: blob:; object-src 'none'; script-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; worker-src 'self' blob:"
+		Permissions-Policy "camera=(), geolocation=(), microphone=(), payment=(), usb=()"
+		Referrer-Policy "no-referrer"
+		-Server
+		X-Content-Type-Options "nosniff"
+	}
+	reverse_proxy kiwix:8080
 
 	log {
 		output stdout

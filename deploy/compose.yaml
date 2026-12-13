@@ -37,6 +37,8 @@ services:
     user: "65532:65532"
     environment:
       TANGLEARK_HOSTNAME: ${TANGLEARK_HOSTNAME:-localhost}
+      TANGLEARK_CONTENT_HOSTNAME: ${TANGLEARK_CONTENT_HOSTNAME:-content.localhost}
+      TANGLEARK_BROWSER_CONTENT_ORIGIN: ${TANGLEARK_BROWSER_CONTENT_ORIGIN:-http://content.localhost:8080}
     volumes:
       - type: bind
         source: ./Caddyfile

@@ -21,7 +21,6 @@ import pytest
 import yaml
 
 import tangleark.manager as manager_module
-from tangleark.auth import initialize_fresh_auth
 from tangleark.fetch import AcquisitionError, AcquisitionPolicyError, AcquisitionResult
 from tangleark.library import active_version
 from tangleark.manager import (
@@ -30,7 +29,6 @@ from tangleark.manager import (
     ManagerError,
     ManagerState,
     _handler,
-    _initial_setup_allowed,
     _manager_html,
     _normalize_host_header,
     _publish_browser_manager_config,
@@ -81,7 +79,6 @@ def _manager_config(tmp_path: Path, **overrides) -> ManagerConfig:
         "staging_root": tmp_path / "staging",
         "status_path": tmp_path / "status" / "update.json",
         "audit_path": tmp_path / "status" / "audit.jsonl",
-        "token": TOKEN,
     }
     values.update(overrides)
     return ManagerConfig(**values)
@@ -104,13 +101,16 @@ def test_settings_explains_complete_software_update_and_rollback_status() -> Non
     assert "Offline mode overrides the saved Automatic" in manager_module._MANAGER_JS
 
 
-def test_settings_keeps_only_access_and_software_update_controls() -> None:
+def test_settings_keeps_only_immediately_usable_software_update_controls() -> None:
     html = manager_module._MANAGER_HTML
     script = manager_module._MANAGER_JS
 
     assert "<h1>Settings</h1>" in html
-    assert 'id="settings-auth"' in html
+    assert 'id="settings-auth"' not in html
     assert 'id="software-updates"' in html
+    assert 'type="password"' not in html
+    assert "unlock" not in html.lower()
+    assert "/api/auth/" not in script
     for removed_id in (
         "first-library",
         "protected-settings",
@@ -141,7 +141,7 @@ def test_settings_links_back_to_the_public_https_library(tmp_path: Path) -> None
         manager_origin="https://ark.example.test:8443",
         browser_manager_url="https://ark.example.test:8443/settings/",
         archive_origin="http://127.0.0.1:8080",
-        archive_host_header="ark.example.test:8443",
+        archive_host_header="content.ark.example.test:8443",
     )
 
     html = _manager_html(config)
@@ -181,51 +181,12 @@ def test_settings_preview_watermark_is_explicit_and_escaped(tmp_path: Path) -> N
     )
 
 
-def test_first_setup_allows_local_or_exact_configured_https_browser(tmp_path: Path) -> None:
-    local = _manager_config(tmp_path, manager_origin="http://127.0.0.1:8081")
-    remote = _manager_config(
-        tmp_path,
-        manager_origin="https://manager.example.test:8443",
-        browser_manager_url="https://manager.example.test:8443/settings/",
-        archive_host_header="manager.example.test:8443",
-    )
-
-    assert _initial_setup_allowed(local, "127.0.0.1") is True
-    assert _initial_setup_allowed(remote, "127.0.0.1") is True
-    assert _initial_setup_allowed(remote, "192.0.2.10") is True
-
-
-@pytest.mark.parametrize(
-    ("manager_origin", "browser_manager_url"),
-    [
-        ("https://manager.example.test", None),
-        ("https://manager.example.test", "http://manager.example.test/"),
-        ("https://manager.example.test", "https://other.example.test/"),
-        ("https://manager.example.test", "https://manager.example.test/path"),
-        ("https://manager.example.test", "https://user:secret@manager.example.test/"),
-        ("https://manager.example.test", " https://manager.example.test/"),
-    ],
-)
-def test_first_setup_rejects_untrusted_remote_browser_configuration(
-    manager_origin: str,
-    browser_manager_url: str | None,
-    tmp_path: Path,
-) -> None:
-    config = _manager_config(
-        tmp_path,
-        manager_origin=manager_origin,
-        browser_manager_url=browser_manager_url,
-    )
-
-    assert _initial_setup_allowed(config, "192.0.2.10") is False
-
-
 def test_browser_manager_config_requires_an_explicit_matching_secure_origin(tmp_path: Path) -> None:
     config = _manager_config(
         tmp_path,
         manager_origin="https://manager.example.com:443",
         browser_manager_url="https://manager.example.com/settings/",
-        archive_host_header="manager.example.com",
+        archive_host_header="archive.example.com",
         release_tag="v0.1.2",
     )
 
@@ -243,13 +204,31 @@ def test_browser_manager_config_requires_an_explicit_matching_secure_origin(tmp_
     assert "csrf" not in serialized.lower()
 
 
-def test_browser_manager_config_rejects_a_different_reader_effective_port(
+def test_browser_manager_config_allows_a_distinct_reader_effective_port(
     tmp_path: Path,
 ) -> None:
     config = _manager_config(
         tmp_path,
         manager_origin="https://manager.example.com:8443",
         browser_manager_url="https://manager.example.com:8443/settings/",
+        archive_host_header="manager.example.com",
+    )
+
+    _publish_browser_manager_config(config)
+
+    assert json.loads(config.status_path.with_name("manager.json").read_text()) == {
+        "schema": 3,
+        "available": True,
+        "settings_url": "https://manager.example.com:8443/settings/",
+        "release_version": None,
+    }
+
+
+def test_browser_manager_config_rejects_reader_same_origin_publication(tmp_path: Path) -> None:
+    config = _manager_config(
+        tmp_path,
+        manager_origin="https://manager.example.com",
+        browser_manager_url="https://manager.example.com/settings/",
         archive_host_header="manager.example.com",
     )
 
@@ -415,7 +394,6 @@ def _state(tmp_path: Path, reload_callback) -> ManagerState:
             staging_root=tmp_path / "staging",
             status_path=tmp_path / "status.json",
             audit_path=tmp_path / "audit.jsonl",
-            token=TOKEN,
             reload_callback=reload_callback,
         )
     )
@@ -438,7 +416,6 @@ def manager_server(tmp_path: Path):
             staging_root=tmp_path / "staging",
             status_path=tmp_path / "status.json",
             audit_path=tmp_path / "audit.jsonl",
-            token=TOKEN,
             manager_origin="http://127.0.0.1:8081",
         )
     )
@@ -454,10 +431,9 @@ def manager_server(tmp_path: Path):
         thread.join()
 
 
-def test_archive_content_cannot_read_manager_api_without_token(manager_server: str) -> None:
-    with pytest.raises(HTTPError) as error:
-        urlopen(f"{manager_server}/api/status")
-    assert error.value.code == 401
+def test_manager_status_is_directly_readable_without_credentials(manager_server: str) -> None:
+    with urlopen(f"{manager_server}/api/status") as response:
+        assert json.load(response)["release"]["version"] == "Unknown"
 
 
 def test_first_library_onboarding_is_public_and_strictly_bounded(
@@ -486,12 +462,8 @@ def test_first_library_onboarding_is_public_and_strictly_bounded(
     assert "installed" not in payload["library"]
 
 
-def test_authenticated_catalog_is_readable(manager_server: str) -> None:
-    request = Request(
-        f"{manager_server}/api/libraries",
-        headers={"Authorization": f"Bearer {TOKEN}"},
-    )
-    with urlopen(request) as response:
+def test_catalog_is_directly_readable(manager_server: str) -> None:
+    with urlopen(f"{manager_server}/api/libraries") as response:
         payload = json.load(response)
     assert payload["libraries"][0]["id"] == "wikipedia_en_all_maxi"
     assert payload["libraries"][0]["category"]["name"] == "Knowledge Archival"
@@ -510,11 +482,7 @@ def test_authenticated_catalog_is_readable(manager_server: str) -> None:
 
 
 def test_status_reports_local_capacity_without_sharing_controls(manager_server: str) -> None:
-    request = Request(
-        f"{manager_server}/api/status",
-        headers={"Authorization": f"Bearer {TOKEN}"},
-    )
-    with urlopen(request) as response:
+    with urlopen(f"{manager_server}/api/status") as response:
         raw = response.read().decode()
         payload = json.loads(raw)
 
@@ -533,7 +501,7 @@ def test_public_library_projection_is_reviewed_bounded_and_contains_no_private_s
         registry_path=_tiny_registry(tmp_path, payload),
         manager_origin="https://ark.example.test",
         browser_manager_url="https://ark.example.test/settings/",
-        archive_host_header="ark.example.test",
+        archive_host_header="content.ark.example.test",
     )
     ManagerState(config)
 
@@ -1061,7 +1029,7 @@ def test_local_zimcheck_runner_bounds_output_and_honors_cancel(
         )
 
 
-def test_local_import_http_requires_auth_csrf_and_unambiguous_framing(
+def test_local_import_http_requires_exact_origin_and_unambiguous_framing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     payload = b"tiny approved zim"
@@ -1092,7 +1060,6 @@ def test_local_import_http_requires_auth_csrf_and_unambiguous_framing(
             method="POST",
             headers={
                 "Content-Type": "application/octet-stream",
-                "Origin": origin,
                 "X-TangleArk-Collection-Id": "practical_cooking",
                 "X-TangleArk-Version": version,
                 "X-TangleArk-Request-Id": REQUEST_ID,
@@ -1184,10 +1151,8 @@ def test_local_import_http_requires_auth_csrf_and_unambiguous_framing(
             data=payload,
             method="POST",
             headers={
-                "Authorization": f"Bearer {TOKEN}",
                 "Content-Type": "application/octet-stream",
                 "Origin": origin,
-                "X-TangleArk-CSRF": TOKEN,
                 "X-TangleArk-Collection-Id": "practical_cooking",
                 "X-TangleArk-Version": version,
                 "X-TangleArk-Request-Id": REQUEST_ID,
@@ -1210,7 +1175,7 @@ def test_local_import_http_requires_auth_csrf_and_unambiguous_framing(
         thread.join()
 
 
-def test_settings_prefix_cookie_and_capability_paths_match_public_contract(tmp_path: Path) -> None:
+def test_settings_prefix_capability_paths_are_directly_readable(tmp_path: Path) -> None:
     state = ManagerState(
         _manager_config(
             tmp_path,
@@ -1228,25 +1193,7 @@ def test_settings_prefix_cookie_and_capability_paths_match_public_contract(tmp_p
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
-        request = Request(
-            f"{origin}/settings/api/auth/login",
-            data=json.dumps({"password": TOKEN}).encode(),
-            method="POST",
-            headers={"Content-Type": "application/json", "Origin": origin},
-        )
-        with urlopen(request) as response:
-            auth = json.load(response)
-            cookie = response.headers["Set-Cookie"]
-        assert "Path=/settings/" in cookie
-        assert "HttpOnly" in cookie
-        assert "Secure" not in cookie
-        assert "bearer" not in auth
-
-        request = Request(
-            f"{origin}/settings/api/status",
-            headers={"Cookie": cookie.split(";", 1)[0]},
-        )
-        with urlopen(request) as response:
+        with urlopen(f"{origin}/settings/api/status") as response:
             status = json.load(response)
         capability = status["capabilities"]["local_library_import"]
         assert capability["enabled"] is True
@@ -1344,20 +1291,59 @@ def test_mutation_rejects_wrong_origin_even_with_token(manager_server: str) -> N
     assert error.value.code == 403
 
 
-def test_manager_refuses_archive_origin_on_its_own_listener(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("archive_origin", "manager_origin"),
+    [
+        ("http://localhost:8081/", "http://127.0.0.1:8081"),
+        ("http://127.0.0.2:8081/", "http://localhost:8081"),
+        ("http://[::1]:8081/", "http://127.0.0.1:8081"),
+    ],
+)
+def test_direct_manager_refuses_loopback_alias_for_its_own_listener(
+    tmp_path: Path, archive_origin: str, manager_origin: str
+) -> None:
     config = ManagerConfig(
         registry_path=ROOT / "collections.yaml",
         archive_root=tmp_path / "archive",
         staging_root=tmp_path / "staging",
         status_path=tmp_path / "status.json",
         audit_path=tmp_path / "audit.jsonl",
-        token=TOKEN,
-        archive_origin="http://localhost:8081/",
-        manager_origin="http://127.0.0.1:8081",
+        archive_origin=archive_origin,
+        manager_origin=manager_origin,
     )
 
     with pytest.raises(ManagerError, match="must not target"):
         serve(config)
+
+
+def test_unix_socket_allows_distinct_loopback_browser_origins(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    events: list[str] = []
+
+    class OneShotUnixServer:
+        def __init__(self, socket_path: str, _handler) -> None:
+            events.append(f"constructed:{socket_path}")
+
+        def serve_forever(self) -> None:
+            events.append("served")
+
+        def server_close(self) -> None:
+            events.append("closed")
+
+    socket_path = tmp_path / "status" / "manager.sock"
+    monkeypatch.setattr(manager_module, "_ThreadingUnixHTTPServer", OneShotUnixServer)
+    monkeypatch.setattr(manager_module.os, "chmod", lambda *_args: None)
+    config = _manager_config(
+        tmp_path,
+        archive_origin="http://127.0.0.1:8080",
+        manager_origin="http://localhost:8080",
+        browser_manager_url="http://localhost:8080/settings/",
+    )
+
+    serve(config, unix_socket=socket_path)
+
+    assert events == [f"constructed:{socket_path}", "served", "closed"]
 
 
 def test_manager_refuses_non_loopback_http_before_server_construction(
@@ -1426,143 +1412,32 @@ def test_manager_assets_use_strict_csp_and_no_html_injection_sink(manager_server
     assert "/api/share/" not in script
     assert "Manager token" not in html
     assert "localStorage" not in script
-    assert "sessionBearer" not in script
-    assert "sessionCsrf" in script
     assert "Authorization" not in script
-    assert "sessionCsrf" in script
-    assert "renderAuth('signed-in')" in script
-    assert "const liveState=await fetchAuthState()" in script
-    assert "if(liveMode!==authMode){renderAuth(liveMode)" in script
-    assert "Settings protection changed while this page was open" in script
-    assert "catch(error){await initializeAuth();authStatus.textContent=error.message}" in script
-    assert "clearAuthFields()" in script
-    assert "authSubmit.hidden=signedIn" in script
-    assert 'id="password-row"' in html
-    assert 'id="password-help"' in html
-    assert "Use 10-256 characters" in html
+    assert "sessionCsrf" not in script
+    assert "/api/auth/" not in script
+    assert 'type="password"' not in html
+    assert "access code" not in html.lower()
+    assert "unlock" not in html.lower()
     assert "<h1>Settings</h1>" in html
     assert "Library work stays in the Libraries drawer." in html
     assert 'id="first-library"' not in html
     assert 'id="protected-settings"' not in html
     assert "/api/onboarding" not in script
     assert "/api/libraries" not in script
-    assert 'id="software-check" class="secondary" type="button" disabled' in html
-    assert 'id="software-check-control" tabindex="0"' in html
-    assert 'title="Create or enter your Settings password to unlock Check now."' in html
-    assert 'id="software-unlock-hint"' in html
-    assert "settings-locked" in manager_module._MANAGER_CSS
-    assert "content:attr(data-locked-message)" in manager_module._MANAGER_CSS
-    assert 'id="software-automatic" type="checkbox" checked disabled' in html
+    assert 'id="software-check" class="secondary" type="button"' in html
+    assert 'id="software-automatic" type="checkbox" checked' in html
     assert "Automatic software updates (On by default)" in html
-    assert "softwareCheck.disabled=!signedIn;softwareAutomatic.disabled=!signedIn" in script
-    assert "softwareSection.classList.toggle('settings-locked',!signedIn)" in script
-    assert "softwareUnlock.hidden=signedIn" in script
-    assert "Automatic updates are On by default." in script
-    assert "confirm live status or use Check now" in script
+    assert "refresh();" in script
     assert "[hidden]{display:none!important}" in manager_module._MANAGER_CSS
 
 
-def test_fresh_settings_password_onboarding_issues_ephemeral_session(tmp_path: Path) -> None:
-    auth_path = tmp_path / "private" / "settings-auth.json"
-    initialize_fresh_auth(auth_path)
-    state = ManagerState(
-        _manager_config(
-            tmp_path,
-            auth_path=auth_path,
-            manager_origin="http://127.0.0.1:8081",
-        )
-    )
-    server = ThreadingHTTPServer(("127.0.0.1", 0), _handler(state))
-    origin = f"http://127.0.0.1:{server.server_port}"
-    state.config = replace(state.config, manager_origin=origin)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
-        with urlopen(f"{origin}/api/auth/state") as response:
-            assert json.load(response) == {
-                "mode": "setup",
-                "authenticated": False,
-                "csrf": None,
-            }
-        request = Request(
-            f"{origin}/api/auth/setup",
-            data=json.dumps(
-                {
-                    "password": "friendly settings password",
-                    "confirmation": "friendly settings password",
-                }
-            ).encode(),
-            method="POST",
-            headers={"Content-Type": "application/json", "Origin": origin},
-        )
-        with urlopen(request) as response:
-            session = json.load(response)
-            cookie = response.headers["Set-Cookie"]
-        assert session == {"authenticated": True, "csrf": session["csrf"]}
-        assert "HttpOnly" in cookie
-        assert "SameSite=Strict" in cookie
-        cookie_value = cookie.split(";", 1)[0]
-        assert TOKEN not in session.values()
-        audit = state.config.audit_path.read_text(encoding="utf-8")
-        assert "friendly settings password" not in audit
-        assert session["csrf"] not in audit
-
-        request = Request(
-            f"{origin}/api/status",
-            headers={"Cookie": cookie_value},
-        )
-        with urlopen(request) as response:
-            assert json.load(response)["release"]["version"] == "Unknown"
-
-        request = Request(
-            f"{origin}/api/software-updates/check",
-            data=b"{}",
-            method="POST",
-            headers={
-                "Cookie": cookie_value,
-                "Content-Type": "application/json",
-                "Origin": origin,
-                "X-TangleArk-CSRF": "wrong",
-            },
-        )
-        with pytest.raises(HTTPError) as error:
-            urlopen(request)
-        assert error.value.code == 403
-
-        request = Request(
-            f"{origin}/api/auth/logout",
-            data=b"{}",
-            method="POST",
-            headers={
-                "Cookie": cookie_value,
-                "Content-Type": "application/json",
-                "Origin": origin,
-                "X-TangleArk-CSRF": session["csrf"],
-            },
-        )
-        with urlopen(request) as response:
-            assert json.load(response) == {"authenticated": False, "csrf": None}
-            assert "Max-Age=0" in response.headers["Set-Cookie"]
-
-        request = Request(f"{origin}/api/status", headers={"Cookie": cookie_value})
-        with pytest.raises(HTTPError) as error:
-            urlopen(request)
-        assert error.value.code == 401
-    finally:
-        server.shutdown()
-        server.server_close()
-        thread.join()
-
-
-def test_authenticated_content_check_enforces_origin_and_csrf(
+def test_content_check_is_password_free_and_enforces_origin(
     manager_server: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(manager_module, "discover_updates", lambda path, **kwargs: [])
     headers = {
-        "Authorization": f"Bearer {TOKEN}",
         "Content-Type": "application/json",
         "Origin": manager_server,
-        "X-TangleArk-CSRF": TOKEN,
     }
     request = Request(
         f"{manager_server}/api/libraries/check-updates",
@@ -1573,11 +1448,7 @@ def test_authenticated_content_check_enforces_origin_and_csrf(
     with urlopen(request) as response:
         assert json.load(response) == {"updates": []}
 
-    for changed in (
-        {"Authorization": "Bearer wrong"},
-        {"Origin": "http://127.0.0.1:8080"},
-        {"X-TangleArk-CSRF": "wrong"},
-    ):
+    for changed in ({"Origin": "http://127.0.0.1:8080"}, {"Origin": ""}):
         request = Request(
             f"{manager_server}/api/libraries/check-updates",
             data=b"{}",
@@ -1589,16 +1460,53 @@ def test_authenticated_content_check_enforces_origin_and_csrf(
         assert error.value.code == 403
 
 
-def test_manager_rejects_dns_rebinding_host_before_bearer_use(manager_server: str) -> None:
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/api/libraries/import",
+        "/api/libraries/install",
+        "/api/libraries/remove",
+        "/api/libraries/cancel",
+        "/api/libraries/check-updates",
+        "/api/libraries/active",
+        "/api/libraries/online",
+        "/api/software-updates/preference",
+        "/api/software-updates/check",
+        "/api/software-updates/install",
+        "/api/software-updates/rollback",
+    ],
+)
+def test_hostile_top_level_archive_origin_cannot_mutate_manager(
+    manager_server: str, path: str
+) -> None:
+    """A top-level hostile archive keeps its reader Origin and is rejected before routing."""
+    request = Request(
+        f"{manager_server}{path}",
+        data=b"{}",
+        method="POST",
+        headers={
+            "Content-Type": "application/json",
+            "Origin": "https://content.ark.example.test",
+        },
+    )
+
+    with pytest.raises(HTTPError) as error:
+        urlopen(request)
+
+    assert error.value.code == 403
+    assert json.load(error.value) == {"error": "origin rejected"}
+
+
+def test_manager_rejects_dns_rebinding_host_before_api_use(manager_server: str) -> None:
     """An attacker-controlled loopback-resolving hostname receives only a 421."""
     request = Request(
         f"{manager_server}/api/status",
-        headers={"Host": "attacker.example", "Authorization": f"Bearer {TOKEN}"},
+        headers={"Host": "attacker.example"},
     )
     with pytest.raises(HTTPError) as error:
         urlopen(request)
     assert error.value.code == 421
-    assert TOKEN not in error.value.read().decode()
+    assert "host rejected" in error.value.read().decode()
 
 
 @pytest.mark.parametrize(
@@ -1759,7 +1667,7 @@ def test_reload_browser_uses_configured_no_shell_compose_prefix(
 ) -> None:
     observed: list[list[str]] = []
     child_environments: list[dict[str, str]] = []
-    monkeypatch.setenv("TANGLEARK_MANAGER_TOKEN", "do-not-forward")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "do-not-forward")
     monkeypatch.setenv("TANGLEARK_PRIVATE_TOKEN", "do-not-forward")
     monkeypatch.setenv("UNRELATED_SERVICE_SECRET", "do-not-forward")
 
@@ -1808,7 +1716,7 @@ def test_reload_browser_uses_configured_no_shell_compose_prefix(
     assert observed == [
         ["/usr/bin/sudo", "-n", "/usr/bin/docker", "compose", "restart", "--no-deps", "kiwix"]
     ]
-    assert "TANGLEARK_MANAGER_TOKEN" not in child_environments[0]
+    assert "AWS_SECRET_ACCESS_KEY" not in child_environments[0]
     assert "TANGLEARK_PRIVATE_TOKEN" not in child_environments[0]
     assert "UNRELATED_SERVICE_SECRET" not in child_environments[0]
 
@@ -1875,7 +1783,6 @@ def test_install_does_not_start_when_audit_intent_cannot_be_recorded(tmp_path: P
         staging_root=state.config.staging_root,
         status_path=state.config.status_path,
         audit_path=blocked_parent / "audit.jsonl",
-        token=TOKEN,
         reload_callback=lambda: b"",
     )
 
@@ -2316,7 +2223,6 @@ def test_manager_restart_durably_records_interrupted_install(tmp_path: Path) -> 
             staging_root=tmp_path / "staging",
             status_path=status_path,
             audit_path=tmp_path / "audit.jsonl",
-            token=TOKEN,
             reload_callback=lambda: b"",
         )
     )

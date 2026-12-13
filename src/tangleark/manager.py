@@ -1,4 +1,4 @@
-"""Authenticated operator API on a listener separate from untrusted archive pages."""
+"""Operator API on a listener separate from untrusted archive pages."""
 
 # ruff: noqa: E501 -- embedded CSS/JavaScript remains legible as source assets.
 
@@ -14,6 +14,7 @@ import secrets
 import selectors
 import shlex
 import shutil
+import socketserver
 import stat
 import subprocess
 import tempfile
@@ -32,7 +33,6 @@ from typing import Any
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
-from tangleark.auth import AuthError, SettingsAuth
 from tangleark.fetch import (
     AcquisitionCancelled,
     AcquisitionError,
@@ -67,7 +67,6 @@ _FORBIDDEN_XML_MARKERS = ("<!DOCTYPE", "<!ENTITY")
 _IMPORT_BUFFER_BYTES = 1024 * 1024
 _IMPORT_RESERVE_BYTES = 16 * 1024 * 1024
 _MAX_ZIMCHECK_OUTPUT_BYTES = 16 * 1024 * 1024
-_SETTINGS_COOKIE = "tangleark_settings_session"
 _OPERATION_ID_RE = re.compile(r"^[A-Za-z0-9_-]{43}$")
 
 
@@ -105,7 +104,6 @@ class ManagerConfig:
     staging_root: Path
     status_path: Path
     audit_path: Path
-    token: str
     archive_origin: str = "http://127.0.0.1:8080"
     manager_origin: str = "http://127.0.0.1:8081"
     budget_bytes: int = 900_000_000_000
@@ -126,7 +124,6 @@ class ManagerConfig:
     release_tag: str = "Unknown"
     release_commit: str = ""
     release_installed_at: str = "Unknown"
-    auth_path: Path | None = None
     preview_label: str | None = None
 
 
@@ -178,7 +175,7 @@ class Operation:
 
 
 class ManagerState:
-    """Serialize library mutations for the authenticated operator API."""
+    """Serialize library mutations for the operator API."""
 
     def __init__(self, config: ManagerConfig) -> None:
         self.config = config
@@ -187,14 +184,9 @@ class ManagerState:
         self.lock = threading.Lock()
         self.audit_lock = threading.Lock()
         self.cancel_requested = threading.Event()
-        self.revoked_sessions: set[str] = set()
         self.available_updates: dict[str, UpdateCandidate] = {}
         self.content_checked_at: str | None = None
         self._check_generation = 0
-        try:
-            self.auth = SettingsAuth(config.auth_path, config.token)
-        except AuthError as error:
-            raise ManagerError(str(error)) from error
         self.software = SoftwareUpdateControl(
             status_root=config.status_path.parent,
             offline=config.offline_mode,
@@ -974,7 +966,7 @@ class ManagerState:
         }
 
     def capabilities(self, route_prefix: str) -> dict[str, Any]:
-        """Return authenticated action limits; these never replace server authorization."""
+        """Return action limits; these never replace server-side validation."""
         path = f"{route_prefix}/api/libraries/import" if route_prefix else "/api/libraries/import"
         return {
             "contract_version": 1,
@@ -1000,7 +992,7 @@ class ManagerState:
         }
 
     def private_catalog(self) -> list[dict[str, Any]]:
-        """Add server-authoritative removal state to the authenticated catalog."""
+        """Add server-authoritative removal state to the validated catalog."""
         result = catalog(self.config.registry_path, self.config.archive_root)
         for library in result:
             active = library.get("active_version")
@@ -1103,14 +1095,28 @@ class ManagerState:
             raise ManagerError(f"cannot durably record manager audit: {error}") from error
 
 
-def serve(config: ManagerConfig, host: str = "127.0.0.1", port: int = 8081) -> None:
-    """Serve the authenticated operator UI until interrupted."""
-    if len(config.token) < 32:
-        raise ManagerError("internal Settings secret must contain at least 32 characters")
+class _ThreadingUnixHTTPServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+    daemon_threads = True
+
+
+def serve(
+    config: ManagerConfig,
+    host: str = "127.0.0.1",
+    port: int = 8081,
+    *,
+    unix_socket: Path | None = None,
+) -> None:
+    """Serve the operator UI until interrupted."""
     if host not in {"127.0.0.1", "::1"}:
         raise ManagerError("manager listener must bind to loopback")
-    if _normalized_endpoint(config.archive_origin) == _normalized_endpoint(config.manager_origin):
-        raise ManagerError("archive origin must not target the authenticated manager listener")
+    same_browser_origin = _origin_identity(config.archive_origin) == _origin_identity(
+        config.manager_origin
+    )
+    same_direct_endpoint = _normalized_network_endpoint(
+        config.archive_origin
+    ) == _normalized_network_endpoint(config.manager_origin)
+    if same_browser_origin or (unix_socket is None and same_direct_endpoint):
+        raise ManagerError("archive origin must not target the manager listener")
     manager_scheme = urlsplit(config.manager_origin).scheme
     manager_host, _manager_port = _manager_authority(config.manager_origin)
     try:
@@ -1127,22 +1133,37 @@ def serve(config: ManagerConfig, host: str = "127.0.0.1", port: int = 8081) -> N
     _publish_browser_manager_config(config)
     state = ManagerState(config)
     handler = _handler(state)
-    server = ThreadingHTTPServer((host, port), handler)
+    if unix_socket is None:
+        server = ThreadingHTTPServer((host, port), handler)
+    else:
+        unix_socket.parent.mkdir(parents=True, exist_ok=True)
+        with suppress(FileNotFoundError):
+            unix_socket.unlink()
+        server = _ThreadingUnixHTTPServer(str(unix_socket), handler)
+        os.chmod(unix_socket, 0o666)
     try:
         server.serve_forever()
     finally:
         server.server_close()
+        if unix_socket is not None:
+            with suppress(FileNotFoundError):
+                unix_socket.unlink()
 
 
-def _normalized_endpoint(origin: str) -> tuple[str | None, str | None, int | None]:
-    """Return a comparable loopback endpoint without trusting URL spelling aliases."""
-    parsed = urlsplit(origin)
-    host = "127.0.0.1" if parsed.hostname == "localhost" else parsed.hostname
-    try:
-        port = parsed.port
-    except ValueError:
-        port = None
-    return parsed.scheme, host, port
+def _normalized_network_endpoint(origin: str) -> tuple[str, str, int]:
+    """Collapse equivalent loopback spellings for direct-listener self-target checks."""
+    scheme, host, port = _origin_identity(origin)
+    normalized_host = host.rstrip(".")
+    if normalized_host == "localhost":
+        normalized_host = "loopback"
+    else:
+        try:
+            address = ipaddress.ip_address(normalized_host)
+        except ValueError:
+            pass
+        else:
+            normalized_host = "loopback" if address.is_loopback else address.compressed
+    return scheme, normalized_host, port
 
 
 def _manager_authority(origin: str) -> tuple[str, int]:
@@ -1227,14 +1248,16 @@ def validate_browser_manager_route(manager_url: str | None, manager_origin: str)
 
 
 def _validate_browser_publication(config: ManagerConfig) -> tuple[str, str]:
-    """Validate Settings against both the manager listener and public reader origin."""
+    """Validate trusted Settings against the separately hosted archive-content origin."""
     settings_url, prefix = validate_browser_manager_route(
         config.browser_manager_url, config.manager_origin
     )
     if urlsplit(settings_url).scheme == "https":
-        reader_url = _browser_library_url(config)
-        if _origin_identity(settings_url) != _origin_identity(reader_url):
-            raise ManagerError("remote reader and Settings routes must use the same HTTPS origin")
+        content_url = _browser_content_url(config)
+        if _origin_identity(settings_url) == _origin_identity(content_url):
+            raise ManagerError(
+                "remote Settings must use an HTTPS origin distinct from archive content"
+            )
     return settings_url, prefix
 
 
@@ -1291,28 +1314,11 @@ def _handler(state: ManagerState) -> type[BaseHTTPRequestHandler]:
             if path == "/manager.js":
                 self._send_asset(_manager_js(state.config), "text/javascript; charset=utf-8")
                 return
-            if path == "/api/auth/state":
-                try:
-                    payload = state.auth.public_state()
-                    session = self._session()
-                    payload.update(
-                        {
-                            "authenticated": session is not None,
-                            "csrf": session.csrf if session is not None else None,
-                        }
-                    )
-                    self._json(HTTPStatus.OK, payload)
-                except AuthError as error:
-                    self._json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(error)})
-                return
             if path == "/api/onboarding":
                 try:
                     self._json(HTTPStatus.OK, _public_onboarding(state))
                 except (LibraryError, RegistryError, OSError) as error:
                     self._json(HTTPStatus.BAD_REQUEST, {"error": str(error)})
-                return
-            if not self._authenticated():
-                self._json(HTTPStatus.UNAUTHORIZED, {"error": "authentication required"})
                 return
             try:
                 if path == "/api/status":
@@ -1348,27 +1354,15 @@ def _handler(state: ManagerState) -> type[BaseHTTPRequestHandler]:
                 self._json(HTTPStatus.MISDIRECTED_REQUEST, {"error": "host rejected"})
                 return
             path = self._route_path()
-            if path in {"/api/auth/login", "/api/auth/setup"}:
-                self._handle_auth(path)
-                return
-            if not self._authenticated() or not self._csrf_valid():
-                self._json(HTTPStatus.FORBIDDEN, {"error": "authentication or origin rejected"})
+            if not self._origin_valid():
+                self._json(HTTPStatus.FORBIDDEN, {"error": "origin rejected"})
                 return
             if path == "/api/libraries/import":
                 self._handle_import()
                 return
             try:
                 payload = self._read_json()
-                if path == "/api/auth/logout":
-                    bearer = self._bearer()
-                    state.revoked_sessions.add(bearer)
-                    state._audit("settings_signed_out")
-                    self._json(
-                        HTTPStatus.OK,
-                        {"authenticated": False, "csrf": None},
-                        extra_headers=(("Set-Cookie", self._expired_cookie()),),
-                    )
-                elif path == "/api/libraries/check-updates":
+                if path == "/api/libraries/check-updates":
                     self._json(HTTPStatus.OK, {"updates": state.check_updates()})
                 elif path == "/api/software-updates/preference":
                     state.software.set_automatic(payload.get("automatic"))
@@ -1423,36 +1417,8 @@ def _handler(state: ManagerState) -> type[BaseHTTPRequestHandler]:
                 LibraryError,
                 RegistryError,
                 ValueError,
-                AuthError,
             ) as error:
                 self._json(HTTPStatus.BAD_REQUEST, {"error": str(error)})
-
-        def _authenticated(self) -> bool:
-            return self._session() is not None
-
-        def _session(self) -> Any:
-            bearer = self._bearer()
-            if not bearer or bearer in state.revoked_sessions:
-                return None
-            try:
-                return state.auth.authenticate(bearer)
-            except AuthError:
-                return None
-
-        def _bearer(self) -> str:
-            values = self.headers.get_all("Authorization", failobj=[])
-            cookies = self.headers.get_all("Cookie", failobj=[])
-            cookie_tokens: list[str] = []
-            if len(cookies) == 1:
-                for item in cookies[0].split(";"):
-                    name, separator, value = item.strip().partition("=")
-                    if separator and name == _SETTINGS_COOKIE:
-                        cookie_tokens.append(value)
-            if len(values) == 1 and values[0].startswith("Bearer ") and not cookie_tokens:
-                return values[0][len("Bearer ") :]
-            if not values and len(cookie_tokens) == 1:
-                return cookie_tokens[0]
-            return ""
 
         def _host_valid(self) -> bool:
             """Accept exactly one normalized Host matching the configured manager origin."""
@@ -1466,66 +1432,9 @@ def _handler(state: ManagerState) -> type[BaseHTTPRequestHandler]:
                 return False
             return supplied == expected
 
-        def _csrf_valid(self) -> bool:
-            csrf_values = self.headers.get_all("X-TangleArk-CSRF", failobj=[])
-            if len(csrf_values) != 1:
-                return False
-            try:
-                return (
-                    self._origin_valid()
-                    and state.auth.csrf_valid(self._bearer(), csrf_values[0])
-                    and self._bearer() not in state.revoked_sessions
-                )
-            except AuthError:
-                return False
-
-        def _handle_auth(self, path: str) -> None:
-            if not self._origin_valid():
-                self._json(HTTPStatus.FORBIDDEN, {"error": "authentication origin rejected"})
-                return
-            try:
-                payload = self._read_json()
-                if path == "/api/auth/login":
-                    session = state.auth.login(_auth_required(payload, "password"))
-                    event = "settings_signed_in"
-                else:
-                    mode = state.auth.public_state()["mode"]
-                    if mode == "setup" and not _initial_setup_allowed(
-                        state.config, self.client_address[0]
-                    ):
-                        raise AuthError("First-time Settings setup is not enabled for this address")
-                    access_code = payload.get("access_code")
-                    if access_code is not None and not isinstance(access_code, str):
-                        raise AuthError("Existing Settings access code must be text")
-                    session = state.auth.create_password(
-                        _auth_required(payload, "password"),
-                        _auth_required(payload, "confirmation"),
-                        legacy_access_code=access_code,
-                    )
-                    event = "settings_password_created"
-                state._audit(event)
-                self._json(
-                    HTTPStatus.OK,
-                    {"authenticated": True, "csrf": session.csrf},
-                    extra_headers=(("Set-Cookie", self._session_cookie(session.bearer)),),
-                )
-            except (AuthError, ManagerError) as error:
-                state._audit("settings_authentication_rejected")
-                self._json(HTTPStatus.UNAUTHORIZED, {"error": str(error)})
-
         def _origin_valid(self) -> bool:
             values = self.headers.get_all("Origin", failobj=[])
             return len(values) == 1 and values[0] == state.config.manager_origin
-
-        def _session_cookie(self, bearer: str) -> str:
-            path = route_prefix + "/" if route_prefix else "/"
-            secure = "; Secure" if urlsplit(state.config.manager_origin).scheme == "https" else ""
-            return f"{_SETTINGS_COOKIE}={bearer}; Path={path}; HttpOnly; SameSite=Strict{secure}"
-
-        def _expired_cookie(self) -> str:
-            path = route_prefix + "/" if route_prefix else "/"
-            secure = "; Secure" if urlsplit(state.config.manager_origin).scheme == "https" else ""
-            return f"{_SETTINGS_COOKIE}=; Path={path}; HttpOnly; SameSite=Strict; Max-Age=0{secure}"
 
         def _handle_import(self) -> None:
             directory: Path | None = None
@@ -1781,44 +1690,11 @@ def _file_identity(value: os.stat_result) -> tuple[int, int, int, int, int]:
     )
 
 
-def _initial_setup_allowed(config: ManagerConfig, peer_address: str) -> bool:
-    """Allow first setup locally or through an explicitly configured HTTPS UI."""
-    peer = None
-    try:
-        peer = ipaddress.ip_address(peer_address)
-        origin = urlsplit(config.manager_origin)
-        origin_host = origin.hostname
-        local_origin = (
-            origin_host is not None
-            and ipaddress.ip_address(
-                "127.0.0.1" if origin_host == "localhost" else origin_host
-            ).is_loopback
-        )
-    except ValueError:
-        local_origin = False
-    if peer is not None and peer.is_loopback and local_origin:
-        return True
-
-    try:
-        _validate_browser_publication(config)
-    except ManagerError:
-        return False
-    return True
-
-
 def _required(payload: dict[str, Any], field: str) -> str:
     value = payload.get(field)
     if not isinstance(value, str) or not value.strip():
         raise ManagerError(f"{field} is required")
     return value.strip()
-
-
-def _auth_required(payload: dict[str, Any], field: str) -> str:
-    """Return credential text exactly as entered without normalization."""
-    value = payload.get(field)
-    if not isinstance(value, str) or not value:
-        raise ManagerError(f"{field} is required")
-    return value
 
 
 def _publish_browser_manager_config(config: ManagerConfig) -> None:
@@ -1931,7 +1807,7 @@ def _fsync_directory(path: Path) -> None:
 
 
 def _public_onboarding(state: ManagerState) -> dict[str, Any]:
-    """Return registry metadata only; never inspect large archives without authentication."""
+    """Return registry metadata only; never inspect large archives for onboarding."""
     libraries = load_and_validate_registry(state.config.registry_path)["collections"]
     if not libraries:
         return {"demo_available": True, "library": None}
@@ -1961,28 +1837,12 @@ _MANAGER_HTML = """<!doctype html>
 <header>__TANGLEARK_PREVIEW_MARKER__<a class="back-link" href="__TANGLEARK_LIBRARY_URL__">← Back to TangleArk</a>
 <a class="back-link" href="__TANGLEARK_LIBRARY_URL__#help-content">Help &amp; installed catalog</a>
 <p class="eyebrow">TangleArk</p><h1>Settings</h1>
-<p>Manage protected access and TangleArk software updates. Library work stays in the Libraries drawer.</p></header>
+<p>Manage TangleArk software updates. Library work stays in the Libraries drawer.</p></header>
 <main>
-<section class="card" id="settings-auth"><h2>Settings access</h2>
-<p id="auth-status" class="notice">Checking Settings protection…</p>
-<div id="legacy-row" class="auth-field" hidden><label for="access-code">Existing Settings access code</label>
-<input id="access-code" type="password" autocomplete="current-password"></div>
-<div id="password-row" class="auth-field"><label id="password-label" for="settings-password">Settings password</label>
-<input id="settings-password" type="password" autocomplete="current-password"></div>
-<div id="confirm-row" class="auth-field" hidden><label for="settings-confirmation">Confirm password</label>
-<input id="settings-confirmation" type="password" autocomplete="new-password"></div>
-<p id="password-help" class="meta">Use 10-256 characters and enter the same password twice.</p>
-<button id="auth-submit" type="button">Sign in</button></section>
-<section class="card settings-locked" id="software-updates" aria-disabled="true"
-aria-describedby="software-unlock-hint"><div class="section-title"><h2>Software updates</h2>
-<span class="check-control" id="software-check-control" tabindex="0"
-data-locked-message="Create or enter your Settings password to unlock Check now.">
-<button id="software-check" class="secondary" type="button" disabled
-title="Create or enter your Settings password to unlock Check now."
-aria-describedby="software-unlock-hint">Check now</button></span></div>
-<p class="locked-callout" id="software-unlock-hint">🔒 Create or enter your Settings password above to unlock Software Updates and Check now.</p>
-<label class="row"><input id="software-automatic" type="checkbox" checked disabled> Automatic software updates (On by default)</label>
-<p id="software-status" class="notice">Automatic updates are On by default. Create or enter your Settings password above to confirm live status or use Check now.</p>
+<section class="card" id="software-updates"><div class="section-title"><h2>Software updates</h2>
+<button id="software-check" class="secondary" type="button">Check now</button></div>
+<label class="row"><input id="software-automatic" type="checkbox" checked> Automatic software updates (On by default)</label>
+<p id="software-status" class="notice">Loading software update status…</p>
 <button id="software-install" type="button" hidden>Install authenticated update</button>
 <button id="software-rollback" class="secondary" type="button" hidden>Restore authenticated previous release</button>
 <p class="meta">Offline-update bundles in v0.1 require amd64/x86_64. Online installation
@@ -2012,14 +1872,6 @@ padding:7px 12px;border:1px solid var(--accent);border-radius:999px;background:#
 color:var(--accent);font-size:.78rem;font-weight:850;letter-spacing:.08em;text-transform:uppercase}
 .creator-credit{margin:32px 0 8px;color:var(--muted);font-size:.82rem;text-align:center}
 .creator-credit a{color:var(--accent);font-weight:700}
-.auth-field{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin:10px 0}
-.settings-locked{background:#101612;border-color:#536159}.settings-locked>:not(.locked-callout){opacity:.46}
-.locked-callout{padding:10px 12px;border:1px solid #59675f;border-radius:8px;background:#1c2420;
-color:var(--ink);font-weight:700}.check-control{position:relative;display:inline-block}
-.settings-locked .check-control:hover::after,.settings-locked .check-control:focus-visible::after{
-position:absolute;z-index:20;right:0;bottom:calc(100% + 8px);width:max-content;max-width:min(320px,80vw);
-padding:8px 10px;border:1px solid var(--line);border-radius:8px;background:#050806;color:var(--ink);
-content:attr(data-locked-message);font-size:.82rem;font-weight:650;line-height:1.3;opacity:1}
 label{color:var(--muted)}button,input{font:inherit;padding:10px 12px;border-radius:8px}
 button{background:var(--accent);color:#07110b;border:0;font-weight:750;cursor:pointer}
 button.secondary{background:transparent;color:var(--ink);border:1px solid var(--line)}
@@ -2058,30 +1910,12 @@ def _manager_js(config: ManagerConfig) -> str:
 
 
 def _browser_library_url(config: ManagerConfig) -> str:
-    """Return the browser-visible reader URL for local or HTTPS deployments."""
+    """Return the browser-visible trusted app-shell URL."""
     manager_url = config.browser_manager_url
     if manager_url:
         parsed_manager = urlsplit(manager_url)
         if parsed_manager.scheme == "https":
-            parsed_host = urlsplit(f"//{config.archive_host_header}")
-            try:
-                port = parsed_host.port
-            except ValueError as error:
-                raise ManagerError("archive Host header contains an invalid port") from error
-            if (
-                not parsed_host.hostname
-                or parsed_host.username is not None
-                or parsed_host.password is not None
-                or parsed_host.path
-                or parsed_host.query
-                or parsed_host.fragment
-            ):
-                raise ManagerError("archive Host header is invalid")
-            host = parsed_host.hostname
-            authority = f"[{host}]" if ":" in host else host
-            if port is not None:
-                authority += f":{port}"
-            return f"https://{authority}/"
+            return f"{parsed_manager.scheme}://{parsed_manager.netloc}/"
     parsed_archive = urlsplit(config.archive_origin)
     if (
         parsed_archive.scheme not in {"http", "https"}
@@ -2096,63 +1930,41 @@ def _browser_library_url(config: ManagerConfig) -> str:
     return config.archive_origin.rstrip("/") + "/"
 
 
+def _browser_content_url(config: ManagerConfig) -> str:
+    """Return the browser-visible untrusted archive-content origin."""
+    if config.browser_manager_url and urlsplit(config.browser_manager_url).scheme == "https":
+        parsed_host = urlsplit(f"//{config.archive_host_header}")
+        try:
+            port = parsed_host.port
+        except ValueError as error:
+            raise ManagerError("archive Host header contains an invalid port") from error
+        if (
+            not parsed_host.hostname
+            or parsed_host.username is not None
+            or parsed_host.password is not None
+            or parsed_host.path
+            or parsed_host.query
+            or parsed_host.fragment
+        ):
+            raise ManagerError("archive Host header is invalid")
+        host = parsed_host.hostname
+        authority = f"[{host}]" if ":" in host else host
+        if port is not None:
+            authority += f":{port}"
+        return f"https://{authority}/"
+    return config.archive_origin.rstrip("/") + "/"
+
+
 _MANAGER_JS = r"""
 'use strict';
 const byId=(id)=>document.getElementById(id);
-const password=byId('settings-password'),confirmation=byId('settings-confirmation');
-const accessCode=byId('access-code'),authStatus=byId('auth-status'),authSubmit=byId('auth-submit');
 const softwareCheck=byId('software-check'),softwareAutomatic=byId('software-automatic');
 const softwareStatus=byId('software-status'),softwareInstall=byId('software-install');
 const softwareRollback=byId('software-rollback');
-const softwareSection=byId('software-updates'),softwareUnlock=byId('software-unlock-hint');
-const softwareCheckControl=byId('software-check-control');
-let offlineMode=false,authMode='password';
-let sessionCsrf='';
-const headers=()=>({'X-TangleArk-CSRF':sessionCsrf,'Content-Type':'application/json'});
+let offlineMode=false;
+const headers=()=>({'Content-Type':'application/json'});
 async function api(path,options={}){options.headers={...headers(),...(options.headers||{})};const response=await fetch(path,options);
   const body=await response.json();if(!response.ok)throw Error(body.error||response.status);return body}
-function clearAuthFields(){password.value='';confirmation.value='';accessCode.value=''}
-function renderAuth(mode){authMode=mode;clearAuthFields();
-  const setup=mode==='setup',legacy=mode==='legacy',signedIn=mode==='signed-in';
-  byId('password-row').hidden=signedIn;byId('legacy-row').hidden=signedIn||!legacy;
-  byId('confirm-row').hidden=signedIn||!(setup||legacy);authSubmit.hidden=signedIn;
-  byId('password-help').hidden=signedIn||!(setup||legacy);
-  softwareSection.classList.toggle('settings-locked',!signedIn);
-  softwareSection.setAttribute('aria-disabled',String(!signedIn));softwareUnlock.hidden=signedIn;
-  if(signedIn)softwareCheckControl.removeAttribute('tabindex');else softwareCheckControl.tabIndex=0;
-  softwareCheck.disabled=!signedIn;softwareAutomatic.disabled=!signedIn;
-  if(!signedIn){softwareInstall.hidden=true;softwareRollback.hidden=true;
-    softwareUnlock.textContent=setup
-      ?'🔒 Create your Settings password above to unlock Software Updates and Check now.'
-      :'🔒 Enter your Settings password above to unlock Software Updates and Check now.';
-    softwareStatus.textContent=setup
-      ?'Automatic updates are On by default. Create your Settings password above to confirm live status or use Check now.'
-      :'Automatic updates are On by default. Enter your Settings password above to confirm live status or use Check now.'}
-  if(signedIn){authStatus.textContent='Signed in to Settings for this browser session.';return}
-  byId('password-label').textContent=setup||legacy?'Create Settings password':'Settings password';
-  password.autocomplete=setup||legacy?'new-password':'current-password';
-  authSubmit.textContent=setup?'Create password':legacy?'Replace access code with password':'Sign in';
-  authStatus.textContent=setup
-    ?'Create your Settings password. This is the only credential you will use here; reading your library never needs it.'
-    :legacy?'Enter your existing Settings access code, then create a password. No credential is exposed or sent to the archive site.'
-    :'Enter your Settings password to make protected changes.'}
-async function fetchAuthState(){const response=await fetch('/api/auth/state');const body=await response.json();
-  if(!response.ok)throw Error(body.error||response.status);return body}
-async function initializeAuth(){try{const state=await fetchAuthState();sessionCsrf=state.csrf||'';
-  renderAuth(state.authenticated?'signed-in':state.mode)}
-  catch(error){authStatus.textContent=error.message;authSubmit.disabled=true}}
-authSubmit.addEventListener('click',async()=>{authSubmit.disabled=true;try{let result;
-  const liveState=await fetchAuthState(),liveMode=liveState.authenticated?'signed-in':liveState.mode;
-  if(liveMode!==authMode){renderAuth(liveMode);
-    authStatus.textContent='Settings protection changed while this page was open. The form is refreshed; please enter your password again.';return}
-  if(authMode==='password')result=await fetch('/api/auth/login',{method:'POST',headers:{'Content-Type':'application/json'},
-    body:JSON.stringify({password:password.value})});
-  else{const payload={password:password.value,confirmation:confirmation.value};
-    if(authMode==='legacy')payload.access_code=accessCode.value;
-    result=await fetch('/api/auth/setup',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)})}
-  const body=await result.json();if(!result.ok)throw Error(body.error||result.status);
-  sessionCsrf=body.csrf;renderAuth('signed-in');await refresh()}
-  catch(error){await initializeAuth();authStatus.textContent=error.message}finally{authSubmit.disabled=false}});
 function renderSoftware(status){const update=status.software_update;softwareAutomatic.checked=update.automatic;
   softwareAutomatic.disabled=false;softwareCheck.disabled=update.offline;
   softwareStatus.textContent=`State: ${update.state}. ${update.message} `+
@@ -2183,6 +1995,6 @@ softwareRollback.addEventListener('click',async()=>{softwareRollback.disabled=tr
   softwareStatus.textContent='Authenticating and restoring the previous release…';
   try{await api('/api/software-updates/rollback',{method:'POST',body:'{}'});await refresh()}
   catch(error){softwareStatus.textContent=error.message}finally{softwareRollback.disabled=false}});
-initializeAuth();
-window.setInterval(()=>{if(sessionCsrf)refresh()},2000);
+refresh();
+window.setInterval(refresh,2000);
 """

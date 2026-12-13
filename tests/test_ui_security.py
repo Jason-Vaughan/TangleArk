@@ -1008,13 +1008,19 @@ def test_download_runs_directly_without_settings_credentials() -> None:
             path = urlsplit(self.path).path
             length = int(self.headers.get("Content-Length", "0"))
             body = self.rfile.read(length)
+            origin = self.headers.get("Origin")
+            trusted_origin = f"http://127.0.0.1:{self.server.server_port}"
             requests.append(
                 {
                     "path": path,
-                    "origin": self.headers.get("Origin"),
+                    "origin": origin,
+                    "accepted": origin == trusted_origin,
                     "body": body,
                 }
             )
+            if origin != trusted_origin:
+                self._json({"error": "origin rejected"}, status=403)
+                return
             if path == "/settings/api/libraries/install":
                 self._json({"operation": protected_status["operation"]}, status=202)
             else:
@@ -1023,28 +1029,79 @@ def test_download_runs_directly_without_settings_credentials() -> None:
         def log_message(self, _format: str, *_args: object) -> None:
             return
 
-    with _server(CrossTabHandler) as server, tempfile.TemporaryDirectory() as profile:
-        completed = subprocess.run(
-            [
-                _chrome() or "",
-                "--headless=new",
-                "--disable-background-networking",
-                "--disable-component-update",
-                "--disable-default-apps",
-                "--disable-extensions",
-                "--disable-popup-blocking",
-                "--disable-sync",
-                "--no-first-run",
-                f"--user-data-dir={profile}",
-                "--virtual-time-budget=4000",
-                "--dump-dom",
-                f"http://127.0.0.1:{server.server_port}/",
-            ],
-            check=True,
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
+    with _server(CrossTabHandler) as server:
+        trusted_origin = f"http://127.0.0.1:{server.server_port}"
+        with tempfile.TemporaryDirectory() as profile:
+            completed = subprocess.run(
+                [
+                    _chrome() or "",
+                    "--headless=new",
+                    "--disable-background-networking",
+                    "--disable-component-update",
+                    "--disable-default-apps",
+                    "--disable-extensions",
+                    "--disable-popup-blocking",
+                    "--disable-sync",
+                    "--no-first-run",
+                    f"--user-data-dir={profile}",
+                    "--virtual-time-budget=4000",
+                    "--dump-dom",
+                    f"{trusted_origin}/",
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+
+        hostile_page = f"""<!doctype html><body><script>
+          fetch('{trusted_origin}/settings/api/libraries/install', {{
+            method: 'POST',
+            headers: {{'Content-Type': 'text/plain'}},
+            body: '{{}}'
+          }}).then(
+            () => document.body.dataset.hostileSettled = 'response',
+            () => document.body.dataset.hostileSettled = 'rejected'
+          );
+        </script></body>""".encode()
+
+        class HostileContentHandler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                _send(
+                    self,
+                    hostile_page,
+                    "text/html; charset=utf-8",
+                    "default-src 'none'; script-src 'self' 'unsafe-inline'; connect-src *",
+                )
+
+            def log_message(self, _format: str, *_args: object) -> None:
+                return
+
+        with (
+            _server(HostileContentHandler) as content_server,
+            tempfile.TemporaryDirectory() as profile,
+        ):
+            content_origin = f"http://127.0.0.1:{content_server.server_port}"
+            hostile = subprocess.run(
+                [
+                    _chrome() or "",
+                    "--headless=new",
+                    "--disable-background-networking",
+                    "--disable-component-update",
+                    "--disable-default-apps",
+                    "--disable-extensions",
+                    "--disable-sync",
+                    "--no-first-run",
+                    f"--user-data-dir={profile}",
+                    "--virtual-time-budget=2000",
+                    "--dump-dom",
+                    f"{content_origin}/",
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
 
     assert 'data-direct-credential-ui="false"' in completed.stdout
     assert 'data-direct-protected="true"' in completed.stdout
@@ -1058,9 +1115,18 @@ def test_download_runs_directly_without_settings_credentials() -> None:
     )
     assert protected_index < install_index
     install = next(
-        request for request in requests if request["path"] == "/settings/api/libraries/install"
+        request
+        for request in requests
+        if request["path"] == "/settings/api/libraries/install" and request["accepted"] is True
     )
-    assert install["origin"] == f"http://127.0.0.1:{server.server_port}"
+    assert install["origin"] == trusted_origin
+    rejected = next(
+        request
+        for request in requests
+        if request["path"] == "/settings/api/libraries/install" and request["accepted"] is False
+    )
+    assert rejected["origin"] == content_origin
+    assert 'data-hostile-settled="rejected"' in hostile.stdout
     assert not any("/auth/" in str(request["path"]) for request in requests)
 
 

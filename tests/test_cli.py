@@ -127,8 +127,9 @@ def test_upgrade_cli_requires_authentication_inputs(tmp_path: Path) -> None:
         main(["upgrade", "v0.2.0", "--project-root", str(tmp_path)])
 
 
-def test_setup_cli_forwards_dangerous_bind_opt_in(tmp_path: Path, monkeypatch) -> None:
+def test_setup_cli_forwards_dangerous_bind_opt_in(tmp_path: Path, monkeypatch, caplog) -> None:
     observed: dict[str, object] = {}
+    caplog.set_level("INFO")
 
     def fake_preflight(*_args, **kwargs):
         observed.update(kwargs)
@@ -153,3 +154,5 @@ def test_setup_cli_forwards_dangerous_bind_opt_in(tmp_path: Path, monkeypatch) -
     )
     assert observed["bind_address"] == "0.0.0.0"
     assert observed["dangerous_bind_override"] is True
+    assert "settings: http://localhost:8080/settings/" in caplog.text
+    assert "127.0.0.1:8081" not in caplog.text

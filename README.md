@@ -67,8 +67,9 @@ and the exact `zim-tools 3.8.0` validator; generates a mode-0600 `deploy/.env`; 
 offline fixture on an empty host; pulls the digest-pinned images; waits for the stack to become
 healthy; and installs and health checks a hardened `tangleark-manager.service` user unit. It is
 idempotent and preserves installation preferences. The browser is then at
-`http://localhost:8080/` and the manager is available only on
-`http://127.0.0.1:8081/`. If `zimcheck` is outside `PATH`, pass its absolute path with
+`http://localhost:8080/`, with credential-free Settings and library controls at
+`http://localhost:8080/settings/`. The manager has no TCP listener; Caddy reaches it through a
+local Unix socket. If `zimcheck` is outside `PATH`, pass its absolute path with
 `--zimcheck`.
 
 To install a full library, use the manager described below or the archive command. Full English
@@ -287,20 +288,21 @@ deployment and does not contact Wikipedia or any other internet service from the
 
 ### Library manager and v1 network boundary
 
-Management runs as a durable user service on a separate loopback origin because archive HTML is
-untrusted. Turnkey setup enables it automatically. Inspect or restart it with:
+Management runs as a durable user service behind the trusted app origin because archive HTML is
+confined to the separate content origin. Turnkey setup enables it automatically. Inspect or restart
+it with:
 
 ```bash
 systemctl --user status tangleark-manager.service
 systemctl --user restart tangleark-manager.service
 ```
 
-Open `http://127.0.0.1:8081/`. Settings and library controls are immediately usable without a
+Open `http://localhost:8080/settings/`. Settings and library controls are immediately usable without a
 username, password, access code, browser session, or unlock step.
 The manager lists offered and installed snapshots, invokes the existing verified acquisition path,
 can take a snapshot offline, roll back to an older installed snapshot, and moves removals to
 recoverable local trash. Mutations still require the exact matching manager origin, and the
-manager refuses non-loopback binding. The default unit grants writes only to the configured
+manager exposes no TCP listener. The default unit grants writes only to the configured
 archive, staging, and status directories, runs as the
 unprivileged user with `NoNewPrivileges`, prevents creation of new
 set-ID files, and restarts after recoverable failures. It omits systemd capability directives
@@ -341,8 +343,8 @@ and rollback gates remain unchanged.
 
 V1 does not start, configure, or expose a public tunnel. Archive serving remains loopback by default;
 setup accepts an explicit concrete LAN bind through its bind validation, while wildcard binds also
-require the dangerous override. The manager remains on its separate loopback listener
-in either case. Optional remote sharing outside the v1 core is deferred to
+require the dangerous override. The manager remains reachable only through the app-origin Caddy
+route and its local Unix socket in either case. Optional remote sharing outside the v1 core is deferred to
 the [post-v1 roadmap](docs/roadmap.md#6-roadmap).
 
 ### Backup and resilience

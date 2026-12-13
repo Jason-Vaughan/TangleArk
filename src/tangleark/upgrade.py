@@ -26,6 +26,7 @@ from urllib.request import Request, urlopen
 
 import yaml
 
+from tangleark.manager import ManagerError, validate_browser_manager_route
 from tangleark.setup import (
     _HOSTNAME,
     SetupError,
@@ -1465,7 +1466,6 @@ def _health_check_release(
 ) -> None:
     """Require exact manager identity and unchanged local Wikipedia search health."""
     env = _read_env(env_path or root / "deploy" / ".env")
-    manager_origin = env.get("TANGLEARK_MANAGER_ORIGIN", "http://127.0.0.1:8081").rstrip("/")
     try:
         archive_port = int(env.get("TANGLEARK_PORT", "8080"))
     except ValueError as error:
@@ -1473,10 +1473,21 @@ def _health_check_release(
     archive_host = env.get("TANGLEARK_HOSTNAME", "localhost")
     if not _HOSTNAME.fullmatch(archive_host):
         raise UpgradeError("deploy/.env contains an invalid TANGLEARK_HOSTNAME")
+    manager_origin = env.get("TANGLEARK_MANAGER_ORIGIN", f"http://{archive_host}:{archive_port}")
+    manager_url = env.get(
+        "TANGLEARK_BROWSER_MANAGER_URL", f"http://{archive_host}:{archive_port}/settings/"
+    )
+    try:
+        validated_manager_url, _route_prefix = validate_browser_manager_route(
+            manager_url, manager_origin
+        )
+    except ManagerError as error:
+        raise UpgradeError(f"deploy/.env contains an invalid manager route: {error}") from error
+    manager_status_url = f"{validated_manager_url.rstrip('/')}/api/status"
     last_error = "manager did not become healthy"
     for _attempt in range(30):
         try:
-            request = Request(f"{manager_origin}/api/status")
+            request = Request(manager_status_url)
             with urlopen(request, timeout=2) as response:
                 status = json.loads(response.read(256 * 1024))
             release = status.get("release", {})

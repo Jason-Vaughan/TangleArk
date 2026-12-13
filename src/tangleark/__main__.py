@@ -381,9 +381,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             if args.execute:
                 start(plan)
             LOGGER.info(
-                "Setup %s for %s; browser: http://%s:%d/; manager: http://127.0.0.1:8081/ (%s)",
+                "Setup %s for %s; browser: http://%s:%d/; settings: http://%s:%d/settings/ (%s)",
                 "started" if args.execute else "validated",
                 plan.architecture,
+                args.hostname,
+                args.port,
                 args.hostname,
                 args.port,
                 env_path,

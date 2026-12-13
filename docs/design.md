@@ -56,15 +56,15 @@ retriever, preserve source/version/path citations, and report insufficient evide
 inventing an answer.
 
 V1 has no built-in public sharing or tunnel runtime. Archive serving is loopback by default and may
-use an explicitly approved LAN bind through setup's validation gates; the manager
-stays on its separate loopback origin. Optional remote sharing outside the v1 core is deferred to
+use an explicitly approved LAN bind through setup's validation gates; the manager stays behind the
+trusted app-origin `/settings/` route and is reached by Caddy over a local Unix socket. Optional remote sharing outside the v1 core is deferred to
 the [post-v1 roadmap](roadmap.md#6-roadmap).
 
 ## Current delivery direction
 
 The v0.1.0 release packages three linked improvements:
 
-1. Clean Linux setup from a tagged source release, including preflight, generated secrets, the
+1. Clean Linux setup from a tagged source release, including preflight, generated configuration, the
    offline fixture, digest-pinned image pulls, and a healthy local browser.
 2. A separate local library manager for catalog and safe snapshot lifecycle operations.
 3. Loopback-by-default archive serving with explicitly gated LAN binding and no public ingress.

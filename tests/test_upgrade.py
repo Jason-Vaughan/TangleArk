@@ -29,7 +29,10 @@ def test_release_health_probe_uses_validated_archive_host_for_search(
     root = tmp_path / "release"
     (root / "deploy").mkdir(parents=True)
     (root / "deploy/.env").write_text(
-        "TANGLEARK_HOSTNAME=localhost\nTANGLEARK_PORT=8080\n",
+        "TANGLEARK_HOSTNAME=localhost\n"
+        "TANGLEARK_PORT=8080\n"
+        "TANGLEARK_MANAGER_ORIGIN=http://localhost:8080\n"
+        "TANGLEARK_BROWSER_MANAGER_URL=http://localhost:8080/settings/\n",
         encoding="utf-8",
     )
     observed: list[tuple[str, str | None]] = []
@@ -64,6 +67,7 @@ def test_release_health_probe_uses_validated_archive_host_for_search(
 
     upgrade_impl._health_check_release(root, "v0.1.2", "4" * 40)
 
+    assert observed[0] == ("http://localhost:8080/settings/api/status", None)
     assert observed[-1] == (
         "http://127.0.0.1:8080/search?pattern=Wikipedia",
         "localhost",

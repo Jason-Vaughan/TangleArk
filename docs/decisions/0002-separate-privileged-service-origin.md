@@ -23,8 +23,8 @@ expose no service today.
 ## Decision
 
 Keep Kiwix/ZIM article content on its own hostile-content origin. The trusted TangleArk shell,
-Libraries drawer, Settings, and manager API use the trusted app origin, with the manager on a
-separate loopback listener behind it. Do not attach privileged handlers or mutation CORS access to
+Libraries drawer, Settings, and manager API use the trusted app origin, with Caddy reaching the
+manager through a local Unix socket and no manager TCP listener. Do not attach privileged handlers or mutation CORS access to
 the content origin. Reserved paths there remain explicitly unavailable or redirect only to safe,
 non-mutating app routes.
 

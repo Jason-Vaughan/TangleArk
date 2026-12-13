@@ -687,7 +687,14 @@ def _send(handler: BaseHTTPRequestHandler, body: bytes, content_type: str, csp: 
 )
 @pytest.mark.parametrize(
     "scenario",
-    ["valid_private_extras", "manager_unavailable", "unmatched_actionable", "duplicate_identity"],
+    [
+        "valid_private_extras",
+        "legitimate_snapshot_alias",
+        "manager_unavailable",
+        "unmatched_actionable",
+        "duplicate_identity",
+        "unrelated_snapshot_identity",
+    ],
 )
 def test_fresh_page_waits_for_live_library_capability_before_update_check(
     scenario: str,
@@ -835,6 +842,24 @@ def test_fresh_page_waits_for_live_library_capability_before_update_check(
         protected_libraries[-1].update(enabled=True, install_status="cleared")
     elif scenario == "duplicate_identity":
         protected_libraries[-1]["identity"] = "based-cooking_en_all"
+    elif scenario in {"legitimate_snapshot_alias", "unrelated_snapshot_identity"}:
+        protected_libraries[0].update(
+            installed=[
+                {
+                    "collection_id": (
+                        "based.cooking_en_all"
+                        if scenario == "legitimate_snapshot_alias"
+                        else "unrelated_collection"
+                    ),
+                    "version": "2026-11",
+                    "size_bytes": 23_023_253,
+                    "active": True,
+                    "removable": False,
+                    "remove_block_reason": "active snapshot",
+                }
+            ],
+            active_version="2026-11",
+        )
     protected_catalog = {"libraries": protected_libraries}
     probe = """<script>
       const updateButton = document.querySelector("#library-check-updates");
@@ -944,7 +969,7 @@ def test_fresh_page_waits_for_live_library_capability_before_update_check(
     assert 'data-initial-update-disabled="true"' in completed.stdout
     assert 'data-loading-update-disabled="true"' in completed.stdout
     update_path = "POST /settings/api/libraries/check-updates"
-    if scenario == "valid_private_extras":
+    if scenario in {"valid_private_extras", "legitimate_snapshot_alias"}:
         assert 'data-live-update-enabled="true"' in completed.stdout
         assert 'data-credential-ui="false"' in completed.stdout
         assert (
@@ -960,6 +985,7 @@ def test_fresh_page_waits_for_live_library_capability_before_update_check(
         assert "data-live-update-enabled=" not in completed.stdout
         assert 'data-final-update-disabled="true"' in completed.stdout
         assert update_path not in requests
+        assert not any(request.startswith("POST ") for request in requests)
         assert requests.count("GET /settings/api/status") == 1
         assert requests.count("GET /settings/api/libraries") == 1
 

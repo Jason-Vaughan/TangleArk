@@ -1951,10 +1951,13 @@
               || library.install_status !== "review_pending"
             ) return null;
             const snapshots = [];
+            const allowedSnapshotIdentities = new Set([idKey, identityKey]);
             for (const snapshot of library.installed) {
+              const snapshotIdentity = normalizedLibraryIdentity(snapshot?.collection_id);
               if (
                 !snapshot || typeof snapshot !== "object"
                 || !boundedText(snapshot.collection_id, 160)
+                || !snapshotIdentity || !allowedSnapshotIdentities.has(snapshotIdentity)
                 || !boundedText(snapshot.version, 80)
                 || !Number.isSafeInteger(snapshot.size_bytes) || snapshot.size_bytes < 1
                 || typeof snapshot.active !== "boolean"

@@ -1885,12 +1885,71 @@
           return libraries.some((installed) => installed.bookId.toLowerCase().startsWith(prefix));
         }
 
+        function normalizedLibraryIdentity(value) {
+          const identity = boundedText(value, 160);
+          if (!identity) return null;
+          return identity.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "") || null;
+        }
+
         function protectedCatalog(value) {
-          if (!value || typeof value !== "object" || !Array.isArray(value.libraries)) return null;
+          if (
+            !value || typeof value !== "object" || !Array.isArray(value.libraries)
+            || value.libraries.length > maxCatalogEntries
+            || !publicLibraryProjection
+          ) return null;
+          const reviewedById = new Map();
+          const reviewedIdentityOwners = new Map();
+          for (const reviewed of publicLibraryProjection.libraries) {
+            if (reviewedById.has(reviewed.id)) return null;
+            reviewedById.set(reviewed.id, reviewed);
+            const keys = new Set([
+              normalizedLibraryIdentity(reviewed.id),
+              normalizedLibraryIdentity(reviewed.identity)
+            ]);
+            if (keys.has(null)) return null;
+            for (const key of keys) {
+              const owner = reviewedIdentityOwners.get(key);
+              if (owner && owner !== reviewed.id) return null;
+              reviewedIdentityOwners.set(key, reviewed.id);
+            }
+          }
           const result = new Map();
+          const privateIds = new Set();
+          const privateIdentityOwners = new Map();
           for (const library of value.libraries) {
-            const reviewed = publicLibraryProjection?.libraries.find((item) => item.id === library?.id);
-            if (!reviewed || !Array.isArray(library.installed) || typeof library.update_available !== "boolean") return null;
+            if (!library || typeof library !== "object" || Array.isArray(library)) return null;
+            const id = boundedText(library.id, 120);
+            const identity = boundedText(library.identity, 160);
+            const idKey = normalizedLibraryIdentity(id);
+            const identityKey = normalizedLibraryIdentity(identity);
+            if (
+              !id || !identity || !idKey || !identityKey || privateIds.has(id)
+              || typeof library.enabled !== "boolean"
+              || !boundedText(library.install_status, 80)
+              || !Array.isArray(library.installed)
+              || typeof library.update_available !== "boolean"
+            ) return null;
+            privateIds.add(id);
+            for (const key of new Set([idKey, identityKey])) {
+              const privateOwner = privateIdentityOwners.get(key);
+              const reviewedOwner = reviewedIdentityOwners.get(key);
+              if (
+                (privateOwner && privateOwner !== id)
+                || (reviewedOwner && reviewedOwner !== id)
+              ) return null;
+              privateIdentityOwners.set(key, id);
+            }
+            const reviewed = reviewedById.get(id);
+            if (reviewed) {
+              if (
+                identity !== reviewed.identity
+                || library.enabled !== true
+                || library.install_status !== "cleared"
+              ) return null;
+            } else if (
+              library.enabled !== false
+              || library.install_status !== "review_pending"
+            ) return null;
             const snapshots = [];
             for (const snapshot of library.installed) {
               if (
@@ -1912,13 +1971,14 @@
               });
             }
             if (!(library.active_version === null || boundedText(library.active_version, 80))) return null;
+            if (!reviewed) continue;
             result.set(reviewed.id, {
               installed: snapshots,
               active_version: library.active_version,
               update_available: library.update_available
             });
           }
-          return result;
+          return result.size === reviewedById.size ? result : null;
         }
 
         function protectedStatus(value) {

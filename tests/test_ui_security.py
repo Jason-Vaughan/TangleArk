@@ -685,11 +685,14 @@ def _send(handler: BaseHTTPRequestHandler, body: bytes, content_type: str, csp: 
     _chrome() is None,
     reason="Chrome/Chromium unavailable for fresh-load library capability proof",
 )
-@pytest.mark.parametrize("manager_available", [True, False])
+@pytest.mark.parametrize(
+    "scenario",
+    ["valid_private_extras", "manager_unavailable", "unmatched_actionable", "duplicate_identity"],
+)
 def test_fresh_page_waits_for_live_library_capability_before_update_check(
-    manager_available: bool,
+    scenario: str,
 ) -> None:
-    """Enable update checks from live status only, while manager failures stay closed."""
+    """Join real public/private catalogs without exposing private-only actions."""
     requests: list[str] = []
     projection = {
         "schema": 1,
@@ -715,7 +718,31 @@ def test_fresh_page_waits_for_live_library_capability_before_update_check(
                 "update_frequency": "irregular",
                 "license": "Unlicense",
                 "attribution": "Based Cooking contributors",
-            }
+            },
+            {
+                "id": "wikipedia_en_all_maxi",
+                "identity": "wikipedia_en_all_maxi",
+                "version": "2026-08",
+                "name": "English Wikipedia",
+                "description": "General reference with images.",
+                "size_bytes": 127_418_087_648,
+                "category": {"id": "knowledge", "name": "Knowledge"},
+                "update_frequency": "monthly",
+                "license": "CC BY-SA 4.0",
+                "attribution": "Wikipedia contributors",
+            },
+            {
+                "id": "emergency_preparedness_uk",
+                "identity": "beready.campaign.gov.uk_en_all",
+                "version": "2026-08",
+                "name": "Emergency Preparedness UK",
+                "description": "Official preparedness guidance.",
+                "size_bytes": 62_914_560,
+                "category": {"id": "preparedness", "name": "Preparedness"},
+                "update_frequency": "irregular",
+                "license": "Open Government Licence v3.0",
+                "attribution": "UK Government",
+            },
         ],
     }
     status = {
@@ -761,16 +788,54 @@ def test_fresh_page_waits_for_live_library_capability_before_update_check(
             "budget_bytes": 700_000_000_000,
         },
     }
-    protected_catalog = {
-        "libraries": [
+    protected_libraries = [
+        {
+            "id": library["id"],
+            "identity": library["identity"],
+            "enabled": True,
+            "install_status": "cleared",
+            "installed": [],
+            "active_version": None,
+            "update_available": False,
+        }
+        for library in projection["libraries"]
+    ]
+    protected_libraries.extend(
+        [
             {
-                "id": "practical_cooking",
+                "id": "field_first_aid_military_medicine",
+                "identity": "irp.fas.org_en_military-medicine",
+                "enabled": False,
+                "install_status": "review_pending",
                 "installed": [],
                 "active_version": None,
                 "update_available": False,
-            }
+            },
+            {
+                "id": "off_grid_living",
+                "identity": "100r.co_en_all",
+                "enabled": False,
+                "install_status": "review_pending",
+                "installed": [],
+                "active_version": None,
+                "update_available": False,
+            },
+            {
+                "id": "sustainable_living_appropriate_technology",
+                "identity": "cd3wdproject.org_en_all",
+                "enabled": False,
+                "install_status": "review_pending",
+                "installed": [],
+                "active_version": None,
+                "update_available": False,
+            },
         ]
-    }
+    )
+    if scenario == "unmatched_actionable":
+        protected_libraries[-1].update(enabled=True, install_status="cleared")
+    elif scenario == "duplicate_identity":
+        protected_libraries[-1]["identity"] = "based-cooking_en_all"
+    protected_catalog = {"libraries": protected_libraries}
     probe = """<script>
       const updateButton = document.querySelector("#library-check-updates");
       document.body.dataset.initialUpdateDisabled = String(updateButton.disabled);
@@ -783,6 +848,9 @@ def test_fresh_page_waits_for_live_library_capability_before_update_check(
         document.body.dataset.credentialUi = String(Boolean(
           document.querySelector('#library-auth, input[type="password"]')
         ));
+        document.body.dataset.renderedLibraryIds = Array.from(
+          document.querySelectorAll(".library-card")
+        ).map((card) => card.dataset.libraryId).sort().join(",");
         updateButton.click();
       }, 25);
       setTimeout(() => {
@@ -821,10 +889,10 @@ def test_fresh_page_waits_for_live_library_capability_before_update_check(
                 self._json(projection)
             elif path == "/settings/api/status":
                 threading.Event().wait(0.25)
-                if manager_available:
-                    self._json(status)
-                else:
+                if scenario == "manager_unavailable":
                     self._json({"error": "manager unavailable"}, status_code=503)
+                else:
+                    self._json(status)
             elif path == "/settings/api/libraries":
                 self._json(protected_catalog)
             elif path == "/catalog/v2/entries":
@@ -876,9 +944,13 @@ def test_fresh_page_waits_for_live_library_capability_before_update_check(
     assert 'data-initial-update-disabled="true"' in completed.stdout
     assert 'data-loading-update-disabled="true"' in completed.stdout
     update_path = "POST /settings/api/libraries/check-updates"
-    if manager_available:
+    if scenario == "valid_private_extras":
         assert 'data-live-update-enabled="true"' in completed.stdout
         assert 'data-credential-ui="false"' in completed.stdout
+        assert (
+            'data-rendered-library-ids="emergency_preparedness_uk,'
+            'practical_cooking,wikipedia_en_all_maxi"' in completed.stdout
+        )
         assert 'data-update-status="Library content is up to date."' in completed.stdout
         assert requests.count(update_path) == 1
         update_index = requests.index(update_path)
@@ -1204,6 +1276,9 @@ def test_download_runs_directly_without_settings_credentials() -> None:
                         "libraries": [
                             {
                                 "id": "practical_cooking",
+                                "identity": "based.cooking_en_all",
+                                "enabled": True,
+                                "install_status": "cleared",
                                 "installed": [],
                                 "active_version": None,
                                 "update_available": False,
@@ -1410,12 +1485,18 @@ def test_unified_libraries_drawer_runs_direct_actions_and_gates_capabilities() -
         "libraries": [
             {
                 "id": "practical_cooking",
+                "identity": "based.cooking_en_all",
+                "enabled": True,
+                "install_status": "cleared",
                 "installed": [],
                 "active_version": None,
                 "update_available": False,
             },
             {
                 "id": "wikipedia_en_all_maxi",
+                "identity": "wikipedia_en_all_maxi",
+                "enabled": True,
+                "install_status": "cleared",
                 "installed": [
                     {
                         "collection_id": "wikipedia_en_all_maxi",
@@ -1911,6 +1992,9 @@ def test_local_import_cancel_binds_receipt_and_polls_authoritative_terminal_stat
                         "libraries": [
                             {
                                 "id": "practical_cooking",
+                                "identity": "based.cooking_en_all",
+                                "enabled": True,
+                                "install_status": "cleared",
                                 "installed": [],
                                 "active_version": None,
                                 "update_available": False,

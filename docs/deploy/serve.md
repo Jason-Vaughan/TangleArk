@@ -167,10 +167,12 @@ To regenerate the fixture, supply the pinned `zimwriterfs` 3.8.0 executable:
 Regeneration is a maintainer operation. Review and validate the resulting binary with the same
 version of `zimcheck` before committing it.
 
-## Future service origins
+## Privileged service origins
 
 Archive pages are untrusted content. `/api` and `/admin` are placeholders returning `503`, not
-future same-origin service endpoints. Before either service becomes active, it must use a separate
-origin and listener so JavaScript in a ZIM cannot make authenticated same-origin requests to it.
+future same-origin service endpoints. Settings already uses a separate loopback listener; any
+remote publication must use a dedicated HTTPS origin distinct from the reader/archive origin so
+JavaScript in a ZIM cannot make exact-origin mutation requests to it. Any future privileged service
+must preserve that origin split.
 The accepted decision and migration constraint are recorded in
 [`ADR 0002`](../decisions/0002-separate-privileged-service-origin.md).

@@ -37,9 +37,11 @@ identifies the library while the compact status reports only readiness and snaps
 
 Archive pages are active, untrusted content. They remain on the read-only browser origin and have
 no same-origin access to management. The operator manager binds loopback on a different port.
-Settings and library controls are immediately usable without credentials or browser sessions;
-mutations still require the exact manager origin. Release signature verification, archive
-checksums, full zimcheck validation, staging, and rollback gates remain independent and mandatory.
+Any remote Settings publication uses a dedicated HTTPS origin distinct from the reader/archive
+origin. Settings and library controls are immediately usable without credentials or browser
+sessions; mutations still require the exact manager origin. Release signature verification,
+archive checksums, full zimcheck validation, staging, and rollback gates remain independent and
+mandatory.
 
 The manager presents offered collections, installed immutable snapshots, storage/licence facts,
 and update state. Install/update always delegates to the same resumable checksum, full-zimcheck,

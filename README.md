@@ -319,14 +319,15 @@ or sudo access merely for convenience. Operator-run setup and tagged upgrades ha
 `TANGLEARK_COMPOSE_COMMAND`/`--compose-command` prefix when a host requires it; those broader
 deployment commands require their own explicit privilege policy.
 
-The archive browser does not guess a manager address. Remote readiness requires one external
-remote HTTPS origin with the reader at `/` and Settings at `/settings/`.
-`TANGLEARK_BROWSER_MANAGER_URL` must name that exact credential-free `/settings/` URL, and
-`TANGLEARK_MANAGER_ORIGIN` must name its origin for Host/Origin/CSRF checks. A localhost URL is never
-published to remote clients. Missing, mismatched, or invalid remote values fail setup readiness
-clearly. Publishing the URL does not expose any Settings credential and does not create an ingress
-route; the retained path proxy remains a separately approved deployment concern. Local loopback
-HTTP administration remains available at its exact root or `/settings/` path.
+The archive browser does not guess a manager address. Remote readiness requires a dedicated
+external HTTPS origin for Settings that is distinct from the reader/archive origin.
+`TANGLEARK_BROWSER_MANAGER_URL` must name the credential-free `/settings/` route on that dedicated
+origin, and `TANGLEARK_MANAGER_ORIGIN` must name the same dedicated origin for Host/Origin/CSRF
+checks. A localhost URL or a Settings route below the reader/archive origin is never published to
+remote clients. Missing, same-origin, mismatched, or invalid values fail setup readiness clearly.
+Publishing the URL does not expose any Settings credential and does not create an ingress route;
+the dedicated-origin proxy remains a separately approved deployment concern. Local loopback HTTP
+administration remains available at its exact root or `/settings/` path on the manager port.
 
 The current product registry offers the English Wikipedia pack only. **Check for updates** makes a
 bounded server-side request to Kiwix's public OPDS catalog, matches the exact reviewed archive

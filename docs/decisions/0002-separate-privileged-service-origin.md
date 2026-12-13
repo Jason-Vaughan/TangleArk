@@ -28,8 +28,9 @@ handlers to the archive origin. The current reserved paths may remain explicit u
 or redirect users to the separate origin, but they must not proxy privileged application traffic.
 
 Host firewall rules must expose only the listeners intended for the selected operating mode.
-Strict Host validation, same-origin CSRF enforcement, and restrictive CORS remain required on the
-privileged origin. Settings itself has no user credential, login, session, or unlock flow; the
+Strict Host validation, exact-origin CSRF enforcement, and restrictive CORS remain required on the
+privileged origin. Remote Settings must use a dedicated HTTPS origin distinct from the
+reader/archive origin. Settings itself has no user credential, login, session, or unlock flow; the
 origin split and explicit publication gates are its access boundary.
 
 ## Consequences

@@ -1536,7 +1536,7 @@
             || /^127(?:\.\d{1,3}){3}$/.test(url.hostname);
           const externalSettings = url.protocol === "https:"
             && !loopback
-            && url.origin === location.origin
+            && url.origin !== location.origin
             && url.pathname === "/settings/";
           const localSettings = url.protocol === "http:"
             && loopback

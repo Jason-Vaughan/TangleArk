@@ -138,8 +138,8 @@ def test_settings_credits_visual_works_with_a_safe_external_link() -> None:
 def test_settings_links_back_to_the_public_https_library(tmp_path: Path) -> None:
     config = _manager_config(
         tmp_path,
-        manager_origin="https://ark.example.test:8443",
-        browser_manager_url="https://ark.example.test:8443/settings/",
+        manager_origin="https://settings.ark.example.test:8443",
+        browser_manager_url="https://settings.ark.example.test:8443/settings/",
         archive_origin="http://127.0.0.1:8080",
         archive_host_header="ark.example.test:8443",
     )
@@ -186,7 +186,7 @@ def test_browser_manager_config_requires_an_explicit_matching_secure_origin(tmp_
         tmp_path,
         manager_origin="https://manager.example.com:443",
         browser_manager_url="https://manager.example.com/settings/",
-        archive_host_header="manager.example.com",
+        archive_host_header="archive.example.com",
         release_tag="v0.1.2",
     )
 
@@ -204,13 +204,31 @@ def test_browser_manager_config_requires_an_explicit_matching_secure_origin(tmp_
     assert "csrf" not in serialized.lower()
 
 
-def test_browser_manager_config_rejects_a_different_reader_effective_port(
+def test_browser_manager_config_allows_a_distinct_reader_effective_port(
     tmp_path: Path,
 ) -> None:
     config = _manager_config(
         tmp_path,
         manager_origin="https://manager.example.com:8443",
         browser_manager_url="https://manager.example.com:8443/settings/",
+        archive_host_header="manager.example.com",
+    )
+
+    _publish_browser_manager_config(config)
+
+    assert json.loads(config.status_path.with_name("manager.json").read_text()) == {
+        "schema": 3,
+        "available": True,
+        "settings_url": "https://manager.example.com:8443/settings/",
+        "release_version": None,
+    }
+
+
+def test_browser_manager_config_rejects_reader_same_origin_publication(tmp_path: Path) -> None:
+    config = _manager_config(
+        tmp_path,
+        manager_origin="https://manager.example.com",
+        browser_manager_url="https://manager.example.com/settings/",
         archive_host_header="manager.example.com",
     )
 
@@ -481,8 +499,8 @@ def test_public_library_projection_is_reviewed_bounded_and_contains_no_private_s
     config = _manager_config(
         tmp_path,
         registry_path=_tiny_registry(tmp_path, payload),
-        manager_origin="https://ark.example.test",
-        browser_manager_url="https://ark.example.test/settings/",
+        manager_origin="https://settings.ark.example.test",
+        browser_manager_url="https://settings.ark.example.test/settings/",
         archive_host_header="ark.example.test",
     )
     ManagerState(config)
@@ -1400,6 +1418,38 @@ def test_content_check_is_password_free_and_enforces_origin(
         with pytest.raises(HTTPError) as error:
             urlopen(request)
         assert error.value.code == 403
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/api/libraries/install",
+        "/api/libraries/remove",
+        "/api/libraries/cancel",
+        "/api/libraries/check-updates",
+        "/api/software-updates/install",
+        "/api/software-updates/rollback",
+    ],
+)
+def test_hostile_top_level_archive_origin_cannot_mutate_manager(
+    manager_server: str, path: str
+) -> None:
+    """A top-level hostile archive keeps its reader Origin and is rejected before routing."""
+    request = Request(
+        f"{manager_server}{path}",
+        data=b"{}",
+        method="POST",
+        headers={
+            "Content-Type": "application/json",
+            "Origin": "https://reader.example.test",
+        },
+    )
+
+    with pytest.raises(HTTPError) as error:
+        urlopen(request)
+
+    assert error.value.code == 403
+    assert json.load(error.value) == {"error": "origin rejected"}
 
 
 def test_manager_rejects_dns_rebinding_host_before_api_use(manager_server: str) -> None:

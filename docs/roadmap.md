@@ -75,7 +75,8 @@ full-text search still work. That is the Archive-Only mode, by construction.
    content hashes, a new ZIM release re-embeds only changed passages.
 
 **Security posture:** archives are untrusted input. Caddy is the read-only archive entry and the
-manager is a separate loopback listener with strict Host and same-origin CSRF enforcement. Its
+manager is a separate loopback listener with strict Host and exact-origin CSRF enforcement. Any
+remote publication uses a dedicated HTTPS origin distinct from the reader/archive origin. Its
 controls are immediately usable without a user credential or unlock flow.
 Retrieved text is passed to the LLM as quoted data, never as instructions; the retriever has no
 side-effecting tools. Containers run as non-root with read-only archive mounts. V1 has no built-in
@@ -172,7 +173,7 @@ internet unplugged. Everything after makes it smarter; nothing after is needed f
 
 **Open assumptions** (vetoable):
 - `[ASSUMPTION: TangleArk may serve plain HTTP on an explicitly approved local network; optional remote transport remains outside v1 core | MED | user can override]`
-- `[ASSUMPTION: Settings stays credential-free and relies on its separate privileged origin, loopback default, explicit publication gates, and same-origin mutation checks | MED | user can override]`
+- `[ASSUMPTION: Settings stays credential-free and relies on its separate privileged origin, loopback default, explicit publication gates, and exact-origin mutation checks | MED | user can override]`
 - `[ASSUMPTION: Open WebUI's branding-clause licence is acceptable | LOW | user can override]`
 - `[ASSUMPTION: Deployment listeners are allocated and conflict-checked by the deployment owner before use | LOW]`
 - `[ASSUMPTION: English Wikipedia maxi (with images), not nopic, is the initial pack | LOW]`

@@ -797,7 +797,7 @@ def _ensure_deployment_authorities(env_path: Path) -> dict[str, str]:
     if remote_browser or manager_url is not None or manager_origin is not None:
         if not manager_origin:
             raise SetupError(
-                "remote readiness requires TANGLEARK_MANAGER_ORIGIN for the shared HTTPS origin"
+                "remote readiness requires TANGLEARK_MANAGER_ORIGIN for a distinct HTTPS origin"
             )
         try:
             validated_url, _prefix = validate_browser_manager_route(manager_url, manager_origin)
@@ -811,11 +811,10 @@ def _ensure_deployment_authorities(env_path: Path) -> dict[str, str]:
         if remote_browser and (
             parsed.scheme != "https"
             or parsed.hostname is None
-            or parsed.hostname.lower() != hostname
-            or settings_port != 443
+            or (parsed.hostname.lower() == hostname and settings_port == 443)
         ):
             raise SetupError(
-                "remote readiness requires reader and /settings/ on the same remote HTTPS origin"
+                "remote readiness requires Settings on an HTTPS origin distinct from the reader"
             )
     if changed:
         atomic_write(

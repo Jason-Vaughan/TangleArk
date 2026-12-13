@@ -395,6 +395,12 @@ def test_public_status_parsers_accept_only_the_locked_shapes() -> None:
             "settings_url": "https://settings.example/settings/",
             "release_version": "v0.1.2",
         },
+        {
+            "schema": 3,
+            "available": True,
+            "settings_url": "https://reader.example/settings/",
+            "release_version": "v0.1.2",
+        },
         {"schema": 3, "available": False, "settings_url": None, "release_version": "v0.1.2"},
         {
             "schema": 2,
@@ -438,7 +444,7 @@ def test_public_status_parsers_accept_only_the_locked_shapes() -> None:
         {"schema_version": 1, "state": "ready", "percent": 100},
     ]
     source = f"""
-      const location = {{ origin: "https://settings.example" }};
+      const location = {{ origin: "https://reader.example" }};
       {_function_source("exactObject")}
       {_function_source("canonicalSettingsURL")}
       {_function_source("managerStatus")}
@@ -458,6 +464,7 @@ def test_public_status_parsers_accept_only_the_locked_shapes() -> None:
                 "settings_url": "https://settings.example/settings/",
                 "release_version": "v0.1.2",
             },
+            None,
             {"schema": 3, "available": False, "settings_url": None, "release_version": "v0.1.2"},
             None,
             None,
@@ -515,12 +522,12 @@ def test_settings_url_accepts_only_https_settings_path_or_loopback_http_root() -
         None,
     ]
     source = f"""
-      const location = {{ origin: "https://settings.example" }};
+      const location = {{ origin: "https://reader.example" }};
       {_function_source("canonicalSettingsURL")}
       const vectors = {json.dumps(vectors)};
       console.log(JSON.stringify(vectors.map(canonicalSettingsURL)));
     """
-    assert _run_node(source) == [vectors[0], None, *vectors[2:5]] + [None] * (len(vectors) - 5)
+    assert _run_node(source) == vectors[:5] + [None] * (len(vectors) - 5)
 
 
 def test_library_projection_and_actions_follow_the_capability_contract() -> None:
@@ -1938,10 +1945,10 @@ def test_reader_copy_tracks_selected_catalog_library_in_a_real_browser(
 
 @pytest.mark.skipif(
     _chrome() is None,
-    reason="Chrome/Chromium unavailable for same-origin Settings navigation proof",
+    reason="Chrome/Chromium unavailable for local Settings navigation proof",
 )
 def test_hydrated_main_settings_help_catalog_and_back_navigation_in_a_real_browser() -> None:
-    """Follow the configured same-origin Settings path and return to the hydrated reader."""
+    """Follow a configured local Settings path and return to the hydrated reader."""
     probe = """<script>
       setTimeout(() => {
         const returned = new URL(location.href).searchParams.has("returned");

@@ -1222,8 +1222,8 @@ def _validate_browser_publication(config: ManagerConfig) -> tuple[str, str]:
     )
     if urlsplit(settings_url).scheme == "https":
         reader_url = _browser_library_url(config)
-        if _origin_identity(settings_url) != _origin_identity(reader_url):
-            raise ManagerError("remote reader and Settings routes must use the same HTTPS origin")
+        if _origin_identity(settings_url) == _origin_identity(reader_url):
+            raise ManagerError("remote Settings must use an HTTPS origin distinct from the reader")
     return settings_url, prefix
 
 

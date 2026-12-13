@@ -1440,7 +1440,7 @@ def test_manager_assets_use_strict_csp_and_no_html_injection_sink(manager_server
     assert 'id="password-row"' in html
     assert 'id="password-help"' in html
     assert "Use 10-256 characters" in html
-    assert '<h1>Settings</h1>' in html
+    assert "<h1>Settings</h1>" in html
     assert "Library work stays in the Libraries drawer." in html
     assert 'id="first-library"' not in html
     assert 'id="protected-settings"' not in html

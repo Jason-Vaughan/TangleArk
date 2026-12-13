@@ -835,6 +835,286 @@ def test_drawer_progress_ignores_stale_transfer_for_partial_local_import() -> No
 
 @pytest.mark.skipif(
     _chrome() is None,
+    reason="Chrome/Chromium unavailable for cross-tab Settings session proof",
+)
+def test_locked_download_rechecks_session_created_in_settings_tab() -> None:
+    """Resume a locked home action after another tab creates the Settings session."""
+    requests: list[dict[str, object]] = []
+    projection = {
+        "schema": 1,
+        "generated_at": "2026-12-13T18:00:00Z",
+        "settings": {"available": True, "url": "/settings/"},
+        "capabilities": {
+            "catalog": True,
+            "install": True,
+            "update": True,
+            "remove": True,
+            "activate": True,
+            "cancel": True,
+            "local_library_import": {"contract_version": 1, "enabled": True},
+        },
+        "libraries": [
+            {
+                "id": "practical_cooking",
+                "identity": "based.cooking_en_all",
+                "version": "2026-11",
+                "name": "Practical Cooking",
+                "description": "Compact practical recipes.",
+                "size_bytes": 23_023_253,
+                "category": {"id": "preparedness", "name": "Preparedness"},
+                "update_frequency": "irregular",
+                "license": "Unlicense",
+                "attribution": "Based Cooking contributors",
+            }
+        ],
+    }
+    protected_status = {
+        "capabilities": {
+            "contract_version": 1,
+            "library_actions": {
+                "install": True,
+                "update": True,
+                "remove": True,
+                "activate": True,
+                "cancel": True,
+            },
+            "local_library_import": {
+                "contract_version": 1,
+                "enabled": True,
+                "path": "/settings/api/libraries/import",
+                "method": "POST",
+                "content_type": "application/octet-stream",
+                "requires_content_length": True,
+                "max_request_bytes": 200_000_000_000,
+                "stream_buffer_bytes": 1_048_576,
+            },
+        },
+        "operation": {
+            "operation_id": None,
+            "request_id": None,
+            "cancellable": False,
+            "state": "idle",
+            "action": None,
+            "collection_id": None,
+            "version": None,
+            "phase": None,
+            "expected_bytes": None,
+            "received_bytes": 0,
+            "detail": None,
+            "error_code": None,
+            "retryable": False,
+        },
+        "transfer": None,
+        "capacity": {
+            "free_bytes": 400_000_000_000,
+            "total_bytes": 800_000_000_000,
+            "budget_bytes": 700_000_000_000,
+        },
+    }
+    probe = """<script>
+      let passwordPromptShown = false;
+      const authPanel = document.querySelector("#library-auth");
+      new MutationObserver(() => {
+        if (!authPanel.hidden) passwordPromptShown = true;
+      }).observe(authPanel, {attributes: true, attributeFilter: ["hidden"]});
+      const startCrossTabFlow = () => {
+        const locked = Array.from(document.querySelectorAll(".library-card button"))
+          .find((button) => button.textContent === "Unlock to download");
+        if (!locked) {
+          setTimeout(startCrossTabFlow, 50);
+          return;
+        }
+        const settingsTab = document.createElement("a");
+        settingsTab.href = "/settings/test/create-session";
+        settingsTab.target = "_blank";
+        settingsTab.rel = "noopener";
+        document.body.append(settingsTab);
+        settingsTab.click();
+        setTimeout(() => locked.click(), 500);
+        setTimeout(() => {
+          document.body.dataset.crossTabPromptShown = String(passwordPromptShown);
+          document.body.dataset.crossTabPromptHidden = String(authPanel.hidden);
+          document.body.dataset.crossTabProtected = String(
+            !document.querySelector("#local-install-form").hidden
+          );
+        }, 1800);
+      };
+      setTimeout(startCrossTabFlow, 800);
+    </script>"""
+    instrumented = INDEX.replace("</body>", f"{probe}</body>").encode()
+
+    class CrossTabHandler(BaseHTTPRequestHandler):
+        def _json(self, payload: object, *, status: int = 200) -> None:
+            body = json.dumps(payload).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _authenticated(self) -> bool:
+            return "tangleark_settings_session=cross-tab" in self.headers.get("Cookie", "")
+
+        def do_GET(self) -> None:
+            path = urlsplit(self.path).path
+            requests.append(
+                {
+                    "path": path,
+                    "authenticated": self._authenticated(),
+                    "cookie": self.headers.get("Cookie"),
+                }
+            )
+            if path == "/":
+                _send(
+                    self,
+                    instrumented,
+                    "text/html; charset=utf-8",
+                    "default-src 'self'; script-src 'self' 'unsafe-inline'; "
+                    "style-src 'self' 'unsafe-inline'; connect-src 'self'; "
+                    "frame-src 'self'; object-src 'none'; base-uri 'none'",
+                )
+            elif path == "/catalog/v2/entries":
+                _send(
+                    self,
+                    b"<?xml version='1.0'?><feed xmlns='http://www.w3.org/2005/Atom'/>",
+                    "application/atom+xml",
+                    "default-src 'none'",
+                )
+            elif path == "/status/libraries.json":
+                self._json(projection)
+            elif path == "/status/manager.json":
+                self._json(
+                    {
+                        "schema": 3,
+                        "available": True,
+                        "settings_url": "/settings/",
+                        "release_version": "v0.1.2",
+                    }
+                )
+            elif path == "/settings/test/create-session":
+                body = b"<script>window.close()</script>"
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header(
+                    "Set-Cookie",
+                    "tangleark_settings_session=cross-tab; HttpOnly; SameSite=Strict; "
+                    "Path=/settings/",
+                )
+                self.send_header("Content-Security-Policy", "script-src 'unsafe-inline'")
+                self.end_headers()
+                self.wfile.write(body)
+            elif path == "/settings/api/auth/state":
+                authenticated = self._authenticated()
+                self._json(
+                    {
+                        "mode": "password",
+                        "authenticated": authenticated,
+                        "csrf": "csrf-cross-tab-value" if authenticated else None,
+                    }
+                )
+            elif path == "/settings/api/status" and self._authenticated():
+                self._json(protected_status)
+            elif path == "/settings/api/libraries" and self._authenticated():
+                self._json(
+                    {
+                        "libraries": [
+                            {
+                                "id": "practical_cooking",
+                                "installed": [],
+                                "active_version": None,
+                                "update_available": False,
+                            }
+                        ]
+                    }
+                )
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+        def do_POST(self) -> None:
+            path = urlsplit(self.path).path
+            length = int(self.headers.get("Content-Length", "0"))
+            body = self.rfile.read(length)
+            requests.append(
+                {
+                    "path": path,
+                    "authenticated": self._authenticated(),
+                    "csrf": self.headers.get("X-TangleArk-CSRF"),
+                    "body": body,
+                }
+            )
+            if (
+                path == "/settings/api/libraries/install"
+                and self._authenticated()
+                and self.headers.get("X-TangleArk-CSRF") == "csrf-cross-tab-value"
+            ):
+                self._json({"operation": protected_status["operation"]}, status=202)
+            else:
+                self._json({"error": "authentication rejected"}, status=403)
+
+        def log_message(self, _format: str, *_args: object) -> None:
+            return
+
+    with _server(CrossTabHandler) as server, tempfile.TemporaryDirectory() as profile:
+        completed = subprocess.run(
+            [
+                _chrome() or "",
+                "--headless=new",
+                "--disable-background-networking",
+                "--disable-component-update",
+                "--disable-default-apps",
+                "--disable-extensions",
+                "--disable-popup-blocking",
+                "--disable-sync",
+                "--no-first-run",
+                f"--user-data-dir={profile}",
+                "--virtual-time-budget=4000",
+                "--dump-dom",
+                f"http://127.0.0.1:{server.server_port}/",
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+
+    assert 'data-cross-tab-prompt-shown="false"' in completed.stdout
+    assert 'data-cross-tab-prompt-hidden="true"' in completed.stdout
+    assert 'data-cross-tab-protected="true"' in completed.stdout
+    auth_checks = [request for request in requests if request["path"] == "/settings/api/auth/state"]
+    assert auth_checks[0]["authenticated"] is False
+    assert any(request["authenticated"] is True for request in auth_checks[1:])
+    created_index = next(
+        index
+        for index, request in enumerate(requests)
+        if request["path"] == "/settings/test/create-session"
+    )
+    refreshed_index = next(
+        index
+        for index, request in enumerate(requests)
+        if request["path"] == "/settings/api/auth/state" and request["authenticated"] is True
+    )
+    protected_index = next(
+        index for index, request in enumerate(requests) if request["path"] == "/settings/api/status"
+    )
+    install_index = next(
+        index
+        for index, request in enumerate(requests)
+        if request["path"] == "/settings/api/libraries/install"
+    )
+    assert created_index < refreshed_index < protected_index < install_index
+    install = next(
+        request for request in requests if request["path"] == "/settings/api/libraries/install"
+    )
+    assert install["authenticated"] is True
+    assert install["csrf"] == "csrf-cross-tab-value"
+    assert not any(request["path"] == "/settings/api/auth/login" for request in requests)
+
+
+@pytest.mark.skipif(
+    _chrome() is None,
     reason="Chrome/Chromium unavailable for unified Libraries drawer proof",
 )
 def test_unified_libraries_drawer_switches_searches_unlocks_and_gates_actions() -> None:

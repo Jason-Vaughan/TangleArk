@@ -2100,6 +2100,32 @@
           libraryAccessCode.value = "";
         }
 
+        async function ensureLibraryAccess(pending) {
+          pendingLibraryAction = pending;
+          try {
+            const state = authState(await settingsRequest("/auth/state"));
+            if (!state) throw new Error("Settings authentication is unavailable.");
+            settingsAuthMode = state.mode;
+            settingsCsrf = state.csrf;
+            if (state.authenticated) {
+              if (await refreshProtectedLibraries()) {
+                pendingLibraryAction = null;
+                return true;
+              }
+              pendingLibraryAction = null;
+              return false;
+            }
+            showLibraryAuth();
+          } catch (error) {
+            settingsCsrf = null;
+            pendingLibraryAction = null;
+            libraryCatalogStatus.textContent = error.message;
+            renderCatalog();
+            renderLocalInstall();
+          }
+          return false;
+        }
+
         function actionGate(name) {
           return publicLibraryProjection?.capabilities[name] === true
             && authenticatedStatus?.capabilities.library_actions[name] === true;
@@ -2146,9 +2172,8 @@
 
         async function performLibraryAction(library, action, snapshot = null) {
           if (!settingsCsrf) {
-            pendingLibraryAction = { library, action, snapshot };
-            showLibraryAuth();
-            return;
+            const authenticated = await ensureLibraryAccess({ library, action, snapshot });
+            if (!authenticated) return;
           }
           let path;
           let payload;
@@ -2204,9 +2229,8 @@
 
         async function checkLibraryUpdates() {
           if (!settingsCsrf) {
-            pendingLibraryAction = { action: "check-updates" };
-            showLibraryAuth();
-            return;
+            const authenticated = await ensureLibraryAccess({ action: "check-updates" });
+            if (!authenticated) return;
           }
           if (!actionGate("update")) {
             libraryCatalogStatus.textContent = "Online content update checks are unavailable.";
@@ -2328,10 +2352,7 @@
                 if (projection.capabilities[gate]) {
                   actions.append(actionButton(
                     installed ? "Unlock to check updates" : "Unlock to download",
-                    () => {
-                      pendingLibraryAction = { library, action: installed ? "update" : "install", snapshot: null };
-                      showLibraryAuth();
-                    }
+                    () => performLibraryAction(library, installed ? "update" : "install")
                   ));
                 }
               } else {
@@ -2513,7 +2534,7 @@
         }
 
         async function refreshProtectedLibraries() {
-          if (!settingsCsrf) return;
+          if (!settingsCsrf) return false;
           try {
             const [rawStatus, rawCatalog] = await Promise.all([
               settingsRequest("/status"),
@@ -2555,6 +2576,7 @@
               libraryCatalogStatus.textContent = operation.detail || "Library operation completed and the catalog is ready.";
               loadLibraries();
             }
+            return true;
           } catch (error) {
             settingsCsrf = null;
             authenticatedStatus = null;
@@ -2563,6 +2585,7 @@
             libraryCatalogStatus.textContent = error.message;
             renderCatalog();
             renderLocalInstall();
+            return false;
           }
         }
 
@@ -2936,9 +2959,11 @@
             libraryAuthSubmit.disabled = false;
           }
         });
-        localInstallUnlock.addEventListener("click", () => {
-          pendingLibraryAction = { action: "import" };
-          showLibraryAuth();
+        localInstallUnlock.addEventListener("click", async () => {
+          if (await ensureLibraryAccess({ action: "import" })) {
+            renderLocalInstall();
+            localInstallFile.focus({ preventScroll: true });
+          }
         });
         localInstallCancel.addEventListener("click", cancelLocalUpload);
         localInstallForm.addEventListener("submit", async (event) => {

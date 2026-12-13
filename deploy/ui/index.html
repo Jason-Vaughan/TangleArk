@@ -326,13 +326,11 @@
         color: var(--text);
       }
 
-      #library-auth-form,
       #local-install-form {
         display: grid;
         gap: 10px;
       }
 
-      #library-auth-form label,
       #local-install-form label {
         display: grid;
         gap: 5px;
@@ -341,7 +339,6 @@
         font-weight: 700;
       }
 
-      #library-auth-form input,
       #local-install-form input,
       #local-install-form select {
         min-width: 0;
@@ -1170,7 +1167,7 @@
                   <button id="library-check-updates" type="button" disabled>Check for updates</button>
                 </div>
                 <p class="library-section-intro" id="library-catalog-intro">
-                  Connect authenticated Settings access to browse the reviewed catalog.
+                  Loading the reviewed catalog and library controls.
                 </p>
                 <label for="library-catalog-search" class="sr-only">Search available libraries</label>
                 <input class="library-catalog-search" id="library-catalog-search" type="search"
@@ -1179,35 +1176,11 @@
                    aria-live="polite">Catalog actions are unavailable.</p>
                 <div class="library-catalog-groups" id="library-catalog-groups"></div>
               </section>
-              <section class="library-section" id="library-auth" aria-labelledby="library-auth-title" hidden>
-                <h3 id="library-auth-title">Unlock library controls</h3>
-                <p class="library-section-intro" id="library-auth-message">
-                  Enter your Settings password to continue.
-                </p>
-                <form id="library-auth-form">
-                  <label id="library-access-code-row" hidden>Existing Settings access code
-                    <input id="library-access-code" type="password" autocomplete="current-password">
-                  </label>
-                  <label>Settings password
-                    <input id="library-password" type="password" autocomplete="current-password"
-                           minlength="10" maxlength="256" required>
-                  </label>
-                  <label id="library-confirmation-row" hidden>Confirm Settings password
-                    <input id="library-confirmation" type="password" autocomplete="new-password"
-                           minlength="10" maxlength="256">
-                  </label>
-                  <div class="library-card-actions">
-                    <button id="library-auth-submit" type="submit">Unlock</button>
-                    <button id="library-auth-cancel" type="button">Cancel</button>
-                  </div>
-                </form>
-              </section>
               <section class="library-section" aria-labelledby="local-install-title">
                 <h3 id="local-install-title">Local install</h3>
                 <p class="library-section-intro" id="local-install-status">
                   Local install is unavailable until secure import support is connected.
                 </p>
-                <button id="local-install-unlock" type="button" hidden>Unlock local install</button>
                 <form id="local-install-form" hidden>
                   <label>Reviewed library
                     <select id="local-install-library" required></select>
@@ -1289,7 +1262,7 @@
 
           <section class="help-landing help-view" id="help-home" tabindex="-1">
             <h3>Available now</h3>
-            <p id="help-library-overview">TangleArk v0.1.2 can search and read the installed English Wikipedia snapshot without internet access. The Libraries drawer switches installed content, searches the reviewed catalog, and unlocks protected download or local-install actions only when supported. TangleArk also creates a redacted support report without sending it anywhere.</p>
+            <p id="help-library-overview">TangleArk v0.1.2 can search and read the installed English Wikipedia snapshot without internet access. The Libraries drawer switches installed content, searches the reviewed catalog, and provides direct download or local-install actions when supported. TangleArk also creates a redacted support report without sending it anywhere.</p>
             <p>Authenticated software updates are also available. Automatic checks are <strong>On</strong> by default; an administrator can choose <strong>On</strong> or <strong>Off</strong> and use <strong>Check now</strong> in Settings.</p>
             <nav class="help-nav" aria-label="Available Help sections">
               <a href="#help-start">Getting started</a>
@@ -1317,7 +1290,7 @@
           <section class="help-section help-view" id="help-content" tabindex="-1" hidden>
             <h3>Use installed content</h3>
             <p id="help-library-selector">Use the library selector when more than one archive is already installed. Wikipedia is the selected offline library.</p>
-            <p id="help-library-manager">When local authenticated Settings are available, an administrator can check the reviewed Wikipedia catalog, install a validated snapshot, activate an installed snapshot, or restore an older installed snapshot. Those library actions are separate from TangleArk software upgrades.</p>
+            <p id="help-library-manager">When local Settings are available, an administrator can check the reviewed Wikipedia catalog, install a validated snapshot, activate an installed snapshot, or restore an older installed snapshot. Those library actions are separate from TangleArk software upgrades.</p>
             <p id="help-library-backup">Keep backups on storage separate from the TangleArk host. The installed Wikipedia snapshot remains readable without a WAN connection.</p>
           </section>
 
@@ -1462,17 +1435,6 @@
         const libraryOperationDetail = document.querySelector("#library-operation-detail");
         const libraryOperationProgress = document.querySelector("#library-operation-progress");
         const localInstallStatus = document.querySelector("#local-install-status");
-        const localInstallUnlock = document.querySelector("#local-install-unlock");
-        const libraryAuth = document.querySelector("#library-auth");
-        const libraryAuthForm = document.querySelector("#library-auth-form");
-        const libraryAuthMessage = document.querySelector("#library-auth-message");
-        const libraryAuthSubmit = document.querySelector("#library-auth-submit");
-        const libraryAuthCancel = document.querySelector("#library-auth-cancel");
-        const libraryAccessCodeRow = document.querySelector("#library-access-code-row");
-        const libraryAccessCode = document.querySelector("#library-access-code");
-        const libraryPassword = document.querySelector("#library-password");
-        const libraryConfirmationRow = document.querySelector("#library-confirmation-row");
-        const libraryConfirmation = document.querySelector("#library-confirmation");
         const localInstallForm = document.querySelector("#local-install-form");
         const localInstallLibrary = document.querySelector("#local-install-library");
         const localInstallFile = document.querySelector("#local-install-file");
@@ -1515,9 +1477,6 @@
         let publicLibraryProjection = null;
         let authenticatedCatalog = new Map();
         let authenticatedStatus = null;
-        let settingsCsrf = null;
-        let settingsAuthMode = null;
-        let pendingLibraryAction = null;
         let operationTimer = null;
         let localUploadController = null;
         let localUploadOperationId = null;
@@ -1681,14 +1640,6 @@
             },
             libraries: reviewed
           };
-        }
-
-        function authState(value) {
-          if (!value || typeof value !== "object" || !["setup", "password", "legacy"].includes(value.mode)) return null;
-          if (typeof value.authenticated !== "boolean") return null;
-          if (!(value.csrf === null || (boundedText(value.csrf, 512) && value.csrf.length >= 16))) return null;
-          if (value.authenticated !== Boolean(value.csrf)) return null;
-          return { mode: value.mode, authenticated: value.authenticated, csrf: value.csrf };
         }
 
         function formatBytes(value) {
@@ -2050,9 +2001,6 @@
             headers: {
               Accept: "application/json",
               ...(options.body && !(options.body instanceof Blob) ? { "Content-Type": "application/json" } : {}),
-              ...(options.method && options.method !== "GET" && settingsCsrf
-                ? { "X-TangleArk-CSRF": settingsCsrf }
-                : {}),
               ...(options.headers || {})
             }
           });
@@ -2070,60 +2018,6 @@
             throw error;
           }
           return body;
-        }
-
-        function showLibraryAuth() {
-          libraryAuth.hidden = false;
-          const setup = settingsAuthMode === "setup" || settingsAuthMode === "legacy";
-          libraryConfirmationRow.hidden = !setup;
-          libraryConfirmation.required = setup;
-          libraryAccessCodeRow.hidden = settingsAuthMode !== "legacy";
-          libraryAuthSubmit.textContent = setup ? "Create password" : "Unlock";
-          libraryAuthMessage.textContent = settingsAuthMode === "legacy"
-            ? "Enter the existing Settings access code and create a password."
-            : setup
-              ? "Create a Settings password to manage libraries."
-              : "Enter your Settings password to continue.";
-          libraryPassword.autocomplete = setup ? "new-password" : "current-password";
-          libraryPassword.focus({ preventScroll: true });
-        }
-
-        function hideLibraryAuth() {
-          libraryAuth.hidden = true;
-          libraryAuthForm.reset();
-          pendingLibraryAction = null;
-        }
-
-        function clearLibraryAuthSecrets() {
-          libraryPassword.value = "";
-          libraryConfirmation.value = "";
-          libraryAccessCode.value = "";
-        }
-
-        async function ensureLibraryAccess(pending) {
-          pendingLibraryAction = pending;
-          try {
-            const state = authState(await settingsRequest("/auth/state"));
-            if (!state) throw new Error("Settings authentication is unavailable.");
-            settingsAuthMode = state.mode;
-            settingsCsrf = state.csrf;
-            if (state.authenticated) {
-              if (await refreshProtectedLibraries()) {
-                pendingLibraryAction = null;
-                return true;
-              }
-              pendingLibraryAction = null;
-              return false;
-            }
-            showLibraryAuth();
-          } catch (error) {
-            settingsCsrf = null;
-            pendingLibraryAction = null;
-            libraryCatalogStatus.textContent = error.message;
-            renderCatalog();
-            renderLocalInstall();
-          }
-          return false;
         }
 
         function actionGate(name) {
@@ -2171,10 +2065,6 @@
         }
 
         async function performLibraryAction(library, action, snapshot = null) {
-          if (!settingsCsrf) {
-            const authenticated = await ensureLibraryAccess({ library, action, snapshot });
-            if (!authenticated) return;
-          }
           let path;
           let payload;
           if (action === "install" || action === "update") {
@@ -2228,10 +2118,6 @@
         }
 
         async function checkLibraryUpdates() {
-          if (!settingsCsrf) {
-            const authenticated = await ensureLibraryAccess({ action: "check-updates" });
-            if (!authenticated) return;
-          }
           if (!actionGate("update")) {
             libraryCatalogStatus.textContent = "Online content update checks are unavailable.";
             return;
@@ -2347,14 +2233,8 @@
                 }
               } else if (authenticatedStatus?.operation.state === "running") {
                 // The manager serializes mutations; do not offer a second action while one runs.
-              } else if (!settingsCsrf) {
-                const gate = installed ? "update" : "install";
-                if (projection.capabilities[gate]) {
-                  actions.append(actionButton(
-                    installed ? "Unlock to check updates" : "Unlock to download",
-                    () => performLibraryAction(library, installed ? "update" : "install")
-                  ));
-                }
+              } else if (!authenticatedStatus) {
+                // Protected state is still loading; render direct controls after it arrives.
               } else {
                 const lacksHeadroom = authenticatedStatus.capacity.free_bytes < library.size_bytes * 2;
                 if (!installed && actionGate("install")) {
@@ -2391,24 +2271,22 @@
 
         function renderLocalInstall() {
           localInstallForm.hidden = true;
-          localInstallUnlock.hidden = true;
           const projection = publicLibraryProjection;
           if (!projection?.settings.available || !projection.settings.url) {
-            localInstallStatus.textContent = "Local install is unavailable because secure Settings access is not connected.";
+            localInstallStatus.textContent = "Local install is unavailable because Settings is not connected.";
             return;
           }
           if (!projection.capabilities.local_library_import) {
             localInstallStatus.textContent = "This manager does not advertise secure local import support.";
             return;
           }
-          if (!settingsCsrf) {
-            localInstallStatus.textContent = "Unlock library controls to validate a local ZIM file.";
-            localInstallUnlock.hidden = false;
+          if (!authenticatedStatus) {
+            localInstallStatus.textContent = "Loading local install controls…";
             return;
           }
           const capability = authenticatedStatus?.capabilities.local_library_import;
           if (!capability?.enabled) {
-            localInstallStatus.textContent = "Secure local import is unavailable in the authenticated manager.";
+            localInstallStatus.textContent = "Local import is unavailable in Settings.";
             return;
           }
           if (!localUploadController) {
@@ -2534,7 +2412,6 @@
         }
 
         async function refreshProtectedLibraries() {
-          if (!settingsCsrf) return false;
           try {
             const [rawStatus, rawCatalog] = await Promise.all([
               settingsRequest("/status"),
@@ -2578,7 +2455,6 @@
             }
             return true;
           } catch (error) {
-            settingsCsrf = null;
             authenticatedStatus = null;
             authenticatedCatalog = new Map();
             renderLibraryOperation(null);
@@ -2612,21 +2488,6 @@
           }
         }
 
-        async function loadLibraryAuthState() {
-          if (!publicLibraryProjection?.settings.available) return;
-          try {
-            const state = authState(await settingsRequest("/auth/state"));
-            if (!state) throw new Error("Settings authentication is unavailable.");
-            settingsAuthMode = state.mode;
-            settingsCsrf = state.csrf;
-            if (state.authenticated) await refreshProtectedLibraries();
-          } catch (_error) {
-            settingsCsrf = null;
-          }
-          renderCatalog();
-          renderLocalInstall();
-        }
-
         async function loadLibraryProjection() {
           publicLibraryProjection = null;
           libraryCatalogSearch.hidden = true;
@@ -2643,12 +2504,12 @@
             const projection = libraryProjection(JSON.parse(text));
             if (!projection?.capabilities.catalog) return;
             publicLibraryProjection = projection;
-            libraryCatalogIntro.textContent = "Search and manage the reviewed catalog here. Unlock only when you choose a protected action.";
+            libraryCatalogIntro.textContent = "Search and manage the reviewed catalog here.";
             libraryCatalogSearch.hidden = false;
             libraryCatalogSearch.disabled = false;
             renderCatalog();
             renderLocalInstall();
-            await loadLibraryAuthState();
+            await refreshProtectedLibraries();
           } catch (error) {
             console.error(error);
           }
@@ -2779,9 +2640,9 @@
             summary: isWikipedia && library.articleCount >= 1_000_000
               ? "Millions of articles, available offline."
               : `${articleCount}, available offline.`,
-            overview: `TangleArk v0.1.2 can search and read the installed ${searchName} snapshot without internet access. The Libraries drawer switches installed content, searches the reviewed catalog, and unlocks protected download or local-install actions only when supported. TangleArk also creates a redacted support report without sending it anywhere.`,
+            overview: `TangleArk v0.1.2 can search and read the installed ${searchName} snapshot without internet access. The Libraries drawer switches installed content, searches the reviewed catalog, and provides direct download or local-install actions when supported. TangleArk also creates a redacted support report without sending it anywhere.`,
             selector: `Use the library selector when more than one archive is already installed. ${title} is the selected offline library.`,
-            manager: `When local authenticated Settings are available, an administrator can check the reviewed ${title} catalog, install a validated snapshot, activate an installed snapshot, or restore an older installed snapshot. Those library actions are separate from TangleArk software upgrades.`,
+            manager: `When local Settings are available, an administrator can check the reviewed ${title} catalog, install a validated snapshot, activate an installed snapshot, or restore an older installed snapshot. Those library actions are separate from TangleArk software upgrades.`,
             backup: `Keep backups on storage separate from the TangleArk host. The installed ${title} snapshot remains readable without a WAN connection.`
           };
         }
@@ -2919,52 +2780,6 @@
 
         libraryCatalogSearch.addEventListener("input", () => renderCatalog());
         libraryCheckUpdates.addEventListener("click", checkLibraryUpdates);
-        libraryAuthCancel.addEventListener("click", hideLibraryAuth);
-        libraryAuthForm.addEventListener("submit", async (event) => {
-          event.preventDefault();
-          const pending = pendingLibraryAction;
-          const setup = settingsAuthMode === "setup" || settingsAuthMode === "legacy";
-          const path = setup ? "/auth/setup" : "/auth/login";
-          const payload = setup
-            ? {
-                password: libraryPassword.value,
-                confirmation: libraryConfirmation.value,
-                access_code: settingsAuthMode === "legacy" ? libraryAccessCode.value : null
-              }
-            : { password: libraryPassword.value };
-          libraryAuthSubmit.disabled = true;
-          libraryAuthMessage.textContent = setup ? "Creating protected Settings access…" : "Unlocking Settings…";
-          try {
-            const response = await settingsRequest(path, { method: "POST", body: JSON.stringify(payload) });
-            if (response?.authenticated !== true || !boundedText(response.csrf, 512)) {
-              throw new Error("Settings returned an unsupported authentication response.");
-            }
-            settingsCsrf = response.csrf;
-            libraryAuth.hidden = true;
-            libraryAuthForm.reset();
-            pendingLibraryAction = null;
-            await refreshProtectedLibraries();
-            if (pending?.library && ["install", "update"].includes(pending.action)) {
-              await performLibraryAction(pending.library, pending.action);
-            } else if (pending?.action === "import") {
-              renderLocalInstall();
-              localInstallFile.focus({ preventScroll: true });
-            } else if (pending?.action === "check-updates") {
-              await checkLibraryUpdates();
-            }
-          } catch (error) {
-            libraryAuthMessage.textContent = error.message;
-          } finally {
-            clearLibraryAuthSecrets();
-            libraryAuthSubmit.disabled = false;
-          }
-        });
-        localInstallUnlock.addEventListener("click", async () => {
-          if (await ensureLibraryAccess({ action: "import" })) {
-            renderLocalInstall();
-            localInstallFile.focus({ preventScroll: true });
-          }
-        });
         localInstallCancel.addEventListener("click", cancelLocalUpload);
         localInstallForm.addEventListener("submit", async (event) => {
           event.preventDefault();
@@ -2973,7 +2788,7 @@
             (item) => item.id === localInstallLibrary.value
           );
           const file = localInstallFile.files?.[0];
-          if (!settingsCsrf || !capability?.enabled || !library || !(file instanceof File)) return;
+          if (!capability?.enabled || !library || !(file instanceof File)) return;
           if (file.size <= 0 || file.size > capability.max_request_bytes) {
             localInstallStatus.textContent = `Choose a non-empty file no larger than ${formatBytes(capability.max_request_bytes)}.`;
             return;

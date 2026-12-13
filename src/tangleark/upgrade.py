@@ -1465,7 +1465,6 @@ def _health_check_release(
 ) -> None:
     """Require exact manager identity and unchanged local Wikipedia search health."""
     env = _read_env(env_path or root / "deploy" / ".env")
-    token = env.get("TANGLEARK_MANAGER_TOKEN", "")
     manager_origin = env.get("TANGLEARK_MANAGER_ORIGIN", "http://127.0.0.1:8081").rstrip("/")
     try:
         archive_port = int(env.get("TANGLEARK_PORT", "8080"))
@@ -1474,15 +1473,10 @@ def _health_check_release(
     archive_host = env.get("TANGLEARK_HOSTNAME", "localhost")
     if not _HOSTNAME.fullmatch(archive_host):
         raise UpgradeError("deploy/.env contains an invalid TANGLEARK_HOSTNAME")
-    if len(token) < 32:
-        raise UpgradeError("manager credential is unavailable for post-update health checking")
     last_error = "manager did not become healthy"
     for _attempt in range(30):
         try:
-            request = Request(
-                f"{manager_origin}/api/status",
-                headers={"Authorization": f"Bearer {token}"},
-            )
+            request = Request(f"{manager_origin}/api/status")
             with urlopen(request, timeout=2) as response:
                 status = json.loads(response.read(256 * 1024))
             release = status.get("release", {})

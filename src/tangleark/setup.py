@@ -142,7 +142,7 @@ def preflight(
 
 
 def configure(plan: SetupPlan, *, hostname: str = "localhost") -> Path:
-    """Write a host-specific environment file without overwriting its manager secret."""
+    """Write a host-specific environment file while preserving installation preferences."""
     if not _HOSTNAME.fullmatch(hostname):
         raise SetupError("hostname must be localhost or a valid DNS host name")
     deploy_root = plan.project_root / "deploy"
@@ -151,13 +151,11 @@ def configure(plan: SetupPlan, *, hostname: str = "localhost") -> Path:
     plan.staging_root.mkdir(parents=True, exist_ok=True)
     plan.status_root.mkdir(parents=True, exist_ok=True)
     env_path = deploy_root / ".env"
-    fresh_install = not env_path.exists()
     default_runtime_mode = "offline" if env_path.exists() else "online"
     default_compose_project = (
         "tangleark" if env_path.exists() else f"tangleark-{secrets.token_hex(6)}"
     )
     previous = _read_env(env_path)
-    manager_token = previous.get("TANGLEARK_MANAGER_TOKEN") or secrets.token_urlsafe(32)
     resolved_compose = shlex.join(plan.compose_command or (plan.docker, "compose"))
     configured_compose = (
         resolved_compose
@@ -168,7 +166,6 @@ def configure(plan: SetupPlan, *, hostname: str = "localhost") -> Path:
         "TANGLEARK_ARCHIVE_PATH": str(plan.archive_root),
         "TANGLEARK_DANGEROUS_BIND_ADDRESS_OVERRIDE": plan.bind_address,
         "TANGLEARK_HOSTNAME": hostname,
-        "TANGLEARK_MANAGER_TOKEN": manager_token,
         "TANGLEARK_PORT": str(plan.port),
         "TANGLEARK_STAGING_PATH": str(plan.staging_root),
         "TANGLEARK_STATUS_PATH": str(plan.status_root),
@@ -203,8 +200,6 @@ def configure(plan: SetupPlan, *, hostname: str = "localhost") -> Path:
         "".join(f"{key}={_env_value(value)}\n" for key, value in sorted(values.items())).encode(),
         mode=0o600,
     )
-    if fresh_install:
-        _initialize_fresh_settings_auth(_settings_auth_path(plan))
     install_fixture(plan)
     return env_path
 
@@ -308,11 +303,6 @@ def install_manager_service(
     if _read_regular_optional(env_path) is None:
         raise SetupError("deploy/.env is missing; configure the deployment first")
     environment = _ensure_deployment_authorities(env_path)
-    auth_directory = _open_nofollow_directory(_settings_auth_path(plan).parent, create=True)
-    try:
-        os.fchmod(auth_directory, 0o700)
-    finally:
-        os.close(auth_directory)
     runtime_mode = environment.get("TANGLEARK_RUNTIME_MODE", "offline")
     if runtime_mode not in {"online", "offline"}:
         raise SetupError("deploy/.env must define TANGLEARK_RUNTIME_MODE as online or offline")
@@ -349,8 +339,6 @@ def install_manager_service(
         str(plan.status_root / "update.json"),
         "--audit-log",
         str(plan.status_root / "audit.jsonl"),
-        "--auth-state",
-        str(_settings_auth_path(plan)),
         "--archive-origin",
         f"http://127.0.0.1:{plan.port}",
         "--archive-host-header",
@@ -368,7 +356,6 @@ def install_manager_service(
         plan.archive_root,
         plan.staging_root,
         plan.status_root,
-        _settings_auth_path(plan).parent,
     ]
     if uses_sudo:
         writable_paths.append(Path("/run/sudo"))
@@ -381,7 +368,7 @@ def install_manager_service(
     installed_at = release_installed_at or environment["TANGLEARK_RELEASE_INSTALLED_AT"]
     release_line += f"Environment=TANGLEARK_RELEASE_INSTALLED_AT={installed_at}\n"
     content = f"""[Unit]
-Description=TangleArk authenticated library manager
+Description=TangleArk library manager
 After=network.target
 
 [Service]
@@ -414,23 +401,6 @@ WantedBy=default.target
         current_installed_at=installed_at,
     )
     return service_path
-
-
-def _settings_auth_path(plan: SetupPlan) -> Path:
-    """Keep credentials outside release slots and the Caddy-mounted status tree."""
-    return plan.status_root.parent / "private" / "settings-auth.json"
-
-
-def _initialize_fresh_settings_auth(path: Path) -> None:
-    """Mark a fresh install without importing target-release code during A/B activation."""
-    # Import lazily: an older updater helper loads a target setup.py before it
-    # switches to the target virtual environment, but never calls configure().
-    from tangleark.auth import AuthError, initialize_fresh_auth
-
-    try:
-        initialize_fresh_auth(path)
-    except AuthError as error:
-        raise SetupError(str(error)) from error
 
 
 def _installed_release_tag() -> str:

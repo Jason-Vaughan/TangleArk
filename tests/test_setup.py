@@ -92,7 +92,7 @@ def test_preflight_rejects_unpinned_zimcheck(tmp_path: Path, monkeypatch) -> Non
         preflight(tmp_path, tmp_path / "archive")
 
 
-def test_configure_is_idempotent_and_preserves_generated_secret(
+def test_configure_is_idempotent_without_generating_settings_credentials(
     tmp_path: Path, monkeypatch
 ) -> None:
     deploy = tmp_path / "deploy"
@@ -122,7 +122,7 @@ def test_configure_is_idempotent_and_preserves_generated_secret(
     configure(plan)
 
     assert path.read_text(encoding="utf-8") == first
-    assert "TANGLEARK_MANAGER_TOKEN=" in first
+    assert "TANGLEARK_MANAGER_TOKEN=" not in first
     assert "TANGLEARK_RUNTIME_MODE=online" in first
     compose_identity = next(
         line.split("=", 1)[1]
@@ -134,9 +134,7 @@ def test_configure_is_idempotent_and_preserves_generated_secret(
     assert f"TANGLEARK_STAGING_PATH={tmp_path / 'staging'}" in first
     assert path.stat().st_mode & 0o777 == 0o600
     assert (archive / "tangleark_fixture.zim").read_bytes() == b"fixture"
-    auth_state = deploy / "private" / "settings-auth.json"
-    assert json.loads(auth_state.read_text(encoding="utf-8"))["legacy_enabled"] is False
-    assert auth_state.stat().st_mode & 0o777 == 0o600
+    assert not (deploy / "private" / "settings-auth.json").exists()
 
     path.write_text(
         "\n".join(
@@ -377,7 +375,7 @@ def test_checkout_release_commit_fails_closed_without_valid_identity(
 def test_manager_service_uses_loopback_and_only_required_write_paths(tmp_path: Path) -> None:
     deploy = tmp_path / "checkout" / "deploy"
     deploy.mkdir(parents=True)
-    (deploy / ".env").write_text("TANGLEARK_MANAGER_TOKEN=secret\n", encoding="utf-8")
+    (deploy / ".env").write_text("", encoding="utf-8")
     archive = tmp_path / "archive"
     staging = tmp_path / "staging"
     status = tmp_path / "status"
@@ -407,11 +405,10 @@ def test_manager_service_uses_loopback_and_only_required_write_paths(tmp_path: P
     assert "--archive-origin http://127.0.0.1:8080" in content
     assert "--archive-host-header localhost" in content
     assert "--zimcheck zimcheck" in content
-    auth_state = status.parent / "private" / "settings-auth.json"
-    assert f"--auth-state {auth_state}" in content
+    assert "--auth-state" not in content
     assert "--host" not in content
     assert f"ReadWritePaths={archive} {staging} {status}" in content
-    assert str(auth_state.parent) in content
+    assert "settings-auth.json" not in content
     assert "/run/sudo" not in content
     assert "NoNewPrivileges=true" in content
     assert "CapabilityBoundingSet=" not in content
@@ -438,7 +435,6 @@ def test_manager_service_uses_loopback_and_only_required_write_paths(tmp_path: P
     assert timer.stat().st_mode & 0o777 == 0o600
 
     (deploy / ".env").write_text(
-        "TANGLEARK_MANAGER_TOKEN=secret\n"
         'TANGLEARK_COMPOSE_COMMAND="sudo -n /usr/bin/docker compose"\n',
         encoding="utf-8",
     )
@@ -452,7 +448,6 @@ def test_manager_service_uses_loopback_and_only_required_write_paths(tmp_path: P
     assert "CapabilityBoundingSet=" not in operator_compose_content
 
     (deploy / ".env").write_text(
-        "TANGLEARK_MANAGER_TOKEN=secret\n"
         'TANGLEARK_MANAGER_RELOAD_COMMAND="sudo -n /usr/bin/docker compose restart '
         '--no-deps kiwix"\n',
         encoding="utf-8",
@@ -464,10 +459,7 @@ def test_manager_service_uses_loopback_and_only_required_write_paths(tmp_path: P
     )
     privileged_content = privileged_service.read_text(encoding="utf-8")
     assert "NoNewPrivileges=false" in privileged_content
-    assert (
-        f"ReadWritePaths={archive} {staging} {status} {auth_state.parent} /run/sudo"
-        in privileged_content
-    )
+    assert f"ReadWritePaths={archive} {staging} {status} /run/sudo" in privileged_content
     assert "CapabilityBoundingSet=CAP_DAC_OVERRIDE CAP_SETGID CAP_SETUID" in privileged_content
     assert "RestrictSUIDSGID=false" in privileged_content
 
@@ -487,7 +479,7 @@ def test_manager_service_uses_loopback_and_only_required_write_paths(tmp_path: P
 def test_manager_service_preserves_runnable_venv_interpreter(tmp_path: Path) -> None:
     deploy = tmp_path / "checkout" / "deploy"
     deploy.mkdir(parents=True)
-    (deploy / ".env").write_text("TANGLEARK_MANAGER_TOKEN=secret\n", encoding="utf-8")
+    (deploy / ".env").write_text("", encoding="utf-8")
     plan = setup_impl.SetupPlan(
         project_root=deploy.parent,
         archive_root=tmp_path / "archive",
@@ -515,7 +507,7 @@ def test_manager_service_preserves_runnable_venv_interpreter(tmp_path: Path) -> 
 def test_manager_service_rejects_relative_python_interpreter(tmp_path: Path) -> None:
     deploy = tmp_path / "checkout" / "deploy"
     deploy.mkdir(parents=True)
-    (deploy / ".env").write_text("TANGLEARK_MANAGER_TOKEN=secret\n", encoding="utf-8")
+    (deploy / ".env").write_text("", encoding="utf-8")
     plan = setup_impl.SetupPlan(
         project_root=deploy.parent,
         archive_root=tmp_path / "archive",
@@ -554,14 +546,14 @@ def test_systemd_quote_rejects_control_characters(control: str) -> None:
         setup_impl._systemd_quote(f"safe{control}ExecStart=/bin/false")
 
 
-@pytest.mark.parametrize("value", ("$HOME/bin/python", "${TANGLEARK_MANAGER_TOKEN}"))
+@pytest.mark.parametrize("value", ("$HOME/bin/python", "${TANGLEARK_SECRET}"))
 def test_systemd_quote_rejects_command_variables(value: str) -> None:
     with pytest.raises(SetupError, match=r"U\+0024"):
         setup_impl._systemd_quote(value)
 
 
 @pytest.mark.parametrize("path_role", ("interpreter", "project", "archive", "staging", "status"))
-@pytest.mark.parametrize("variable_text", ("$HOME", "${TANGLEARK_MANAGER_TOKEN}"))
+@pytest.mark.parametrize("variable_text", ("$HOME", "${TANGLEARK_SECRET}"))
 def test_manager_service_rejects_command_variables_before_install(
     tmp_path: Path, path_role: str, variable_text: str
 ) -> None:
@@ -583,7 +575,7 @@ def test_manager_service_rejects_command_variables_before_install(
         status_root = tainted / "status"
     deploy = project_root / "deploy"
     deploy.mkdir(parents=True)
-    (deploy / ".env").write_text("TANGLEARK_MANAGER_TOKEN=secret\n", encoding="utf-8")
+    (deploy / ".env").write_text("", encoding="utf-8")
     plan = setup_impl.SetupPlan(
         project_root=project_root,
         archive_root=archive_root,

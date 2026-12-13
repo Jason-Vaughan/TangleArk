@@ -1,4 +1,4 @@
-"""Real-browser proof for Settings password onboarding state transitions."""
+"""Real-browser proof for immediately usable password-free Settings controls."""
 
 from __future__ import annotations
 
@@ -45,64 +45,57 @@ def _server(handler: type[BaseHTTPRequestHandler]) -> Iterator[ThreadingHTTPServ
         thread.join(timeout=5)
 
 
-def _send(handler: BaseHTTPRequestHandler, status: int, body: bytes, content_type: str) -> None:
-    handler.send_response(status)
-    handler.send_header("Content-Type", content_type)
+def _send_json(handler: BaseHTTPRequestHandler, payload: object) -> None:
+    body = json.dumps(payload).encode()
+    handler.send_response(200)
+    handler.send_header("Content-Type", "application/json")
     handler.send_header("Content-Length", str(len(body)))
     handler.send_header("Cache-Control", "no-store")
     handler.end_headers()
     handler.wfile.write(body)
 
 
+def _software_status(*, automatic: bool = True) -> dict[str, object]:
+    return {
+        "automatic": automatic,
+        "offline": False,
+        "state": "current",
+        "message": "Up to date.",
+        "current_version": "v0.1.2",
+        "current_sha": "a" * 40,
+        "current_release_date": "2026-12-13",
+        "available_version": None,
+        "checked_at": "2026-12-13T19:00:00Z",
+        "last_result": "current",
+        "error": None,
+        "rollback": None,
+        "rollback_available": False,
+    }
+
+
 @pytest.mark.skipif(_chrome() is None, reason="Chrome/Chromium unavailable for Settings UX proof")
-def test_settings_access_clears_failures_and_hides_credentials_after_success() -> None:
+def test_settings_software_controls_are_immediately_usable_without_credentials() -> None:
     probe = """<script>
       window.addEventListener('DOMContentLoaded', () => {
         const waitFor = (condition, action) => condition()
           ? action()
           : setTimeout(() => waitFor(condition, action), 10);
-        waitFor(() => !document.querySelector('#confirm-row').hidden, () => {
-          document.querySelector('#settings-password').value = 'failed-password-value';
-          document.querySelector('#settings-confirmation').value = 'failed-password-value';
-          document.querySelector('#auth-submit').click();
-          waitFor(() => document.querySelector('#auth-status').textContent === 'rejected', () => {
-            document.body.dataset.failureCleared = String(
-              !document.querySelector('#settings-password').value
-              && !document.querySelector('#settings-confirmation').value
-              && !document.querySelector('#access-code').value
-            );
-            document.querySelector('#settings-password').value = 'friendly settings password';
-            document.querySelector('#settings-confirmation').value = 'friendly settings password';
-            document.querySelector('#auth-submit').click();
-            waitFor(
-              () => document.querySelector('#auth-status').textContent.startsWith('Signed in'),
-              () => {
-                document.body.dataset.signedFieldsHidden = String(
-                  document.querySelector('#password-row').hidden
-                  && document.querySelector('#confirm-row').hidden
-                  && document.querySelector('#legacy-row').hidden
-                  && document.querySelector('#auth-submit').hidden
-                );
-                document.body.dataset.successCleared = String(
-                  !document.querySelector('#settings-password').value
-                  && !document.querySelector('#settings-confirmation').value
-                  && !document.querySelector('#access-code').value
-                );
-                document.body.dataset.softwareUnlocked = String(
-                  !document.querySelector('#software-updates').classList.contains('settings-locked')
-                  && !document.querySelector('#software-check').disabled
-                  && !document.querySelector('#software-automatic').disabled
-                );
-                document.body.dataset.libraryControlsRemoved = String(
-                  !document.querySelector('#first-library')
-                  && !document.querySelector('#protected-settings')
-                  && !document.querySelector('#libraries')
-                  && !document.querySelector('#check-updates')
-                );
-              }
-            );
-          });
-        });
+        waitFor(
+          () => document.querySelector('#software-status').textContent.includes('State:'),
+          () => {
+          document.body.dataset.credentialUi = String(Boolean(
+            document.querySelector('#settings-auth, input[type="password"], #auth-submit')
+          ));
+          document.body.dataset.controlsReady = String(
+            !document.querySelector('#software-check').disabled
+            && !document.querySelector('#software-automatic').disabled
+          );
+          document.querySelector('#software-check').click();
+          const automatic = document.querySelector('#software-automatic');
+          automatic.checked = false;
+          automatic.dispatchEvent(new Event('change', {bubbles: true}));
+          },
+        );
       });
     </script>"""
     html = (
@@ -112,144 +105,43 @@ def test_settings_access_clears_failures_and_hides_credentials_after_success() -
     )
 
     class Handler(BaseHTTPRequestHandler):
-        attempts = 0
-        payloads: ClassVar[list[dict[str, object]]] = []
+        paths: ClassVar[list[str]] = []
 
         def do_GET(self) -> None:
             path = urlsplit(self.path).path
             if path == "/":
-                _send(self, 200, html, "text/html; charset=utf-8")
+                body, content_type = html, "text/html; charset=utf-8"
             elif path == "/manager.js":
-                _send(self, 200, manager_module._MANAGER_JS.encode(), "text/javascript")
+                body, content_type = manager_module._MANAGER_JS.encode(), "text/javascript"
             elif path == "/manager.css":
-                _send(self, 200, manager_module._MANAGER_CSS.encode(), "text/css")
-            elif path == "/api/auth/state":
-                _send(self, 200, b'{"mode":"setup"}', "application/json")
-            elif path == "/api/onboarding":
-                onboarding = {
-                    "demo_available": True,
-                    "library": {
-                        "id": "wikipedia_en_all_maxi",
-                        "identity": "wikipedia_en_all_maxi",
-                        "priority": 1,
-                        "name": "English Wikipedia",
-                        "description": "Offline encyclopedia.",
-                        "version": "2026-08",
-                        "size_bytes": 127_418_087_648,
-                    },
-                }
-                _send(self, 200, json.dumps(onboarding).encode(), "application/json")
-            elif path == "/api/libraries":
-                catalog = {
-                    "libraries": [
-                        {
-                            "id": "wikipedia_en_all_maxi",
-                            "name": "English Wikipedia",
-                            "description": "Offline encyclopedia.",
-                            "version": "2026-08",
-                            "size_bytes": 127_418_087_648,
-                            "update_frequency": "monthly",
-                            "update_pattern": (
-                                "Monthly (source-dependent; observed pattern, not guaranteed)"
-                            ),
-                            "last_catalog_release": "2026-08",
-                            "install_status": "cleared",
-                            "category": {
-                                "id": "knowledge_archival",
-                                "name": "Knowledge Archival",
-                                "description": "Durable general reference.",
-                                "priority": 2,
-                            },
-                            "update_available": True,
-                            "license": {"name": "CC BY-SA 4.0", "spdx": "CC-BY-SA-4.0"},
-                            "installed": [
-                                {
-                                    "collection_id": "wikipedia_en_all_maxi",
-                                    "version": "2026-01",
-                                    "size_bytes": 120_000_000_000,
-                                    "active": True,
-                                }
-                            ],
-                            "active_version": "2026-01",
-                        },
-                        {
-                            "id": "practical_cooking",
-                            "identity": "based.cooking_en_all",
-                            "priority": 2,
-                            "name": "Practical Cooking",
-                            "description": "Compact offline recipes.",
-                            "version": "2026-11",
-                            "size_bytes": 22_000_000,
-                            "update_frequency": "irregular",
-                            "update_pattern": (
-                                "Observed roughly quarterly/irregular; not a promised schedule"
-                            ),
-                            "last_catalog_release": "2026-11-09",
-                            "install_status": "review_pending",
-                            "review_note": "Install review pending — evidence is not yet cleared.",
-                            "category": {
-                                "id": "emergency_preparedness",
-                                "name": "Emergency Preparedness",
-                                "description": "Compact practical references.",
-                                "priority": 1,
-                            },
-                            "installed": [],
-                            "active_version": None,
-                            "update_available": False,
-                        },
-                    ]
-                }
-                _send(self, 200, json.dumps(catalog).encode(), "application/json")
+                body, content_type = manager_module._MANAGER_CSS.encode(), "text/css"
             elif path == "/api/status":
-                status = {
-                    "operation": {
-                        "state": "idle",
-                        "action": None,
-                        "collection_id": None,
-                        "detail": None,
-                    },
-                    "transfer": {},
-                    "capacity": {"free_bytes": 500_000_000_000},
-                    "offline_mode": False,
-                    "content_checked_at": "2026-12-12T04:00:00+00:00",
-                    "software_update": {
-                        "automatic": True,
-                        "offline": False,
-                        "state": "current",
-                        "message": "Up to date.",
-                        "current_version": "v0.1.1",
-                        "current_sha": "a" * 40,
-                        "current_release_date": "2026-12-10",
-                        "available_version": None,
-                        "checked_at": None,
-                        "last_result": "current",
-                        "error": None,
-                        "rollback": None,
-                        "rollback_available": False,
-                    },
-                }
-                _send(self, 200, json.dumps(status).encode(), "application/json")
+                _send_json(
+                    self,
+                    {"offline_mode": False, "software_update": _software_status()},
+                )
+                return
             else:
-                self.send_response(404)
-                self.end_headers()
-
-        def do_POST(self) -> None:
-            if urlsplit(self.path).path != "/api/auth/setup":
                 self.send_response(404)
                 self.end_headers()
                 return
-            length = int(self.headers.get("Content-Length", "0"))
-            Handler.payloads.append(json.loads(self.rfile.read(length)))
-            Handler.attempts += 1
-            if Handler.attempts == 1:
-                _send(self, 401, b'{"error":"rejected"}', "application/json")
+            self.send_response(200)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self) -> None:
+            path = urlsplit(self.path).path
+            self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            Handler.paths.append(path)
+            if path == "/api/software-updates/check":
+                _send_json(self, {"software_update": _software_status()})
+            elif path == "/api/software-updates/preference":
+                _send_json(self, {"software_update": _software_status(automatic=False)})
             else:
-                _send(
-                    self,
-                    200,
-                    b'{"bearer":"ephemeral-browser-session","csrf":"independent-csrf"}',
-                    "application/json",
-                )
+                self.send_response(404)
+                self.end_headers()
 
         def log_message(self, _format: str, *_args: object) -> None:
             return
@@ -264,10 +156,9 @@ def test_settings_access_clears_failures_and_hides_credentials_after_success() -
                 "--disable-default-apps",
                 "--disable-extensions",
                 "--disable-sync",
-                "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
                 "--no-first-run",
                 f"--user-data-dir={profile}",
-                "--virtual-time-budget=2000",
+                "--virtual-time-budget=2500",
                 "--dump-dom",
                 f"http://127.0.0.1:{server.server_port}/",
             ],
@@ -277,12 +168,8 @@ def test_settings_access_clears_failures_and_hides_credentials_after_success() -
             timeout=30,
         )
 
-    assert 'data-failure-cleared="true"' in completed.stdout
-    assert 'data-signed-fields-hidden="true"' in completed.stdout
-    assert 'data-success-cleared="true"' in completed.stdout
-    assert 'data-software-unlocked="true"' in completed.stdout
-    assert 'data-library-controls-removed="true"' in completed.stdout
-    assert Handler.payloads[-1] == {
-        "password": "friendly settings password",
-        "confirmation": "friendly settings password",
-    }
+    assert 'data-credential-ui="false"' in completed.stdout
+    assert 'data-controls-ready="true"' in completed.stdout
+    assert "/api/software-updates/check" in Handler.paths
+    assert "/api/software-updates/preference" in Handler.paths
+    assert not any("/auth/" in path for path in Handler.paths)

@@ -99,7 +99,9 @@ def test_header_and_offline_help_keep_the_mvp_contract_local() -> None:
     assert 'id="library-catalog-search"' in INDEX
     assert 'id="local-install-title">Local install</h3>' in INDEX
     assert "Local install is unavailable until secure import support is connected." in INDEX
-    assert 'id="local-install-unlock"' in INDEX
+    assert 'id="local-install-unlock"' not in INDEX
+    assert 'id="library-auth"' not in INDEX
+    assert 'id="library-password"' not in INDEX
     assert 'id="local-install-link"' not in INDEX
     assert "const realLibraries = libraries.filter" in INDEX
     assert 'aria-haspopup="dialog"' in INDEX
@@ -571,7 +573,9 @@ def test_library_projection_and_actions_follow_the_capability_contract() -> None
 
     assert 'fetch("/status/libraries.json"' in INDEX
     assert 'credentials: "same-origin"' in INDEX
-    assert '"X-TangleArk-CSRF": settingsCsrf' in INDEX
+    assert '"X-TangleArk-CSRF"' not in INDEX
+    assert "settingsCsrf" not in INDEX
+    assert "/settings/api/auth/" not in INDEX
     assert '"X-TangleArk-Collection-Id": library.id' in INDEX
     assert '"X-TangleArk-Request-Id": requestId' in INDEX
     assert '"Content-Type": "application/octet-stream"' in INDEX
@@ -587,7 +591,8 @@ def test_library_projection_and_actions_follow_the_capability_contract() -> None
     assert "operation.request_id === localUploadRequestId" in _function_source("ownsLocalImport")
     assert "await cancelLocalUpload();" in _function_source("performLibraryAction")
     assert "No library was activated" not in INDEX
-    assert "clearLibraryAuthSecrets();" in INDEX
+    assert "libraryAuth" not in INDEX
+    assert 'type="password"' not in INDEX
     assert "snapshot.removable" in INDEX
     assert "window.confirm" in INDEX
 
@@ -835,10 +840,10 @@ def test_drawer_progress_ignores_stale_transfer_for_partial_local_import() -> No
 
 @pytest.mark.skipif(
     _chrome() is None,
-    reason="Chrome/Chromium unavailable for cross-tab Settings session proof",
+    reason="Chrome/Chromium unavailable for direct password-free library proof",
 )
-def test_locked_download_rechecks_session_created_in_settings_tab() -> None:
-    """Resume a locked home action after another tab creates the Settings session."""
+def test_download_runs_directly_without_settings_credentials() -> None:
+    """Hydrate protected state and start a download without any credential UI or session."""
     requests: list[dict[str, object]] = []
     projection = {
         "schema": 1,
@@ -912,34 +917,24 @@ def test_locked_download_rechecks_session_created_in_settings_tab() -> None:
         },
     }
     probe = """<script>
-      let passwordPromptShown = false;
-      const authPanel = document.querySelector("#library-auth");
-      new MutationObserver(() => {
-        if (!authPanel.hidden) passwordPromptShown = true;
-      }).observe(authPanel, {attributes: true, attributeFilter: ["hidden"]});
-      const startCrossTabFlow = () => {
-        const locked = Array.from(document.querySelectorAll(".library-card button"))
-          .find((button) => button.textContent === "Unlock to download");
-        if (!locked) {
-          setTimeout(startCrossTabFlow, 50);
+      const startDirectFlow = () => {
+        const download = Array.from(document.querySelectorAll(".library-card button"))
+          .find((button) => button.textContent === "Download");
+        if (!download) {
+          setTimeout(startDirectFlow, 50);
           return;
         }
-        const settingsTab = document.createElement("a");
-        settingsTab.href = "/settings/test/create-session";
-        settingsTab.target = "_blank";
-        settingsTab.rel = "noopener";
-        document.body.append(settingsTab);
-        settingsTab.click();
-        setTimeout(() => locked.click(), 500);
+        download.click();
         setTimeout(() => {
-          document.body.dataset.crossTabPromptShown = String(passwordPromptShown);
-          document.body.dataset.crossTabPromptHidden = String(authPanel.hidden);
-          document.body.dataset.crossTabProtected = String(
+          document.body.dataset.directCredentialUi = String(Boolean(
+            document.querySelector('#library-auth, input[type="password"]')
+          ));
+          document.body.dataset.directProtected = String(
             !document.querySelector("#local-install-form").hidden
           );
-        }, 1800);
+        }, 800);
       };
-      setTimeout(startCrossTabFlow, 800);
+      setTimeout(startDirectFlow, 800);
     </script>"""
     instrumented = INDEX.replace("</body>", f"{probe}</body>").encode()
 
@@ -953,18 +948,9 @@ def test_locked_download_rechecks_session_created_in_settings_tab() -> None:
             self.end_headers()
             self.wfile.write(body)
 
-        def _authenticated(self) -> bool:
-            return "tangleark_settings_session=cross-tab" in self.headers.get("Cookie", "")
-
         def do_GET(self) -> None:
             path = urlsplit(self.path).path
-            requests.append(
-                {
-                    "path": path,
-                    "authenticated": self._authenticated(),
-                    "cookie": self.headers.get("Cookie"),
-                }
-            )
+            requests.append({"path": path})
             if path == "/":
                 _send(
                     self,
@@ -992,31 +978,9 @@ def test_locked_download_rechecks_session_created_in_settings_tab() -> None:
                         "release_version": "v0.1.2",
                     }
                 )
-            elif path == "/settings/test/create-session":
-                body = b"<script>window.close()</script>"
-                self.send_response(200)
-                self.send_header("Content-Type", "text/html; charset=utf-8")
-                self.send_header("Content-Length", str(len(body)))
-                self.send_header(
-                    "Set-Cookie",
-                    "tangleark_settings_session=cross-tab; HttpOnly; SameSite=Strict; "
-                    "Path=/settings/",
-                )
-                self.send_header("Content-Security-Policy", "script-src 'unsafe-inline'")
-                self.end_headers()
-                self.wfile.write(body)
-            elif path == "/settings/api/auth/state":
-                authenticated = self._authenticated()
-                self._json(
-                    {
-                        "mode": "password",
-                        "authenticated": authenticated,
-                        "csrf": "csrf-cross-tab-value" if authenticated else None,
-                    }
-                )
-            elif path == "/settings/api/status" and self._authenticated():
+            elif path == "/settings/api/status":
                 self._json(protected_status)
-            elif path == "/settings/api/libraries" and self._authenticated():
+            elif path == "/settings/api/libraries":
                 self._json(
                     {
                         "libraries": [
@@ -1040,19 +1004,14 @@ def test_locked_download_rechecks_session_created_in_settings_tab() -> None:
             requests.append(
                 {
                     "path": path,
-                    "authenticated": self._authenticated(),
-                    "csrf": self.headers.get("X-TangleArk-CSRF"),
+                    "origin": self.headers.get("Origin"),
                     "body": body,
                 }
             )
-            if (
-                path == "/settings/api/libraries/install"
-                and self._authenticated()
-                and self.headers.get("X-TangleArk-CSRF") == "csrf-cross-tab-value"
-            ):
+            if path == "/settings/api/libraries/install":
                 self._json({"operation": protected_status["operation"]}, status=202)
             else:
-                self._json({"error": "authentication rejected"}, status=403)
+                self._json({"error": "not found"}, status=404)
 
         def log_message(self, _format: str, *_args: object) -> None:
             return
@@ -1080,22 +1039,8 @@ def test_locked_download_rechecks_session_created_in_settings_tab() -> None:
             timeout=30,
         )
 
-    assert 'data-cross-tab-prompt-shown="false"' in completed.stdout
-    assert 'data-cross-tab-prompt-hidden="true"' in completed.stdout
-    assert 'data-cross-tab-protected="true"' in completed.stdout
-    auth_checks = [request for request in requests if request["path"] == "/settings/api/auth/state"]
-    assert auth_checks[0]["authenticated"] is False
-    assert any(request["authenticated"] is True for request in auth_checks[1:])
-    created_index = next(
-        index
-        for index, request in enumerate(requests)
-        if request["path"] == "/settings/test/create-session"
-    )
-    refreshed_index = next(
-        index
-        for index, request in enumerate(requests)
-        if request["path"] == "/settings/api/auth/state" and request["authenticated"] is True
-    )
+    assert 'data-direct-credential-ui="false"' in completed.stdout
+    assert 'data-direct-protected="true"' in completed.stdout
     protected_index = next(
         index for index, request in enumerate(requests) if request["path"] == "/settings/api/status"
     )
@@ -1104,21 +1049,20 @@ def test_locked_download_rechecks_session_created_in_settings_tab() -> None:
         for index, request in enumerate(requests)
         if request["path"] == "/settings/api/libraries/install"
     )
-    assert created_index < refreshed_index < protected_index < install_index
+    assert protected_index < install_index
     install = next(
         request for request in requests if request["path"] == "/settings/api/libraries/install"
     )
-    assert install["authenticated"] is True
-    assert install["csrf"] == "csrf-cross-tab-value"
-    assert not any(request["path"] == "/settings/api/auth/login" for request in requests)
+    assert install["origin"] == f"http://127.0.0.1:{server.server_port}"
+    assert not any("/auth/" in str(request["path"]) for request in requests)
 
 
 @pytest.mark.skipif(
     _chrome() is None,
     reason="Chrome/Chromium unavailable for unified Libraries drawer proof",
 )
-def test_unified_libraries_drawer_switches_searches_unlocks_and_gates_actions() -> None:
-    """Exercise the public projection, cookie auth, progress, removal and keyboard closure."""
+def test_unified_libraries_drawer_runs_direct_actions_and_gates_capabilities() -> None:
+    """Exercise direct catalog actions, progress, removal and keyboard closure."""
     requests: list[dict[str, object]] = []
     operation = {
         "operation_id": None,
@@ -1237,16 +1181,11 @@ def test_unified_libraries_drawer_switches_searches_unlocks_and_gates_actions() 
             ".library-card-meta"
           ).textContent;
           Array.from(cooking.querySelectorAll("button"))
-            .find((button) => button.textContent.includes("Unlock")).click();
-          document.querySelector("#library-password").value = "correct horse battery";
-          document.querySelector("#library-auth-form").requestSubmit();
+            .find((button) => button.textContent === "Download").click();
           setTimeout(() => {
-            document.body.dataset.drawerAuthenticated = String(
-              document.querySelector("#library-auth").hidden
-            );
-            document.body.dataset.drawerPasswordCleared = String(
-              document.querySelector("#library-password").value === ""
-            );
+            document.body.dataset.drawerCredentialUi = String(Boolean(
+              document.querySelector('#library-auth, input[type="password"]')
+            ));
             document.body.dataset.drawerLocalImport = String(
               !document.querySelector("#local-install-form").hidden
             );
@@ -1287,23 +1226,14 @@ def test_unified_libraries_drawer_switches_searches_unlocks_and_gates_actions() 
     instrumented = INDEX.replace("</body>", f"{probe}</body>").encode()
 
     class DrawerHandler(BaseHTTPRequestHandler):
-        def _json(self, payload: object, *, cookie: bool = False, status: int = 200) -> None:
+        def _json(self, payload: object, *, status: int = 200) -> None:
             body = json.dumps(payload).encode()
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
-            if cookie:
-                self.send_header(
-                    "Set-Cookie",
-                    "tangleark_settings_session=session; HttpOnly; SameSite=Strict; "
-                    "Path=/settings/",
-                )
             self.end_headers()
             self.wfile.write(body)
-
-        def _authenticated(self) -> bool:
-            return "tangleark_settings_session=session" in self.headers.get("Cookie", "")
 
         def do_GET(self) -> None:
             nonlocal running_reads
@@ -1333,15 +1263,7 @@ def test_unified_libraries_drawer_switches_searches_unlocks_and_gates_actions() 
             elif path == "/status/update.json":
                 self.send_response(404)
                 self.end_headers()
-            elif path == "/settings/api/auth/state":
-                self._json(
-                    {
-                        "mode": "password",
-                        "authenticated": self._authenticated(),
-                        "csrf": "csrf-session-value" if self._authenticated() else None,
-                    }
-                )
-            elif path == "/settings/api/status" and self._authenticated():
+            elif path == "/settings/api/status":
                 payload_operation = dict(operation)
                 if operation["state"] == "running":
                     running_reads += 1
@@ -1393,7 +1315,7 @@ def test_unified_libraries_drawer_switches_searches_unlocks_and_gates_actions() 
                         },
                     }
                 )
-            elif path == "/settings/api/libraries" and self._authenticated():
+            elif path == "/settings/api/libraries":
                 self._json(protected_libraries)
             else:
                 self.send_response(401 if path.startswith("/settings/api/") else 404)
@@ -1406,20 +1328,9 @@ def test_unified_libraries_drawer_switches_searches_unlocks_and_gates_actions() 
             record = {
                 "path": path,
                 "origin": self.headers.get("Origin"),
-                "csrf": self.headers.get("X-TangleArk-CSRF"),
-                "cookie": self.headers.get("Cookie"),
                 "body": body,
             }
             requests.append(record)
-            if path == "/settings/api/auth/login":
-                self._json({"authenticated": True, "csrf": "csrf-session-value"}, cookie=True)
-                return
-            if (
-                not self._authenticated()
-                or self.headers.get("X-TangleArk-CSRF") != "csrf-session-value"
-            ):
-                self._json({"error": "authentication rejected", "retryable": False}, status=403)
-                return
             if path == "/settings/api/libraries/install":
                 payload = json.loads(body)
                 operation.update(
@@ -1483,8 +1394,7 @@ def test_unified_libraries_drawer_switches_searches_unlocks_and_gates_actions() 
     assert 'data-drawer-switched="Offline · Based Cooking · Nov 2026"' in completed.stdout
     assert 'data-drawer-cards="1"' in completed.stdout
     assert "23 MB" in completed.stdout
-    assert 'data-drawer-authenticated="true"' in completed.stdout
-    assert 'data-drawer-password-cleared="true"' in completed.stdout
+    assert 'data-drawer-credential-ui="false"' in completed.stdout
     assert 'data-drawer-local-import="true"' in completed.stdout
     assert 'data-drawer-progress="true"' in completed.stdout
     assert 'data-drawer-progress-value="42"' in completed.stdout
@@ -1494,7 +1404,6 @@ def test_unified_libraries_drawer_switches_searches_unlocks_and_gates_actions() 
     assert 'data-drawer-remove="true"' in completed.stdout
     assert 'data-drawer-closed="true"' in completed.stdout
     assert 'data-drawer-focus="library-menu-label"' in completed.stdout
-    login = next(request for request in requests if request["path"] == "/settings/api/auth/login")
     install = next(
         request for request in requests if request["path"] == "/settings/api/libraries/install"
     )
@@ -1506,14 +1415,10 @@ def test_unified_libraries_drawer_switches_searches_unlocks_and_gates_actions() 
         for request in requests
         if request["path"] == "/settings/api/libraries/check-updates"
     )
-    assert login["csrf"] is None
     assert install["origin"] == expected_origin
-    assert install["csrf"] == "csrf-session-value"
-    assert "tangleark_settings_session=session" in str(install["cookie"])
     assert remove["origin"] == expected_origin
-    assert remove["csrf"] == "csrf-session-value"
     assert update_check["origin"] == expected_origin
-    assert update_check["csrf"] == "csrf-session-value"
+    assert not any("/auth/" in str(request["path"]) for request in requests)
 
 
 @pytest.mark.skipif(
@@ -1584,9 +1489,6 @@ def test_local_import_cancel_binds_receipt_and_polls_authoritative_terminal_stat
     probe = """<script>
       setTimeout(() => {
         document.querySelector("#library-menu").open = true;
-        document.querySelector("#local-install-unlock").click();
-        document.querySelector("#library-password").value = "correct horse battery";
-        document.querySelector("#library-auth-form").requestSubmit();
         setTimeout(() => {
           const input = document.querySelector("#local-install-file");
           const file = new File([new Uint8Array(1024 * 1024)], "reviewed.zim", {
@@ -1645,24 +1547,15 @@ def test_local_import_cancel_binds_receipt_and_polls_authoritative_terminal_stat
     instrumented = INDEX.replace("</body>", f"{probe}</body>").encode()
 
     class ImportRaceHandler(BaseHTTPRequestHandler):
-        def _json(self, payload: object, *, cookie: bool = False, status: int = 200) -> None:
+        def _json(self, payload: object, *, status: int = 200) -> None:
             body = json.dumps(payload).encode()
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
-            if cookie:
-                self.send_header(
-                    "Set-Cookie",
-                    "tangleark_settings_session=session; HttpOnly; SameSite=Strict; "
-                    "Path=/settings/",
-                )
             self.end_headers()
             with contextlib.suppress(BrokenPipeError, ConnectionResetError):
                 self.wfile.write(body)
-
-        def _authenticated(self) -> bool:
-            return "tangleark_settings_session=session" in self.headers.get("Cookie", "")
 
         def do_GET(self) -> None:
             nonlocal test_armed, armed_status_seen
@@ -1685,15 +1578,7 @@ def test_local_import_cancel_binds_receipt_and_polls_authoritative_terminal_stat
                 )
             elif path == "/status/libraries.json":
                 self._json(projection)
-            elif path == "/settings/api/auth/state":
-                self._json(
-                    {
-                        "mode": "password",
-                        "authenticated": self._authenticated(),
-                        "csrf": "csrf-session-value" if self._authenticated() else None,
-                    }
-                )
-            elif path == "/settings/api/status" and self._authenticated():
+            elif path == "/settings/api/status":
                 if test_armed and not armed_status_seen:
                     armed_status_seen = True
                 elif test_armed and operation["state"] == "idle":
@@ -1736,7 +1621,7 @@ def test_local_import_cancel_binds_receipt_and_polls_authoritative_terminal_stat
                         },
                     }
                 )
-            elif path == "/settings/api/libraries" and self._authenticated():
+            elif path == "/settings/api/libraries":
                 self._json(
                     {
                         "libraries": [
@@ -1771,16 +1656,6 @@ def test_local_import_cancel_binds_receipt_and_polls_authoritative_terminal_stat
                     "request_id": self.headers.get("X-TangleArk-Request-Id"),
                 }
             )
-            if path == "/settings/api/auth/login":
-                self.rfile.read(length)
-                self._json({"authenticated": True, "csrf": "csrf-session-value"}, cookie=True)
-                return
-            if (
-                not self._authenticated()
-                or self.headers.get("X-TangleArk-CSRF") != "csrf-session-value"
-            ):
-                self._json({"error": "authentication rejected"}, status=403)
-                return
             if path == "/settings/api/libraries/import":
                 owned_request_id = self.headers.get("X-TangleArk-Request-Id")
                 if scenario == "competitor":
@@ -1831,7 +1706,7 @@ def test_local_import_cancel_binds_receipt_and_polls_authoritative_terminal_stat
                 requests.append(
                     {
                         "path": path,
-                        "csrf": self.headers.get("X-TangleArk-CSRF"),
+                        "origin": self.headers.get("Origin"),
                         "payload": payload,
                         "phase": operation["phase"],
                         "import_response_sent": import_response_sent,
@@ -1917,7 +1792,7 @@ def test_local_import_cancel_binds_receipt_and_polls_authoritative_terminal_stat
     cancel = next(request for request in requests if "payload" in request)
     cancel_index = requests.index(cancel)
     assert cancel["payload"] == {"operation_id": "n" * 43}
-    assert cancel["csrf"] == "csrf-session-value"
+    assert cancel["origin"] == f"http://127.0.0.1:{server.server_port}"
     assert cancel["phase"] in {"receiving", "validating"}
     assert cancel["import_response_sent"] is False
     status_receipts = [

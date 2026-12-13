@@ -29,9 +29,7 @@ def test_release_health_probe_uses_validated_archive_host_for_search(
     root = tmp_path / "release"
     (root / "deploy").mkdir(parents=True)
     (root / "deploy/.env").write_text(
-        "TANGLEARK_MANAGER_TOKEN="
-        + "x" * 32
-        + "\nTANGLEARK_HOSTNAME=localhost\nTANGLEARK_PORT=8080\n",
+        "TANGLEARK_HOSTNAME=localhost\nTANGLEARK_PORT=8080\n",
         encoding="utf-8",
     )
     observed: list[tuple[str, str | None]] = []
@@ -78,9 +76,7 @@ def test_release_health_probe_rejects_host_header_injection_before_network(
     root = tmp_path / "release"
     (root / "deploy").mkdir(parents=True)
     (root / "deploy/.env").write_text(
-        "TANGLEARK_MANAGER_TOKEN="
-        + "x" * 32
-        + "\nTANGLEARK_HOSTNAME=localhost%0d%0aX-Injected:yes\n",
+        "TANGLEARK_HOSTNAME=localhost%0d%0aX-Injected:yes\n",
         encoding="utf-8",
     )
     monkeypatch.setattr(
@@ -98,7 +94,7 @@ def test_archive_success_uses_full_sha_slot_and_external_configuration(
 ) -> None:
     previous = tmp_path / "previous"
     (previous / "deploy").mkdir(parents=True)
-    env_bytes = b"TANGLEARK_PORT=8080\nTANGLEARK_MANAGER_TOKEN=" + (b"x" * 32) + b"\n"
+    env_bytes = b"TANGLEARK_PORT=8080\n"
     (previous / "deploy" / ".env").write_bytes(env_bytes)
     source = tmp_path / "source" / "tangleark-v0.1.2"
     (source / "deploy").mkdir(parents=True)

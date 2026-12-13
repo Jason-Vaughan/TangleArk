@@ -833,6 +833,262 @@ def test_drawer_progress_ignores_stale_transfer_for_partial_local_import() -> No
     assert _run_node(source) == [42, 42, None]
 
 
+def test_every_locked_library_entry_point_refreshes_the_settings_session() -> None:
+    """Do not trust stale in-memory auth before download, update, or local import entry."""
+    refresh = _function_source("refreshSettingsSessionForAction")
+    assert 'settingsRequest("/auth/state")' in refresh
+    assert "settingsAuthMode = state.mode" in refresh
+    assert "settingsCsrf = state.csrf" in refresh
+    assert "if (!state.authenticated)" in refresh
+    assert "showLibraryAuth();" in refresh
+    assert "await refreshProtectedLibraries();" in refresh
+
+    assert "refreshSettingsSessionForAction" in _function_source("performLibraryAction")
+    assert "refreshSettingsSessionForAction" in _function_source("checkLibraryUpdates")
+    assert "() => performLibraryAction(library, installed ? \"update\" : \"install\")" in INDEX
+    assert (
+        'localInstallUnlock.addEventListener("click", async () => {' in INDEX
+        and 'refreshSettingsSessionForAction({ action: "import" })' in INDEX
+    )
+
+
+@pytest.mark.skipif(
+    _chrome() is None,
+    reason="Chrome/Chromium unavailable for cross-tab Settings session proof",
+)
+def test_locked_download_rechecks_cookie_session_created_after_page_load() -> None:
+    """Reuse a Settings session created in another tab without showing the password prompt."""
+    requests: list[dict[str, object]] = []
+    projection = {
+        "schema": 1,
+        "generated_at": "2026-12-13T12:00:00Z",
+        "settings": {"available": True, "url": "/settings/"},
+        "capabilities": {
+            "catalog": True,
+            "install": True,
+            "update": True,
+            "remove": True,
+            "activate": True,
+            "cancel": True,
+            "local_library_import": {"contract_version": 1, "enabled": True},
+        },
+        "libraries": [
+            {
+                "id": "practical_cooking",
+                "identity": "based.cooking_en_all",
+                "version": "2026-11",
+                "name": "Practical Cooking",
+                "description": "Compact practical recipes.",
+                "size_bytes": 23_023_253,
+                "category": {"id": "preparedness", "name": "Preparedness"},
+                "update_frequency": "irregular",
+                "license": "Unlicense",
+                "attribution": "Based Cooking contributors",
+            }
+        ],
+    }
+    protected_status = {
+        "capabilities": {
+            "contract_version": 1,
+            "library_actions": {
+                "install": True,
+                "update": True,
+                "remove": True,
+                "activate": True,
+                "cancel": True,
+            },
+            "local_library_import": {
+                "contract_version": 1,
+                "enabled": True,
+                "path": "/settings/api/libraries/import",
+                "method": "POST",
+                "content_type": "application/octet-stream",
+                "requires_content_length": True,
+                "max_request_bytes": 200_000_000,
+                "stream_buffer_bytes": 1_048_576,
+            },
+        },
+        "operation": {
+            "operation_id": None,
+            "request_id": None,
+            "cancellable": False,
+            "state": "idle",
+            "action": None,
+            "collection_id": None,
+            "version": None,
+            "phase": None,
+            "expected_bytes": None,
+            "received_bytes": 0,
+            "detail": None,
+            "error_code": None,
+            "retryable": False,
+        },
+        "capacity": {
+            "free_bytes": 400_000_000,
+            "total_bytes": 800_000_000,
+            "budget_bytes": 700_000_000,
+        },
+    }
+    protected_libraries = {
+        "libraries": [
+            {
+                "id": "practical_cooking",
+                "installed": [],
+                "active_version": None,
+                "update_available": False,
+            }
+        ]
+    }
+    probe = """<script>
+      setTimeout(async () => {
+        const unlock = Array.from(document.querySelectorAll(".library-card button"))
+          .find((button) => button.textContent === "Unlock to download");
+        document.body.dataset.initiallyLocked = String(Boolean(unlock));
+        await fetch("/settings/test-authenticate", {credentials: "same-origin"});
+        unlock.click();
+        setTimeout(() => {
+          document.body.dataset.authPromptHidden = String(
+            document.querySelector("#library-auth").hidden
+          );
+          document.body.dataset.protectedControlsVisible = String(Array.from(
+            document.querySelectorAll(".library-card button")
+          ).some((button) => button.textContent === "Download"));
+        }, 1200);
+      }, 900);
+    </script>"""
+    instrumented = INDEX.replace("</body>", f"{probe}</body>").encode()
+
+    class SessionRefreshHandler(BaseHTTPRequestHandler):
+        def _json(self, payload: object, *, cookie: bool = False, status: int = 200) -> None:
+            body = json.dumps(payload).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            if cookie:
+                self.send_header(
+                    "Set-Cookie",
+                    "tangleark_settings_session=session; HttpOnly; SameSite=Strict; "
+                    "Path=/settings/",
+                )
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _authenticated(self) -> bool:
+            return "tangleark_settings_session=session" in self.headers.get("Cookie", "")
+
+        def do_GET(self) -> None:
+            path = urlsplit(self.path).path
+            if path == "/":
+                _send(
+                    self,
+                    instrumented,
+                    "text/html; charset=utf-8",
+                    "default-src 'self'; script-src 'self' 'unsafe-inline'; "
+                    "style-src 'self' 'unsafe-inline'; connect-src 'self'; "
+                    "frame-src 'self'; object-src 'none'; base-uri 'none'",
+                )
+            elif path == "/catalog/v2/entries":
+                _send(
+                    self,
+                    b"<?xml version='1.0'?><feed xmlns='http://www.w3.org/2005/Atom'/>",
+                    "application/atom+xml",
+                    "default-src 'none'",
+                )
+            elif path == "/status/libraries.json":
+                self._json(projection)
+            elif path == "/settings/test-authenticate":
+                self._json({"ok": True}, cookie=True)
+            elif path == "/settings/api/auth/state":
+                authenticated = self._authenticated()
+                requests.append({"path": path, "authenticated": authenticated})
+                self._json(
+                    {
+                        "mode": "password",
+                        "authenticated": authenticated,
+                        "csrf": "csrf-session-value" if authenticated else None,
+                    }
+                )
+            elif path == "/settings/api/status" and self._authenticated():
+                self._json(protected_status)
+            elif path == "/settings/api/libraries" and self._authenticated():
+                self._json(protected_libraries)
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+        def do_POST(self) -> None:
+            path = urlsplit(self.path).path
+            length = int(self.headers.get("Content-Length", "0"))
+            body = self.rfile.read(length)
+            requests.append(
+                {
+                    "path": path,
+                    "csrf": self.headers.get("X-TangleArk-CSRF"),
+                    "authenticated": self._authenticated(),
+                    "body": json.loads(body),
+                }
+            )
+            if (
+                path == "/settings/api/libraries/install"
+                and self._authenticated()
+                and self.headers.get("X-TangleArk-CSRF") == "csrf-session-value"
+            ):
+                self._json({"ok": True})
+            else:
+                self._json({"error": "rejected"}, status=403)
+
+        def log_message(self, _format: str, *_args: object) -> None:
+            return
+
+    with _server(SessionRefreshHandler) as server, tempfile.TemporaryDirectory() as profile:
+        completed = subprocess.run(
+            [
+                _chrome() or "",
+                "--headless=new",
+                "--disable-background-networking",
+                "--disable-component-update",
+                "--disable-default-apps",
+                "--disable-extensions",
+                "--disable-sync",
+                "--no-first-run",
+                f"--user-data-dir={profile}",
+                "--virtual-time-budget=4000",
+                "--dump-dom",
+                f"http://127.0.0.1:{server.server_port}/",
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+
+    assert 'data-initially-locked="true"' in completed.stdout
+    assert 'data-auth-prompt-hidden="true"' in completed.stdout
+    assert 'data-protected-controls-visible="true"' in completed.stdout
+    auth_reads = [request for request in requests if request["path"] == "/settings/api/auth/state"]
+    assert auth_reads == [
+        {"path": "/settings/api/auth/state", "authenticated": False},
+        {"path": "/settings/api/auth/state", "authenticated": True},
+    ]
+    installs = [
+        request for request in requests
+        if request["path"] == "/settings/api/libraries/install"
+    ]
+    assert installs == [
+        {
+            "path": "/settings/api/libraries/install",
+            "csrf": "csrf-session-value",
+            "authenticated": True,
+            "body": {
+                "collection_id": "practical_cooking",
+                "target_version": "2026-11",
+                "target_size_bytes": 23_023_253,
+            },
+        }
+    ]
+
+
 @pytest.mark.skipif(
     _chrome() is None,
     reason="Chrome/Chromium unavailable for unified Libraries drawer proof",

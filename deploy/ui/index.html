@@ -2100,6 +2100,33 @@
           libraryAccessCode.value = "";
         }
 
+        async function refreshSettingsSessionForAction(pending) {
+          if (settingsCsrf) return true;
+          pendingLibraryAction = pending;
+          let state;
+          try {
+            state = authState(await settingsRequest("/auth/state"));
+            if (!state) throw new Error("Settings authentication is unavailable.");
+          } catch (error) {
+            pendingLibraryAction = null;
+            libraryCatalogStatus.textContent = error.message;
+            return false;
+          }
+          settingsAuthMode = state.mode;
+          settingsCsrf = state.csrf;
+          if (!state.authenticated) {
+            showLibraryAuth();
+            return false;
+          }
+          await refreshProtectedLibraries();
+          if (!settingsCsrf || !authenticatedStatus) {
+            pendingLibraryAction = null;
+            return false;
+          }
+          pendingLibraryAction = null;
+          return true;
+        }
+
         function actionGate(name) {
           return publicLibraryProjection?.capabilities[name] === true
             && authenticatedStatus?.capabilities.library_actions[name] === true;
@@ -2145,11 +2172,7 @@
         }
 
         async function performLibraryAction(library, action, snapshot = null) {
-          if (!settingsCsrf) {
-            pendingLibraryAction = { library, action, snapshot };
-            showLibraryAuth();
-            return;
-          }
+          if (!settingsCsrf && !await refreshSettingsSessionForAction({ library, action, snapshot })) return;
           let path;
           let payload;
           if (action === "install" || action === "update") {
@@ -2203,11 +2226,7 @@
         }
 
         async function checkLibraryUpdates() {
-          if (!settingsCsrf) {
-            pendingLibraryAction = { action: "check-updates" };
-            showLibraryAuth();
-            return;
-          }
+          if (!settingsCsrf && !await refreshSettingsSessionForAction({ action: "check-updates" })) return;
           if (!actionGate("update")) {
             libraryCatalogStatus.textContent = "Online content update checks are unavailable.";
             return;
@@ -2328,10 +2347,7 @@
                 if (projection.capabilities[gate]) {
                   actions.append(actionButton(
                     installed ? "Unlock to check updates" : "Unlock to download",
-                    () => {
-                      pendingLibraryAction = { library, action: installed ? "update" : "install", snapshot: null };
-                      showLibraryAuth();
-                    }
+                    () => performLibraryAction(library, installed ? "update" : "install")
                   ));
                 }
               } else {
@@ -2936,9 +2952,10 @@
             libraryAuthSubmit.disabled = false;
           }
         });
-        localInstallUnlock.addEventListener("click", () => {
-          pendingLibraryAction = { action: "import" };
-          showLibraryAuth();
+        localInstallUnlock.addEventListener("click", async () => {
+          if (!await refreshSettingsSessionForAction({ action: "import" })) return;
+          renderLocalInstall();
+          localInstallFile.focus({ preventScroll: true });
         });
         localInstallCancel.addEventListener("click", cancelLocalUpload);
         localInstallForm.addEventListener("submit", async (event) => {

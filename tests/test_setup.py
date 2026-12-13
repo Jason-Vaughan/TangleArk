@@ -161,6 +161,7 @@ def test_configure_is_idempotent_without_generating_settings_credentials(
         for name, value in retired_sharing_values.items():
             stream.write(f"{name}={value}\n")
         stream.write("TANGLEARK_BROWSER_MANAGER_URL=https://settings.ark.example.test/settings/\n")
+        stream.write("TANGLEARK_CONTENT_HOSTNAME=content.ark.example.test\n")
         stream.write("TANGLEARK_MANAGER_ORIGIN=https://settings.ark.example.test\n")
         stream.write('TANGLEARK_COMPOSE_COMMAND="sudo -n /usr/bin/docker compose"\n')
         stream.write(
@@ -173,6 +174,7 @@ def test_configure_is_idempotent_without_generating_settings_credentials(
         assert f"{name}=" not in configured
     assert "TANGLEARK_BROWSER_MANAGER_URL=https://settings.ark.example.test/settings/" in configured
     assert "TANGLEARK_MANAGER_ORIGIN=https://settings.ark.example.test" in configured
+    assert "TANGLEARK_CONTENT_HOSTNAME=content.ark.example.test" in configured
     assert 'TANGLEARK_COMPOSE_COMMAND="sudo -n /usr/bin/docker compose"' in configured
     assert (
         'TANGLEARK_MANAGER_RELOAD_COMMAND="sudo -n /usr/bin/docker compose restart '
@@ -332,6 +334,12 @@ def test_start_uses_only_images_pulled_during_the_validated_phase(
             "TANGLEARK_MANAGER_ORIGIN=http://ark.example.test",
             "TANGLEARK_BROWSER_MANAGER_URL=http://ark.example.test/settings/",
         ],
+        [
+            "TANGLEARK_HOSTNAME=ark.example.test",
+            "TANGLEARK_CONTENT_HOSTNAME=ark.example.test",
+            "TANGLEARK_MANAGER_ORIGIN=https://ark.example.test",
+            "TANGLEARK_BROWSER_MANAGER_URL=https://ark.example.test/settings/",
+        ],
     ],
 )
 def test_remote_readiness_fails_without_exact_distinct_origin_settings_route(
@@ -348,16 +356,15 @@ def test_remote_readiness_accepts_a_distinct_external_https_origin(tmp_path: Pat
     env_path = tmp_path / ".env"
     env_path.write_text(
         "TANGLEARK_HOSTNAME=ark.example.test\n"
-        "TANGLEARK_MANAGER_ORIGIN=https://settings.ark.example.test\n"
-        "TANGLEARK_BROWSER_MANAGER_URL=https://settings.ark.example.test/settings/\n",
+        "TANGLEARK_CONTENT_HOSTNAME=content.ark.example.test\n"
+        "TANGLEARK_MANAGER_ORIGIN=https://ark.example.test\n"
+        "TANGLEARK_BROWSER_MANAGER_URL=https://ark.example.test/settings/\n",
         encoding="utf-8",
     )
 
     environment = setup_impl._ensure_deployment_authorities(env_path)
 
-    assert environment["TANGLEARK_BROWSER_MANAGER_URL"] == (
-        "https://settings.ark.example.test/settings/"
-    )
+    assert environment["TANGLEARK_BROWSER_MANAGER_URL"] == ("https://ark.example.test/settings/")
 
 
 def test_checkout_release_commit_fails_closed_without_valid_identity(
@@ -405,7 +412,7 @@ def test_manager_service_uses_loopback_and_only_required_write_paths(tmp_path: P
 
     assert "manager serve" in content
     assert "--archive-origin http://127.0.0.1:8080" in content
-    assert "--archive-host-header localhost" in content
+    assert "--archive-host-header content.localhost" in content
     assert "--zimcheck zimcheck" in content
     assert "--auth-state" not in content
     assert "--host" not in content

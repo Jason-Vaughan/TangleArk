@@ -7,8 +7,8 @@ All notable changes to this project are documented here. Format: [Keep a Changel
 ### Removed
 - Remove the Settings password/access-code/session system and all unlock gates so library lifecycle
   and software-update preferences are immediately usable, while preserving exact-origin mutation
-  checks, requiring remote Settings on a dedicated HTTPS origin distinct from reader/archive
-  content, and retaining all download integrity and release-signature verification.
+  checks, keeping the trusted shell/Settings/API origin distinct from Kiwix/ZIM content, and
+  retaining all download integrity and release-signature verification.
 
 ### Fixed
 - Install authenticated offline updates from the manifested hash-locked requirements and local

@@ -444,7 +444,7 @@ def test_public_status_parsers_accept_only_the_locked_shapes() -> None:
         {"schema_version": 1, "state": "ready", "percent": 100},
     ]
     source = f"""
-      const location = {{ origin: "https://reader.example" }};
+      const location = {{ origin: "https://settings.example" }};
       {_function_source("exactObject")}
       {_function_source("canonicalSettingsURL")}
       {_function_source("managerStatus")}
@@ -522,12 +522,12 @@ def test_settings_url_accepts_only_https_settings_path_or_loopback_http_root() -
         None,
     ]
     source = f"""
-      const location = {{ origin: "https://reader.example" }};
+      const location = {{ origin: "https://settings.example" }};
       {_function_source("canonicalSettingsURL")}
       const vectors = {json.dumps(vectors)};
       console.log(JSON.stringify(vectors.map(canonicalSettingsURL)));
     """
-    assert _run_node(source) == vectors[:5] + [None] * (len(vectors) - 5)
+    assert _run_node(source) == [vectors[0], None, *vectors[2:5]] + [None] * (len(vectors) - 5)
 
 
 def test_library_projection_and_actions_follow_the_capability_contract() -> None:

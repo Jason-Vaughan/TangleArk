@@ -138,10 +138,10 @@ def test_settings_credits_visual_works_with_a_safe_external_link() -> None:
 def test_settings_links_back_to_the_public_https_library(tmp_path: Path) -> None:
     config = _manager_config(
         tmp_path,
-        manager_origin="https://settings.ark.example.test:8443",
-        browser_manager_url="https://settings.ark.example.test:8443/settings/",
+        manager_origin="https://ark.example.test:8443",
+        browser_manager_url="https://ark.example.test:8443/settings/",
         archive_origin="http://127.0.0.1:8080",
-        archive_host_header="ark.example.test:8443",
+        archive_host_header="content.ark.example.test:8443",
     )
 
     html = _manager_html(config)
@@ -499,9 +499,9 @@ def test_public_library_projection_is_reviewed_bounded_and_contains_no_private_s
     config = _manager_config(
         tmp_path,
         registry_path=_tiny_registry(tmp_path, payload),
-        manager_origin="https://settings.ark.example.test",
-        browser_manager_url="https://settings.ark.example.test/settings/",
-        archive_host_header="ark.example.test",
+        manager_origin="https://ark.example.test",
+        browser_manager_url="https://ark.example.test/settings/",
+        archive_host_header="content.ark.example.test",
     )
     ManagerState(config)
 
@@ -1441,7 +1441,7 @@ def test_hostile_top_level_archive_origin_cannot_mutate_manager(
         method="POST",
         headers={
             "Content-Type": "application/json",
-            "Origin": "https://reader.example.test",
+            "Origin": "https://content.ark.example.test",
         },
     )
 

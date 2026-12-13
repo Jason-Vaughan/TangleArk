@@ -75,9 +75,10 @@ full-text search still work. That is the Archive-Only mode, by construction.
    content hashes, a new ZIM release re-embeds only changed passages.
 
 **Security posture:** archives are untrusted input. Caddy is the read-only archive entry and the
-manager is a separate loopback listener with strict Host and exact-origin CSRF enforcement. Any
-remote publication uses a dedicated HTTPS origin distinct from the reader/archive origin. Its
-controls are immediately usable without a user credential or unlock flow.
+manager is a separate loopback listener with strict Host and exact-origin CSRF enforcement. The
+trusted shell, Libraries drawer, Settings, and manager API share the app origin; Kiwix/ZIM article
+content uses a distinct origin with no mutation CORS access. Controls are immediately usable
+without a user credential or unlock flow.
 Retrieved text is passed to the LLM as quoted data, never as instructions; the retriever has no
 side-effecting tools. Containers run as non-root with read-only archive mounts. V1 has no built-in
 public tunnel: archive serving is loopback by default and setup permits LAN binding only through its

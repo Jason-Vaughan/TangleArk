@@ -170,9 +170,8 @@ version of `zimcheck` before committing it.
 ## Privileged service origins
 
 Archive pages are untrusted content. `/api` and `/admin` are placeholders returning `503`, not
-future same-origin service endpoints. Settings already uses a separate loopback listener; any
-remote publication must use a dedicated HTTPS origin distinct from the reader/archive origin so
-JavaScript in a ZIM cannot make exact-origin mutation requests to it. Any future privileged service
-must preserve that origin split.
+future content-origin service endpoints. The trusted shell, Libraries drawer, Settings, and manager
+API use the app origin; Kiwix/ZIM content uses the configured distinct content hostname and receives
+no mutation CORS access. Any future privileged service must preserve that origin split.
 The accepted decision and migration constraint are recorded in
 [`ADR 0002`](../decisions/0002-separate-privileged-service-origin.md).

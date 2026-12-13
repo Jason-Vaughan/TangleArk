@@ -40,11 +40,11 @@ For a non-sensitive hardening suggestion, open a normal issue without private de
   separate gates.
 - ZIM archives, article HTML and extracted text are hostile input even after checksum and
   structural validation. Archive content stays on a read-only origin without manager credentials.
-- The manager is a separate loopback origin and any remote publication must use a dedicated HTTPS
-  origin distinct from the reader/archive origin. Settings and library controls do not use
-  usernames, passwords, access codes, browser sessions, or unlock prompts. Mutations require the
-  exact allowed manager origin; download and update integrity/signature verification remains
-  mandatory.
+- The trusted TangleArk shell, Libraries drawer, Settings, and manager API share the trusted app
+  origin. Kiwix/ZIM article content uses a distinct hostile-content origin and receives no mutation
+  CORS access. Settings and library controls do not use usernames, passwords, access codes, browser
+  sessions, or unlock prompts. Mutations require the exact trusted app origin; download and update
+  integrity/signature verification remains mandatory.
 - V1 is loopback-first and has no built-in public tunnel. An explicitly configured LAN listener is
   a deployment decision and does not add authentication or firewall policy.
 - Future AI/RAG features must treat retrieved corpus text as quoted data, never as instructions.

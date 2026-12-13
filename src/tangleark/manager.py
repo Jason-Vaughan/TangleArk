@@ -1216,14 +1216,16 @@ def validate_browser_manager_route(manager_url: str | None, manager_origin: str)
 
 
 def _validate_browser_publication(config: ManagerConfig) -> tuple[str, str]:
-    """Validate Settings against both the manager listener and public reader origin."""
+    """Validate trusted Settings against the separately hosted archive-content origin."""
     settings_url, prefix = validate_browser_manager_route(
         config.browser_manager_url, config.manager_origin
     )
     if urlsplit(settings_url).scheme == "https":
-        reader_url = _browser_library_url(config)
-        if _origin_identity(settings_url) == _origin_identity(reader_url):
-            raise ManagerError("remote Settings must use an HTTPS origin distinct from the reader")
+        content_url = _browser_content_url(config)
+        if _origin_identity(settings_url) == _origin_identity(content_url):
+            raise ManagerError(
+                "remote Settings must use an HTTPS origin distinct from archive content"
+            )
     return settings_url, prefix
 
 
@@ -1876,30 +1878,12 @@ def _manager_js(config: ManagerConfig) -> str:
 
 
 def _browser_library_url(config: ManagerConfig) -> str:
-    """Return the browser-visible reader URL for local or HTTPS deployments."""
+    """Return the browser-visible trusted app-shell URL."""
     manager_url = config.browser_manager_url
     if manager_url:
         parsed_manager = urlsplit(manager_url)
         if parsed_manager.scheme == "https":
-            parsed_host = urlsplit(f"//{config.archive_host_header}")
-            try:
-                port = parsed_host.port
-            except ValueError as error:
-                raise ManagerError("archive Host header contains an invalid port") from error
-            if (
-                not parsed_host.hostname
-                or parsed_host.username is not None
-                or parsed_host.password is not None
-                or parsed_host.path
-                or parsed_host.query
-                or parsed_host.fragment
-            ):
-                raise ManagerError("archive Host header is invalid")
-            host = parsed_host.hostname
-            authority = f"[{host}]" if ":" in host else host
-            if port is not None:
-                authority += f":{port}"
-            return f"https://{authority}/"
+            return f"{parsed_manager.scheme}://{parsed_manager.netloc}/"
     parsed_archive = urlsplit(config.archive_origin)
     if (
         parsed_archive.scheme not in {"http", "https"}
@@ -1911,6 +1895,31 @@ def _browser_library_url(config: ManagerConfig) -> str:
         or parsed_archive.fragment
     ):
         raise ManagerError("archive origin must be a credential-free HTTP(S) origin")
+    return config.archive_origin.rstrip("/") + "/"
+
+
+def _browser_content_url(config: ManagerConfig) -> str:
+    """Return the browser-visible untrusted archive-content origin."""
+    if config.browser_manager_url and urlsplit(config.browser_manager_url).scheme == "https":
+        parsed_host = urlsplit(f"//{config.archive_host_header}")
+        try:
+            port = parsed_host.port
+        except ValueError as error:
+            raise ManagerError("archive Host header contains an invalid port") from error
+        if (
+            not parsed_host.hostname
+            or parsed_host.username is not None
+            or parsed_host.password is not None
+            or parsed_host.path
+            or parsed_host.query
+            or parsed_host.fragment
+        ):
+            raise ManagerError("archive Host header is invalid")
+        host = parsed_host.hostname
+        authority = f"[{host}]" if ":" in host else host
+        if port is not None:
+            authority += f":{port}"
+        return f"https://{authority}/"
     return config.archive_origin.rstrip("/") + "/"
 
 

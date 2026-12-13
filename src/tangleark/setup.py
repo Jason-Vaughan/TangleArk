@@ -33,7 +33,7 @@ class SetupError(RuntimeError):
 _HOSTNAME = re.compile(r"^(?:localhost|[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?)$")
 _ZIMCHECK_VERSION = re.compile(r"(?<!\S)zim-tools\s+3\.8\.0(?=\s|$)")
 _FIXTURE_SHA256 = "a36bd6cbca9227b8f2428aa542b0c3f5e5c919d797d0bdcd346287a4bbe70b4c"
-_RELEASE_COMPOSE_SHA256 = "cf64e59f7acf3c160071d57f3aa669cdde38da3dbb19a95fd1c0775aa4e47486"
+_RELEASE_COMPOSE_SHA256 = "4a322ca0e7a33dafec9cdb8902904079cb65a57fa987a347f37a184a31192393"
 _RELEASE_OFFLINE_COMPOSE_SHA256 = "57aad1b5b64616f5db06dd0f330ec9136f153d081ecc9e2fe419c0c60d64d3f8"
 _ROLLBACK_COMPOSE_SHA256 = {
     "2e6a3d02e6a6eccee27697989ae1c762647b3060": (
@@ -190,6 +190,7 @@ def configure(plan: SetupPlan, *, hostname: str = "localhost") -> Path:
         raise SetupError("TANGLEARK_COMPOSE_PROJECT is invalid")
     for optional in (
         "TANGLEARK_BROWSER_MANAGER_URL",
+        "TANGLEARK_CONTENT_HOSTNAME",
         "TANGLEARK_MANAGER_ORIGIN",
         "TANGLEARK_MANAGER_RELOAD_COMMAND",
     ):
@@ -309,6 +310,9 @@ def install_manager_service(
     hostname = environment.get("TANGLEARK_HOSTNAME", "localhost")
     if not _HOSTNAME.fullmatch(hostname):
         raise SetupError("deploy/.env contains an invalid TANGLEARK_HOSTNAME")
+    content_hostname = environment.get("TANGLEARK_CONTENT_HOSTNAME", "content.localhost")
+    if not _HOSTNAME.fullmatch(content_hostname):
+        raise SetupError("deploy/.env contains an invalid TANGLEARK_CONTENT_HOSTNAME")
     reload_command = environment.get("TANGLEARK_MANAGER_RELOAD_COMMAND")
     if reload_command:
         try:
@@ -342,7 +346,7 @@ def install_manager_service(
         "--archive-origin",
         f"http://127.0.0.1:{plan.port}",
         "--archive-host-header",
-        hostname,
+        content_hostname,
         "--deploy-root",
         str(root / "deploy"),
         "--zimcheck",
@@ -791,14 +795,21 @@ def _ensure_deployment_authorities(env_path: Path) -> dict[str, str]:
     if not environment["TANGLEARK_RELEASE_INSTALLED_AT"]:
         raise SetupError("TANGLEARK_RELEASE_INSTALLED_AT is invalid")
     hostname = environment.get("TANGLEARK_HOSTNAME", "localhost").lower().rstrip(".")
+    content_hostname = environment.get("TANGLEARK_CONTENT_HOSTNAME")
     manager_url = environment.get("TANGLEARK_BROWSER_MANAGER_URL")
     manager_origin = environment.get("TANGLEARK_MANAGER_ORIGIN")
     remote_browser = hostname != "localhost"
     if remote_browser or manager_url is not None or manager_origin is not None:
         if not manager_origin:
             raise SetupError(
-                "remote readiness requires TANGLEARK_MANAGER_ORIGIN for a distinct HTTPS origin"
+                "remote readiness requires TANGLEARK_MANAGER_ORIGIN for the trusted app origin"
             )
+        if remote_browser and not content_hostname:
+            raise SetupError(
+                "remote readiness requires TANGLEARK_CONTENT_HOSTNAME for untrusted archive content"
+            )
+        if content_hostname and not _HOSTNAME.fullmatch(content_hostname):
+            raise SetupError("remote readiness requires a valid TANGLEARK_CONTENT_HOSTNAME")
         try:
             validated_url, _prefix = validate_browser_manager_route(manager_url, manager_origin)
         except ManagerError as error:
@@ -811,10 +822,13 @@ def _ensure_deployment_authorities(env_path: Path) -> dict[str, str]:
         if remote_browser and (
             parsed.scheme != "https"
             or parsed.hostname is None
-            or (parsed.hostname.lower() == hostname and settings_port == 443)
+            or parsed.hostname.lower() != hostname
+            or settings_port != 443
+            or content_hostname.lower().rstrip(".") == hostname
         ):
             raise SetupError(
-                "remote readiness requires Settings on an HTTPS origin distinct from the reader"
+                "remote readiness requires a trusted app/Settings origin "
+                "distinct from archive content"
             )
     if changed:
         atomic_write(

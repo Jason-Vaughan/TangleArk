@@ -35,13 +35,13 @@ identifies the library while the compact status reports only readiness and snaps
 
 ## Operator and network boundary
 
-Archive pages are active, untrusted content. They remain on the read-only browser origin and have
-no same-origin access to management. The operator manager binds loopback on a different port.
-Any remote Settings publication uses a dedicated HTTPS origin distinct from the reader/archive
-origin. Settings and library controls are immediately usable without credentials or browser
-sessions; mutations still require the exact manager origin. Release signature verification,
-archive checksums, full zimcheck validation, staging, and rollback gates remain independent and
-mandatory.
+Archive pages are active, untrusted content. They remain on a read-only content origin and have no
+same-origin access to management. The trusted TangleArk shell, Libraries drawer, Settings, and
+manager API share the trusted app origin; the operator manager binds loopback behind that boundary.
+Settings and library controls are immediately usable without credentials or browser sessions;
+mutations still require the exact app/manager origin and the content origin receives no mutation
+CORS access. Release signature verification, archive checksums, full zimcheck validation, staging,
+and rollback gates remain independent and mandatory.
 
 The manager presents offered collections, installed immutable snapshots, storage/licence facts,
 and update state. Install/update always delegates to the same resumable checksum, full-zimcheck,

@@ -26,14 +26,7 @@ http://{$TANGLEARK_HOSTNAME:localhost}:8080 {
 
 	@archive_content path /content/*
 	handle @archive_content {
-		header {
-			Content-Security-Policy "default-src 'none'; base-uri 'none'; connect-src 'self'; font-src 'self' data:; form-action 'none'; frame-ancestors 'self'; frame-src 'self' blob:; img-src 'self' data: blob:; media-src 'self' data: blob:; object-src 'none'; script-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; worker-src 'self' blob:"
-			Permissions-Policy "camera=(), geolocation=(), microphone=(), payment=(), usb=()"
-			Referrer-Policy "no-referrer"
-			X-Content-Type-Options "nosniff"
-			X-Frame-Options "SAMEORIGIN"
-		}
-		reverse_proxy kiwix:8080
+		redir //{$TANGLEARK_CONTENT_HOSTNAME:content.localhost}{uri} 307
 	}
 
 	handle {
@@ -45,6 +38,22 @@ http://{$TANGLEARK_HOSTNAME:localhost}:8080 {
 		X-Content-Type-Options nosniff
 		Referrer-Policy no-referrer
 	}
+
+	log {
+		output stdout
+		format console
+	}
+}
+
+http://{$TANGLEARK_CONTENT_HOSTNAME:content.localhost}:8080 {
+	header {
+		Content-Security-Policy "default-src 'none'; base-uri 'none'; connect-src 'self'; font-src 'self' data:; form-action 'none'; frame-ancestors *; frame-src 'self' blob:; img-src 'self' data: blob:; media-src 'self' data: blob:; object-src 'none'; script-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; worker-src 'self' blob:"
+		Permissions-Policy "camera=(), geolocation=(), microphone=(), payment=(), usb=()"
+		Referrer-Policy "no-referrer"
+		-Server
+		X-Content-Type-Options "nosniff"
+	}
+	reverse_proxy kiwix:8080
 
 	log {
 		output stdout

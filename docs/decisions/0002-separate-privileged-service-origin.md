@@ -22,16 +22,17 @@ expose no service today.
 
 ## Decision
 
-Keep archive browsing on its own origin. Before `/api` or `/admin` becomes an active service, move
-it to a separate origin and listener. Do not attach authentication credentials or privileged
-handlers to the archive origin. The current reserved paths may remain explicit unavailable routes
-or redirect users to the separate origin, but they must not proxy privileged application traffic.
+Keep Kiwix/ZIM article content on its own hostile-content origin. The trusted TangleArk shell,
+Libraries drawer, Settings, and manager API use the trusted app origin, with the manager on a
+separate loopback listener behind it. Do not attach privileged handlers or mutation CORS access to
+the content origin. Reserved paths there remain explicitly unavailable or redirect only to safe,
+non-mutating app routes.
 
 Host firewall rules must expose only the listeners intended for the selected operating mode.
 Strict Host validation, exact-origin CSRF enforcement, and restrictive CORS remain required on the
-privileged origin. Remote Settings must use a dedicated HTTPS origin distinct from the
-reader/archive origin. Settings itself has no user credential, login, session, or unlock flow; the
-origin split and explicit publication gates are its access boundary.
+trusted app origin. Remote Kiwix/ZIM content must use a distinct origin. Settings itself has no user
+credential, login, session, or unlock flow; the origin split and explicit publication gates are its
+access boundary.
 
 ## Consequences
 

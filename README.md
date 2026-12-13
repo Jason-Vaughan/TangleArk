@@ -319,15 +319,15 @@ or sudo access merely for convenience. Operator-run setup and tagged upgrades ha
 `TANGLEARK_COMPOSE_COMMAND`/`--compose-command` prefix when a host requires it; those broader
 deployment commands require their own explicit privilege policy.
 
-The archive browser does not guess a manager address. Remote readiness requires a dedicated
-external HTTPS origin for Settings that is distinct from the reader/archive origin.
-`TANGLEARK_BROWSER_MANAGER_URL` must name the credential-free `/settings/` route on that dedicated
-origin, and `TANGLEARK_MANAGER_ORIGIN` must name the same dedicated origin for Host/Origin/CSRF
-checks. A localhost URL or a Settings route below the reader/archive origin is never published to
-remote clients. Missing, same-origin, mismatched, or invalid values fail setup readiness clearly.
-Publishing the URL does not expose any Settings credential and does not create an ingress route;
-the dedicated-origin proxy remains a separately approved deployment concern. Local loopback HTTP
-administration remains available at its exact root or `/settings/` path on the manager port.
+The browser does not guess a manager or content address. Remote readiness keeps the trusted
+TangleArk shell, its Libraries drawer, Settings, and the manager API on one HTTPS app origin while
+serving Kiwix/ZIM article content from a distinct content hostname. `TANGLEARK_BROWSER_MANAGER_URL`
+must name the credential-free `/settings/` route on the app origin,
+`TANGLEARK_MANAGER_ORIGIN` must name that app origin for Host/Origin/CSRF checks, and
+`TANGLEARK_CONTENT_HOSTNAME` must name the separate hostile-content origin. The content origin is
+never CORS-authorized for manager mutations. Missing, mismatched, or collapsed origins fail setup
+readiness clearly. Publishing these values does not create ingress routes; the two-origin proxy
+remains a separately approved deployment concern. Local administration remains on the manager port.
 
 The current product registry offers the English Wikipedia pack only. **Check for updates** makes a
 bounded server-side request to Kiwix's public OPDS catalog, matches the exact reviewed archive

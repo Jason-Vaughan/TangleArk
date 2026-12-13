@@ -170,21 +170,27 @@ def test_reserved_routes_cannot_fall_through_to_kiwix() -> None:
 
 
 def test_hostile_archive_content_has_a_deny_by_default_browser_policy() -> None:
-    """Keep untrusted ZIM pages same-site only and outside privileged browser capabilities."""
+    """Keep untrusted ZIM pages on their own origin and outside privileged capabilities."""
     caddyfile = CADDYFILE_PATH.read_text(encoding="utf-8")
-    content_policy = caddyfile.split("handle @archive_content", 1)[1].split("handle {", 1)[0]
+    content_policy = caddyfile.split(
+        "http://{$TANGLEARK_CONTENT_HOSTNAME:content.localhost}:8080", 1
+    )[1]
 
     assert "@archive_content path /content/*" in caddyfile
+    redirect_policy = caddyfile.split("handle @archive_content", 1)[1].split("handle {", 1)[0]
+    assert "TANGLEARK_CONTENT_HOSTNAME" in redirect_policy
+    assert "redir" in redirect_policy
+    assert "reverse_proxy kiwix:8080" not in redirect_policy
     assert "default-src 'none'" in content_policy
     assert "connect-src 'self'" in content_policy
     assert "form-action 'none'" in content_policy
     assert "object-src 'none'" in content_policy
     assert "base-uri 'none'" in content_policy
-    assert "frame-ancestors 'self'" in content_policy
+    assert "frame-ancestors *" in content_policy
     assert "script-src 'self' data: blob:" in content_policy
     assert "'unsafe-eval'" not in content_policy
     assert "script-src 'self' 'unsafe-inline'" not in content_policy
-    assert 'X-Frame-Options "SAMEORIGIN"' in content_policy
+    assert 'X-Frame-Options "SAMEORIGIN"' not in content_policy
     assert "allow-same-origin" not in content_policy
     assert "allow-top-navigation" not in content_policy
     assert "allow-popups" not in content_policy

@@ -14,6 +14,7 @@ import secrets
 import selectors
 import shlex
 import shutil
+import socketserver
 import stat
 import subprocess
 import tempfile
@@ -1094,11 +1095,21 @@ class ManagerState:
             raise ManagerError(f"cannot durably record manager audit: {error}") from error
 
 
-def serve(config: ManagerConfig, host: str = "127.0.0.1", port: int = 8081) -> None:
+class _ThreadingUnixHTTPServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+    daemon_threads = True
+
+
+def serve(
+    config: ManagerConfig,
+    host: str = "127.0.0.1",
+    port: int = 8081,
+    *,
+    unix_socket: Path | None = None,
+) -> None:
     """Serve the operator UI until interrupted."""
     if host not in {"127.0.0.1", "::1"}:
         raise ManagerError("manager listener must bind to loopback")
-    if _normalized_endpoint(config.archive_origin) == _normalized_endpoint(config.manager_origin):
+    if _origin_identity(config.archive_origin) == _origin_identity(config.manager_origin):
         raise ManagerError("archive origin must not target the manager listener")
     manager_scheme = urlsplit(config.manager_origin).scheme
     manager_host, _manager_port = _manager_authority(config.manager_origin)
@@ -1116,22 +1127,21 @@ def serve(config: ManagerConfig, host: str = "127.0.0.1", port: int = 8081) -> N
     _publish_browser_manager_config(config)
     state = ManagerState(config)
     handler = _handler(state)
-    server = ThreadingHTTPServer((host, port), handler)
+    if unix_socket is None:
+        server = ThreadingHTTPServer((host, port), handler)
+    else:
+        unix_socket.parent.mkdir(parents=True, exist_ok=True)
+        with suppress(FileNotFoundError):
+            unix_socket.unlink()
+        server = _ThreadingUnixHTTPServer(str(unix_socket), handler)
+        os.chmod(unix_socket, 0o666)
     try:
         server.serve_forever()
     finally:
         server.server_close()
-
-
-def _normalized_endpoint(origin: str) -> tuple[str | None, str | None, int | None]:
-    """Return a comparable loopback endpoint without trusting URL spelling aliases."""
-    parsed = urlsplit(origin)
-    host = "127.0.0.1" if parsed.hostname == "localhost" else parsed.hostname
-    try:
-        port = parsed.port
-    except ValueError:
-        port = None
-    return parsed.scheme, host, port
+        if unix_socket is not None:
+            with suppress(FileNotFoundError):
+                unix_socket.unlink()
 
 
 def _manager_authority(origin: str) -> tuple[str, int]:

@@ -1298,7 +1298,7 @@ def test_manager_refuses_archive_origin_on_its_own_listener(tmp_path: Path) -> N
         staging_root=tmp_path / "staging",
         status_path=tmp_path / "status.json",
         audit_path=tmp_path / "audit.jsonl",
-        archive_origin="http://localhost:8081/",
+        archive_origin="http://127.0.0.1:8081/",
         manager_origin="http://127.0.0.1:8081",
     )
 
@@ -1423,10 +1423,15 @@ def test_content_check_is_password_free_and_enforces_origin(
 @pytest.mark.parametrize(
     "path",
     [
+        "/api/libraries/import",
         "/api/libraries/install",
         "/api/libraries/remove",
         "/api/libraries/cancel",
         "/api/libraries/check-updates",
+        "/api/libraries/active",
+        "/api/libraries/online",
+        "/api/software-updates/preference",
+        "/api/software-updates/check",
         "/api/software-updates/install",
         "/api/software-updates/rollback",
     ],

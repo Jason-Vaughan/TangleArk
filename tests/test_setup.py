@@ -161,6 +161,7 @@ def test_configure_is_idempotent_without_generating_settings_credentials(
         for name, value in retired_sharing_values.items():
             stream.write(f"{name}={value}\n")
         stream.write("TANGLEARK_BROWSER_MANAGER_URL=https://settings.ark.example.test/settings/\n")
+        stream.write("TANGLEARK_BROWSER_CONTENT_ORIGIN=https://content.ark.example.test\n")
         stream.write("TANGLEARK_CONTENT_HOSTNAME=content.ark.example.test\n")
         stream.write("TANGLEARK_MANAGER_ORIGIN=https://settings.ark.example.test\n")
         stream.write('TANGLEARK_COMPOSE_COMMAND="sudo -n /usr/bin/docker compose"\n')
@@ -175,6 +176,7 @@ def test_configure_is_idempotent_without_generating_settings_credentials(
     assert "TANGLEARK_BROWSER_MANAGER_URL=https://settings.ark.example.test/settings/" in configured
     assert "TANGLEARK_MANAGER_ORIGIN=https://settings.ark.example.test" in configured
     assert "TANGLEARK_CONTENT_HOSTNAME=content.ark.example.test" in configured
+    assert "TANGLEARK_BROWSER_CONTENT_ORIGIN=https://content.ark.example.test" in configured
     assert 'TANGLEARK_COMPOSE_COMMAND="sudo -n /usr/bin/docker compose"' in configured
     assert (
         'TANGLEARK_MANAGER_RELOAD_COMMAND="sudo -n /usr/bin/docker compose restart '
@@ -337,6 +339,7 @@ def test_start_uses_only_images_pulled_during_the_validated_phase(
         [
             "TANGLEARK_HOSTNAME=ark.example.test",
             "TANGLEARK_CONTENT_HOSTNAME=ark.example.test",
+            "TANGLEARK_BROWSER_CONTENT_ORIGIN=https://ark.example.test",
             "TANGLEARK_MANAGER_ORIGIN=https://ark.example.test",
             "TANGLEARK_BROWSER_MANAGER_URL=https://ark.example.test/settings/",
         ],
@@ -357,6 +360,7 @@ def test_remote_readiness_accepts_a_distinct_external_https_origin(tmp_path: Pat
     env_path.write_text(
         "TANGLEARK_HOSTNAME=ark.example.test\n"
         "TANGLEARK_CONTENT_HOSTNAME=content.ark.example.test\n"
+        "TANGLEARK_BROWSER_CONTENT_ORIGIN=https://content.ark.example.test\n"
         "TANGLEARK_MANAGER_ORIGIN=https://ark.example.test\n"
         "TANGLEARK_BROWSER_MANAGER_URL=https://ark.example.test/settings/\n",
         encoding="utf-8",
@@ -365,6 +369,47 @@ def test_remote_readiness_accepts_a_distinct_external_https_origin(tmp_path: Pat
     environment = setup_impl._ensure_deployment_authorities(env_path)
 
     assert environment["TANGLEARK_BROWSER_MANAGER_URL"] == ("https://ark.example.test/settings/")
+
+
+def test_local_readiness_migrates_existing_install_to_two_origin_proxy(tmp_path: Path) -> None:
+    env_path = tmp_path / ".env"
+    env_path.write_text(
+        "TANGLEARK_HOSTNAME=localhost\nTANGLEARK_PORT=18080\n",
+        encoding="utf-8",
+    )
+
+    environment = setup_impl._ensure_deployment_authorities(env_path)
+
+    assert environment["TANGLEARK_BROWSER_MANAGER_URL"] == "http://localhost:18080/settings/"
+    assert environment["TANGLEARK_MANAGER_ORIGIN"] == "http://localhost:18080"
+    assert environment["TANGLEARK_CONTENT_HOSTNAME"] == "content.localhost"
+    assert environment["TANGLEARK_BROWSER_CONTENT_ORIGIN"] == ("http://content.localhost:18080")
+    assert env_path.stat().st_mode & 0o777 == 0o600
+
+
+@pytest.mark.parametrize(
+    "content_origin",
+    [
+        "http://localhost:18080",
+        "http://content.localhost:8080",
+        "http://user@content.localhost:18080",
+        "http://content.localhost:18080/path",
+    ],
+)
+def test_local_readiness_rejects_collapsed_or_mismatched_content_origin(
+    tmp_path: Path, content_origin: str
+) -> None:
+    env_path = tmp_path / ".env"
+    env_path.write_text(
+        "TANGLEARK_HOSTNAME=localhost\n"
+        "TANGLEARK_PORT=18080\n"
+        "TANGLEARK_CONTENT_HOSTNAME=content.localhost\n"
+        f"TANGLEARK_BROWSER_CONTENT_ORIGIN={content_origin}\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(SetupError, match="readiness"):
+        setup_impl._ensure_deployment_authorities(env_path)
 
 
 def test_checkout_release_commit_fails_closed_without_valid_identity(
@@ -413,6 +458,8 @@ def test_manager_service_uses_loopback_and_only_required_write_paths(tmp_path: P
     assert "manager serve" in content
     assert "--archive-origin http://127.0.0.1:8080" in content
     assert "--archive-host-header content.localhost" in content
+    assert "--unix-socket" in content
+    assert "manager.sock" in content
     assert "--zimcheck zimcheck" in content
     assert "--auth-state" not in content
     assert "--host" not in content

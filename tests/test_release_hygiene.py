@@ -1374,7 +1374,7 @@ def test_ci_pins_uv_and_keeps_authentication_distinct_from_integrity() -> None:
     workflow = CI.read_text(encoding="utf-8")
     bundle = BUNDLE.read_text(encoding="utf-8")
     assert "latest-known" not in workflow
-    assert workflow.count('version: "0.7.3"') == 4
+    assert workflow.count('version: "0.7.3"') == 5
     assert "Real zim-tools 3.8.0 integration" in workflow
     assert (
         "ghcr.io/openzim/zim-tools@"

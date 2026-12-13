@@ -4,7 +4,7 @@
 }
 
 http://{$TANGLEARK_HOSTNAME:localhost}:8080 {
-	@public_status path /status/update.json /status/manager.json
+	@public_status path /status/update.json /status/manager.json /status/libraries.json
 	handle @public_status {
 		header {
 			Cache-Control "no-store"
@@ -24,9 +24,14 @@ http://{$TANGLEARK_HOSTNAME:localhost}:8080 {
 		respond "TangleArk route reserved; service not configured.\n" 503
 	}
 
+	@settings path /settings /settings/*
+	handle @settings {
+		reverse_proxy unix//srv/status/manager.sock
+	}
+
 	@archive_content path /content/*
 	handle @archive_content {
-		redir //{$TANGLEARK_CONTENT_HOSTNAME:content.localhost}{uri} 307
+		redir {$TANGLEARK_BROWSER_CONTENT_ORIGIN:http://content.localhost:8080}{uri} 307
 	}
 
 	handle {

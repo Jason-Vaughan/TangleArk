@@ -324,10 +324,12 @@ TangleArk shell, its Libraries drawer, Settings, and the manager API on one HTTP
 serving Kiwix/ZIM article content from a distinct content hostname. `TANGLEARK_BROWSER_MANAGER_URL`
 must name the credential-free `/settings/` route on the app origin,
 `TANGLEARK_MANAGER_ORIGIN` must name that app origin for Host/Origin/CSRF checks, and
-`TANGLEARK_CONTENT_HOSTNAME` must name the separate hostile-content origin. The content origin is
-never CORS-authorized for manager mutations. Missing, mismatched, or collapsed origins fail setup
+`TANGLEARK_CONTENT_HOSTNAME` and `TANGLEARK_BROWSER_CONTENT_ORIGIN` must name the separate
+hostile-content origin, including its externally visible port. The content origin is never
+CORS-authorized for manager mutations. Missing, mismatched, or collapsed origins fail setup
 readiness clearly. Publishing these values does not create ingress routes; the two-origin proxy
-remains a separately approved deployment concern. Local administration remains on the manager port.
+remains a separately approved deployment concern. Local administration uses the app origin's
+`/settings/` route, which proxies to the manager's local Unix socket.
 
 The current product registry offers the English Wikipedia pack only. **Check for updates** makes a
 bounded server-side request to Kiwix's public OPDS catalog, matches the exact reviewed archive

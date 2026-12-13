@@ -33,7 +33,7 @@ class SetupError(RuntimeError):
 _HOSTNAME = re.compile(r"^(?:localhost|[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?)$")
 _ZIMCHECK_VERSION = re.compile(r"(?<!\S)zim-tools\s+3\.8\.0(?=\s|$)")
 _FIXTURE_SHA256 = "a36bd6cbca9227b8f2428aa542b0c3f5e5c919d797d0bdcd346287a4bbe70b4c"
-_RELEASE_COMPOSE_SHA256 = "4a322ca0e7a33dafec9cdb8902904079cb65a57fa987a347f37a184a31192393"
+_RELEASE_COMPOSE_SHA256 = "6a3427a51455af00e4996cf1ddc52b6d0e3ec571d349125f126966521c644989"
 _RELEASE_OFFLINE_COMPOSE_SHA256 = "57aad1b5b64616f5db06dd0f330ec9136f153d081ecc9e2fe419c0c60d64d3f8"
 _ROLLBACK_COMPOSE_SHA256 = {
     "2e6a3d02e6a6eccee27697989ae1c762647b3060": (
@@ -189,6 +189,7 @@ def configure(plan: SetupPlan, *, hostname: str = "localhost") -> Path:
     if not _COMPOSE_PROJECT.fullmatch(values["TANGLEARK_COMPOSE_PROJECT"]):
         raise SetupError("TANGLEARK_COMPOSE_PROJECT is invalid")
     for optional in (
+        "TANGLEARK_BROWSER_CONTENT_ORIGIN",
         "TANGLEARK_BROWSER_MANAGER_URL",
         "TANGLEARK_CONTENT_HOSTNAME",
         "TANGLEARK_MANAGER_ORIGIN",
@@ -196,6 +197,15 @@ def configure(plan: SetupPlan, *, hostname: str = "localhost") -> Path:
     ):
         if previous.get(optional):
             values[optional] = previous[optional]
+    if hostname == "localhost":
+        values.setdefault(
+            "TANGLEARK_BROWSER_CONTENT_ORIGIN", f"http://content.localhost:{plan.port}"
+        )
+        values.setdefault(
+            "TANGLEARK_BROWSER_MANAGER_URL", f"http://localhost:{plan.port}/settings/"
+        )
+        values.setdefault("TANGLEARK_CONTENT_HOSTNAME", "content.localhost")
+        values.setdefault("TANGLEARK_MANAGER_ORIGIN", f"http://localhost:{plan.port}")
     atomic_write(
         env_path,
         "".join(f"{key}={_env_value(value)}\n" for key, value in sorted(values.items())).encode(),
@@ -343,6 +353,8 @@ def install_manager_service(
         str(plan.status_root / "update.json"),
         "--audit-log",
         str(plan.status_root / "audit.jsonl"),
+        "--unix-socket",
+        str(plan.status_root / "manager.sock"),
         "--archive-origin",
         f"http://127.0.0.1:{plan.port}",
         "--archive-host-header",
@@ -795,7 +807,20 @@ def _ensure_deployment_authorities(env_path: Path) -> dict[str, str]:
     if not environment["TANGLEARK_RELEASE_INSTALLED_AT"]:
         raise SetupError("TANGLEARK_RELEASE_INSTALLED_AT is invalid")
     hostname = environment.get("TANGLEARK_HOSTNAME", "localhost").lower().rstrip(".")
+    if hostname == "localhost":
+        port = environment.get("TANGLEARK_PORT", "8080")
+        local_defaults = {
+            "TANGLEARK_BROWSER_CONTENT_ORIGIN": f"http://content.localhost:{port}",
+            "TANGLEARK_BROWSER_MANAGER_URL": f"http://localhost:{port}/settings/",
+            "TANGLEARK_CONTENT_HOSTNAME": "content.localhost",
+            "TANGLEARK_MANAGER_ORIGIN": f"http://localhost:{port}",
+        }
+        for key, value in local_defaults.items():
+            if key not in environment:
+                environment[key] = value
+                changed = True
     content_hostname = environment.get("TANGLEARK_CONTENT_HOSTNAME")
+    content_origin = environment.get("TANGLEARK_BROWSER_CONTENT_ORIGIN")
     manager_url = environment.get("TANGLEARK_BROWSER_MANAGER_URL")
     manager_origin = environment.get("TANGLEARK_MANAGER_ORIGIN")
     remote_browser = hostname != "localhost"
@@ -804,27 +829,51 @@ def _ensure_deployment_authorities(env_path: Path) -> dict[str, str]:
             raise SetupError(
                 "remote readiness requires TANGLEARK_MANAGER_ORIGIN for the trusted app origin"
             )
-        if remote_browser and not content_hostname:
+        if not content_hostname:
             raise SetupError(
-                "remote readiness requires TANGLEARK_CONTENT_HOSTNAME for untrusted archive content"
+                "readiness requires TANGLEARK_CONTENT_HOSTNAME for untrusted archive content"
             )
-        if content_hostname and not _HOSTNAME.fullmatch(content_hostname):
-            raise SetupError("remote readiness requires a valid TANGLEARK_CONTENT_HOSTNAME")
+        if not _HOSTNAME.fullmatch(content_hostname):
+            raise SetupError("readiness requires a valid TANGLEARK_CONTENT_HOSTNAME")
+        if not content_origin:
+            raise SetupError("readiness requires TANGLEARK_BROWSER_CONTENT_ORIGIN")
         try:
             validated_url, _prefix = validate_browser_manager_route(manager_url, manager_origin)
         except ManagerError as error:
             raise SetupError(f"remote Settings readiness failed: {error}") from error
         parsed = urlsplit(validated_url)
+        parsed_content = urlsplit(content_origin)
         try:
-            settings_port = parsed.port or 443
+            settings_port = parsed.port or (443 if parsed.scheme == "https" else 80)
+            content_port = parsed_content.port or (443 if parsed_content.scheme == "https" else 80)
         except ValueError as error:
             raise SetupError("remote Settings readiness failed: invalid port") from error
+        if (
+            parsed_content.scheme not in {"http", "https"}
+            or parsed_content.hostname is None
+            or parsed_content.hostname.lower().rstrip(".") != content_hostname.lower().rstrip(".")
+            or parsed_content.username is not None
+            or parsed_content.password is not None
+            or parsed_content.path not in {"", "/"}
+            or parsed_content.query
+            or parsed_content.fragment
+            or content_port != settings_port
+            or (
+                parsed_content.scheme,
+                parsed_content.hostname.lower().rstrip("."),
+                content_port,
+            )
+            == (parsed.scheme, parsed.hostname.lower().rstrip("."), settings_port)
+        ):
+            raise SetupError(
+                "readiness requires a trusted app/Settings origin distinct from archive content"
+            )
         if remote_browser and (
             parsed.scheme != "https"
             or parsed.hostname is None
             or parsed.hostname.lower() != hostname
             or settings_port != 443
-            or content_hostname.lower().rstrip(".") == hostname
+            or parsed_content.scheme != "https"
         ):
             raise SetupError(
                 "remote readiness requires a trusted app/Settings origin "

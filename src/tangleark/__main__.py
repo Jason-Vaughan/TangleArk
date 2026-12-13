@@ -223,6 +223,7 @@ def build_parser() -> argparse.ArgumentParser:
     serve_parser.add_argument("--zimcheck", default="zimcheck")
     serve_parser.add_argument("--host", default="127.0.0.1")
     serve_parser.add_argument("--port", type=int, default=8081)
+    serve_parser.add_argument("--unix-socket", type=Path)
     serve_parser.add_argument("--offline", action="store_true")
     helper_parser = subcommands.add_parser("software-update-helper", help=argparse.SUPPRESS)
     helper_parser.add_argument("--project-root", type=Path, required=True)
@@ -454,6 +455,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 ),
                 host=args.host,
                 port=args.port,
+                unix_socket=args.unix_socket,
             )
         except (ManagerError, OSError) as error:
             LOGGER.error("%s", error)

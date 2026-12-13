@@ -178,7 +178,7 @@ def test_hostile_archive_content_has_a_deny_by_default_browser_policy() -> None:
 
     assert "@archive_content path /content/*" in caddyfile
     redirect_policy = caddyfile.split("handle @archive_content", 1)[1].split("handle {", 1)[0]
-    assert "TANGLEARK_CONTENT_HOSTNAME" in redirect_policy
+    assert "TANGLEARK_BROWSER_CONTENT_ORIGIN" in redirect_policy
     assert "redir" in redirect_policy
     assert "reverse_proxy kiwix:8080" not in redirect_policy
     assert "default-src 'none'" in content_policy
@@ -198,12 +198,15 @@ def test_hostile_archive_content_has_a_deny_by_default_browser_policy() -> None:
     assert "allow-downloads" not in content_policy
 
 
-def test_status_routes_are_exact_json_projections_with_no_manager_proxy() -> None:
-    """Expose two inert JSON files and never route a privileged manager through Caddy."""
+def test_status_routes_are_exact_inert_json_projections() -> None:
+    """Expose only the reviewed inert JSON projections under the status namespace."""
     caddyfile = CADDYFILE_PATH.read_text(encoding="utf-8")
     status_policy = caddyfile.split("handle @public_status", 1)[1].split("@reserved", 1)[0]
 
-    assert "@public_status path /status/update.json /status/manager.json" in caddyfile
+    assert (
+        "@public_status path /status/update.json /status/manager.json /status/libraries.json"
+        in caddyfile
+    )
     assert 'Cache-Control "no-store"' in status_policy
     assert "default-src 'none'" in status_policy
     assert "connect-src 'none'" in status_policy
@@ -213,6 +216,18 @@ def test_status_routes_are_exact_json_projections_with_no_manager_proxy() -> Non
     assert 'Content-Type "application/json; charset=utf-8"' in status_policy
     assert "reverse_proxy" not in status_policy
     assert "manager:8081" not in caddyfile
+
+
+def test_settings_route_proxies_only_to_the_local_manager_socket() -> None:
+    """Keep Settings on the trusted app origin without adding a network listener."""
+    caddyfile = CADDYFILE_PATH.read_text(encoding="utf-8")
+    settings_policy = caddyfile.split("handle @settings", 1)[1].split("@archive_content", 1)[0]
+
+    assert "@settings path /settings /settings/*" in caddyfile
+    assert "reverse_proxy unix//srv/status/manager.sock" in settings_policy
+    assert "http://" not in settings_policy
+    assert caddyfile.index("handle @settings") < caddyfile.index("handle @archive_content")
+    assert caddyfile.index("handle @settings") < caddyfile.index("reverse_proxy kiwix:8080")
 
 
 def test_smoke_proves_runtime_cannot_reach_an_external_address() -> None:

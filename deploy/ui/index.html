@@ -1477,6 +1477,8 @@
         let publicLibraryProjection = null;
         let authenticatedCatalog = new Map();
         let authenticatedStatus = null;
+        let protectedLibrariesLoading = true;
+        let protectedLibrariesRequest = null;
         let operationTimer = null;
         let localUploadController = null;
         let localUploadOperationId = null;
@@ -2118,7 +2120,7 @@
         }
 
         async function checkLibraryUpdates() {
-          if (!actionGate("update")) {
+          if (protectedLibrariesLoading || !actionGate("update")) {
             libraryCatalogStatus.textContent = "Online content update checks are unavailable.";
             return;
           }
@@ -2139,7 +2141,8 @@
           } catch (error) {
             libraryCatalogStatus.textContent = `Content update check failed: ${error.message}`;
           } finally {
-            libraryCheckUpdates.disabled = publicLibraryProjection?.capabilities.update !== true
+            libraryCheckUpdates.disabled = protectedLibrariesLoading
+              || !actionGate("update")
               || authenticatedStatus?.operation.state === "running";
           }
         }
@@ -2147,7 +2150,8 @@
         function renderCatalog(query = libraryCatalogSearch.value) {
           libraryCatalogGroups.replaceChildren();
           const projection = publicLibraryProjection;
-          libraryCheckUpdates.disabled = projection?.capabilities.update !== true
+          libraryCheckUpdates.disabled = protectedLibrariesLoading
+            || !actionGate("update")
             || authenticatedStatus?.operation.state === "running";
           if (!projection?.capabilities.catalog) return;
           const normalized = query.trim().toLowerCase();
@@ -2412,57 +2416,69 @@
         }
 
         async function refreshProtectedLibraries() {
-          try {
-            const [rawStatus, rawCatalog] = await Promise.all([
-              settingsRequest("/status"),
-              settingsRequest("/libraries")
-            ]);
-            const statusPayload = protectedStatus(rawStatus);
-            const catalogPayload = protectedCatalog(rawCatalog);
-            if (!statusPayload || !catalogPayload) throw new Error("Settings returned an unsupported library contract.");
-            authenticatedStatus = statusPayload;
-            authenticatedCatalog = catalogPayload;
-            renderLibraryOperation(statusPayload.operation, statusPayload.transfer);
-            renderCatalog();
-            renderLocalInstall();
-            const operation = statusPayload.operation;
-            if (
-              localUploadOperationId
-              && operation.operation_id === localUploadOperationId
-              && operation.state !== "running"
-              && !localCancelRequested
-            ) {
-              localUploadController = null;
-              localUploadOperationId = null;
-              localUploadRequestId = null;
-              localInstallCancel.hidden = true;
-              localInstallSubmit.disabled = false;
+          if (protectedLibrariesRequest) return protectedLibrariesRequest;
+          protectedLibrariesLoading = true;
+          clearTimeout(operationTimer);
+          operationTimer = null;
+          renderCatalog();
+          renderLocalInstall();
+          protectedLibrariesRequest = (async () => {
+            try {
+              const [rawStatus, rawCatalog] = await Promise.all([
+                settingsRequest("/status"),
+                settingsRequest("/libraries")
+              ]);
+              const statusPayload = protectedStatus(rawStatus);
+              const catalogPayload = protectedCatalog(rawCatalog);
+              if (!statusPayload || !catalogPayload) throw new Error("Settings returned an unsupported library contract.");
+              authenticatedStatus = statusPayload;
+              authenticatedCatalog = catalogPayload;
+              renderLibraryOperation(statusPayload.operation, statusPayload.transfer);
+              renderCatalog();
+              renderLocalInstall();
+              const operation = statusPayload.operation;
+              if (
+                localUploadOperationId
+                && operation.operation_id === localUploadOperationId
+                && operation.state !== "running"
+                && !localCancelRequested
+              ) {
+                localUploadController = null;
+                localUploadOperationId = null;
+                localUploadRequestId = null;
+                localInstallCancel.hidden = true;
+                localInstallSubmit.disabled = false;
+              }
+              if (operation.state === "running") {
+                const received = operation.expected_bytes
+                  ? ` ${Math.round(operation.received_bytes / operation.expected_bytes * 100)}%`
+                  : "";
+                libraryCatalogStatus.textContent = `${operation.phase || operation.action || "Library operation"}${received}`;
+                clearTimeout(operationTimer);
+                operationTimer = setTimeout(refreshProtectedLibraries, 2000);
+              } else if (["failed", "cancelled"].includes(operation.state)) {
+                libraryCatalogStatus.textContent = operation.detail || (operation.state === "failed"
+                  ? "The library operation failed. You can retry safely."
+                  : "The library operation was cancelled.");
+              } else if (operation.state === "succeeded") {
+                libraryCatalogStatus.textContent = operation.detail || "Library operation completed and the catalog is ready.";
+                loadLibraries();
+              }
+              return true;
+            } catch (error) {
+              authenticatedStatus = null;
+              authenticatedCatalog = new Map();
+              renderLibraryOperation(null);
+              libraryCatalogStatus.textContent = error.message;
+              return false;
+            } finally {
+              protectedLibrariesLoading = false;
+              protectedLibrariesRequest = null;
+              renderCatalog();
+              renderLocalInstall();
             }
-            if (operation.state === "running") {
-              const received = operation.expected_bytes
-                ? ` ${Math.round(operation.received_bytes / operation.expected_bytes * 100)}%`
-                : "";
-              libraryCatalogStatus.textContent = `${operation.phase || operation.action || "Library operation"}${received}`;
-              clearTimeout(operationTimer);
-              operationTimer = setTimeout(refreshProtectedLibraries, 2000);
-            } else if (["failed", "cancelled"].includes(operation.state)) {
-              libraryCatalogStatus.textContent = operation.detail || (operation.state === "failed"
-                ? "The library operation failed. You can retry safely."
-                : "The library operation was cancelled.");
-            } else if (operation.state === "succeeded") {
-              libraryCatalogStatus.textContent = operation.detail || "Library operation completed and the catalog is ready.";
-              loadLibraries();
-            }
-            return true;
-          } catch (error) {
-            authenticatedStatus = null;
-            authenticatedCatalog = new Map();
-            renderLibraryOperation(null);
-            libraryCatalogStatus.textContent = error.message;
-            renderCatalog();
-            renderLocalInstall();
-            return false;
-          }
+          })();
+          return protectedLibrariesRequest;
         }
 
         function renderLibraryOperation(operation, transfer = null) {
@@ -2509,7 +2525,6 @@
             libraryCatalogSearch.disabled = false;
             renderCatalog();
             renderLocalInstall();
-            await refreshProtectedLibraries();
           } catch (error) {
             console.error(error);
           }
@@ -2881,7 +2896,8 @@
 
         loadLibraries();
         loadManagerStatus();
-        loadLibraryProjection();
+        const libraryProjectionReady = loadLibraryProjection();
+        libraryProjectionReady.then(refreshProtectedLibraries);
 
         libraryMenuClose.addEventListener("click", () => {
           libraryMenu.open = false;
@@ -2889,7 +2905,10 @@
         });
         libraryMenu.addEventListener("toggle", () => {
           libraryMenuLabel.setAttribute("aria-expanded", String(libraryMenu.open));
-          if (libraryMenu.open) libraryMenuClose.focus({ preventScroll: true });
+          if (libraryMenu.open) {
+            libraryMenuClose.focus({ preventScroll: true });
+            libraryProjectionReady.then(refreshProtectedLibraries);
+          }
         });
         libraryMenu.addEventListener("keydown", (event) => {
           if (!libraryMenu.open) return;

@@ -1291,19 +1291,59 @@ def test_mutation_rejects_wrong_origin_even_with_token(manager_server: str) -> N
     assert error.value.code == 403
 
 
-def test_manager_refuses_archive_origin_on_its_own_listener(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("archive_origin", "manager_origin"),
+    [
+        ("http://localhost:8081/", "http://127.0.0.1:8081"),
+        ("http://127.0.0.2:8081/", "http://localhost:8081"),
+        ("http://[::1]:8081/", "http://127.0.0.1:8081"),
+    ],
+)
+def test_direct_manager_refuses_loopback_alias_for_its_own_listener(
+    tmp_path: Path, archive_origin: str, manager_origin: str
+) -> None:
     config = ManagerConfig(
         registry_path=ROOT / "collections.yaml",
         archive_root=tmp_path / "archive",
         staging_root=tmp_path / "staging",
         status_path=tmp_path / "status.json",
         audit_path=tmp_path / "audit.jsonl",
-        archive_origin="http://127.0.0.1:8081/",
-        manager_origin="http://127.0.0.1:8081",
+        archive_origin=archive_origin,
+        manager_origin=manager_origin,
     )
 
     with pytest.raises(ManagerError, match="must not target"):
         serve(config)
+
+
+def test_unix_socket_allows_distinct_loopback_browser_origins(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    events: list[str] = []
+
+    class OneShotUnixServer:
+        def __init__(self, socket_path: str, _handler) -> None:
+            events.append(f"constructed:{socket_path}")
+
+        def serve_forever(self) -> None:
+            events.append("served")
+
+        def server_close(self) -> None:
+            events.append("closed")
+
+    socket_path = tmp_path / "status" / "manager.sock"
+    monkeypatch.setattr(manager_module, "_ThreadingUnixHTTPServer", OneShotUnixServer)
+    monkeypatch.setattr(manager_module.os, "chmod", lambda *_args: None)
+    config = _manager_config(
+        tmp_path,
+        archive_origin="http://127.0.0.1:8080",
+        manager_origin="http://localhost:8080",
+        browser_manager_url="http://localhost:8080/settings/",
+    )
+
+    serve(config, unix_socket=socket_path)
+
+    assert events == [f"constructed:{socket_path}", "served", "closed"]
 
 
 def test_manager_refuses_non_loopback_http_before_server_construction(

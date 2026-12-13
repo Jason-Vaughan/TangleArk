@@ -1109,7 +1109,13 @@ def serve(
     """Serve the operator UI until interrupted."""
     if host not in {"127.0.0.1", "::1"}:
         raise ManagerError("manager listener must bind to loopback")
-    if _origin_identity(config.archive_origin) == _origin_identity(config.manager_origin):
+    same_browser_origin = _origin_identity(config.archive_origin) == _origin_identity(
+        config.manager_origin
+    )
+    same_direct_endpoint = _normalized_network_endpoint(
+        config.archive_origin
+    ) == _normalized_network_endpoint(config.manager_origin)
+    if same_browser_origin or (unix_socket is None and same_direct_endpoint):
         raise ManagerError("archive origin must not target the manager listener")
     manager_scheme = urlsplit(config.manager_origin).scheme
     manager_host, _manager_port = _manager_authority(config.manager_origin)
@@ -1142,6 +1148,22 @@ def serve(
         if unix_socket is not None:
             with suppress(FileNotFoundError):
                 unix_socket.unlink()
+
+
+def _normalized_network_endpoint(origin: str) -> tuple[str, str, int]:
+    """Collapse equivalent loopback spellings for direct-listener self-target checks."""
+    scheme, host, port = _origin_identity(origin)
+    normalized_host = host.rstrip(".")
+    if normalized_host == "localhost":
+        normalized_host = "loopback"
+    else:
+        try:
+            address = ipaddress.ip_address(normalized_host)
+        except ValueError:
+            pass
+        else:
+            normalized_host = "loopback" if address.is_loopback else address.compressed
+    return scheme, normalized_host, port
 
 
 def _manager_authority(origin: str) -> tuple[str, int]:

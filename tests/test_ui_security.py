@@ -683,6 +683,217 @@ def _send(handler: BaseHTTPRequestHandler, body: bytes, content_type: str, csp: 
 
 @pytest.mark.skipif(
     _chrome() is None,
+    reason="Chrome/Chromium unavailable for fresh-load library capability proof",
+)
+@pytest.mark.parametrize("manager_available", [True, False])
+def test_fresh_page_waits_for_live_library_capability_before_update_check(
+    manager_available: bool,
+) -> None:
+    """Enable update checks from live status only, while manager failures stay closed."""
+    requests: list[str] = []
+    projection = {
+        "schema": 1,
+        "settings": {"available": True, "url": "/settings/"},
+        "capabilities": {
+            "catalog": True,
+            "install": True,
+            "update": True,
+            "remove": True,
+            "activate": True,
+            "cancel": True,
+            "local_library_import": {"contract_version": 1, "enabled": False},
+        },
+        "libraries": [
+            {
+                "id": "practical_cooking",
+                "identity": "based.cooking_en_all",
+                "version": "2026-11",
+                "name": "Practical Cooking",
+                "description": "Compact practical recipes.",
+                "size_bytes": 23_023_253,
+                "category": {"id": "preparedness", "name": "Preparedness"},
+                "update_frequency": "irregular",
+                "license": "Unlicense",
+                "attribution": "Based Cooking contributors",
+            }
+        ],
+    }
+    status = {
+        "capabilities": {
+            "contract_version": 1,
+            "library_actions": {
+                "install": True,
+                "update": True,
+                "remove": True,
+                "activate": True,
+                "cancel": True,
+            },
+            "local_library_import": {
+                "contract_version": 1,
+                "enabled": False,
+                "path": "/settings/api/libraries/import",
+                "method": "POST",
+                "content_type": "application/octet-stream",
+                "requires_content_length": True,
+                "max_request_bytes": 200_000_000_000,
+                "stream_buffer_bytes": 1_048_576,
+            },
+        },
+        "operation": {
+            "operation_id": None,
+            "request_id": None,
+            "cancellable": False,
+            "state": "idle",
+            "action": None,
+            "collection_id": None,
+            "version": None,
+            "phase": None,
+            "expected_bytes": None,
+            "received_bytes": 0,
+            "detail": None,
+            "error_code": None,
+            "retryable": False,
+        },
+        "transfer": None,
+        "capacity": {
+            "free_bytes": 400_000_000_000,
+            "total_bytes": 800_000_000_000,
+            "budget_bytes": 700_000_000_000,
+        },
+    }
+    protected_catalog = {
+        "libraries": [
+            {
+                "id": "practical_cooking",
+                "installed": [],
+                "active_version": None,
+                "update_available": False,
+            }
+        ]
+    }
+    probe = """<script>
+      const updateButton = document.querySelector("#library-check-updates");
+      document.body.dataset.initialUpdateDisabled = String(updateButton.disabled);
+      document.querySelector("#library-menu").open = true;
+      document.body.dataset.loadingUpdateDisabled = String(updateButton.disabled);
+      const waitForCapability = setInterval(() => {
+        if (updateButton.disabled) return;
+        clearInterval(waitForCapability);
+        document.body.dataset.liveUpdateEnabled = "true";
+        document.body.dataset.credentialUi = String(Boolean(
+          document.querySelector('#library-auth, input[type="password"]')
+        ));
+        updateButton.click();
+      }, 25);
+      setTimeout(() => {
+        clearInterval(waitForCapability);
+        document.body.dataset.finalUpdateDisabled = String(updateButton.disabled);
+        document.body.dataset.updateStatus = document.querySelector(
+          "#library-catalog-status"
+        ).textContent;
+      }, 1100);
+    </script>"""
+    instrumented = INDEX.replace("</body>", f"{probe}</body>").encode()
+
+    class CapabilityHandler(BaseHTTPRequestHandler):
+        def _json(self, payload: object, *, status_code: int = 200) -> None:
+            body = json.dumps(payload).encode()
+            self.send_response(status_code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self) -> None:
+            path = urlsplit(self.path).path
+            requests.append(f"GET {path}")
+            if path == "/":
+                _send(
+                    self,
+                    instrumented,
+                    "text/html; charset=utf-8",
+                    "default-src 'self'; script-src 'self' 'unsafe-inline'; "
+                    "style-src 'self' 'unsafe-inline'; connect-src 'self'; "
+                    "frame-src 'self'; object-src 'none'; base-uri 'none'",
+                )
+            elif path == "/status/libraries.json":
+                self._json(projection)
+            elif path == "/settings/api/status":
+                threading.Event().wait(0.25)
+                if manager_available:
+                    self._json(status)
+                else:
+                    self._json({"error": "manager unavailable"}, status_code=503)
+            elif path == "/settings/api/libraries":
+                self._json(protected_catalog)
+            elif path == "/catalog/v2/entries":
+                _send(
+                    self,
+                    b"<?xml version='1.0'?><feed xmlns='http://www.w3.org/2005/Atom'/>",
+                    "application/atom+xml",
+                    "default-src 'none'",
+                )
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+        def do_POST(self) -> None:
+            path = urlsplit(self.path).path
+            requests.append(f"POST {path}")
+            length = int(self.headers.get("Content-Length", "0"))
+            self.rfile.read(length)
+            if path == "/settings/api/libraries/check-updates":
+                self._json({"updates": []})
+            else:
+                self._json({"error": "not found"}, status_code=404)
+
+        def log_message(self, _format: str, *_args: object) -> None:
+            return
+
+    with _server(CapabilityHandler) as server, tempfile.TemporaryDirectory() as profile:
+        completed = subprocess.run(
+            [
+                _chrome() or "",
+                "--headless=new",
+                "--disable-background-networking",
+                "--disable-component-update",
+                "--disable-default-apps",
+                "--disable-extensions",
+                "--disable-sync",
+                "--no-first-run",
+                f"--user-data-dir={profile}",
+                "--virtual-time-budget=1600",
+                "--dump-dom",
+                f"http://127.0.0.1:{server.server_port}/",
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+
+    assert 'data-initial-update-disabled="true"' in completed.stdout
+    assert 'data-loading-update-disabled="true"' in completed.stdout
+    update_path = "POST /settings/api/libraries/check-updates"
+    if manager_available:
+        assert 'data-live-update-enabled="true"' in completed.stdout
+        assert 'data-credential-ui="false"' in completed.stdout
+        assert 'data-update-status="Library content is up to date."' in completed.stdout
+        assert requests.count(update_path) == 1
+        update_index = requests.index(update_path)
+        assert requests[:update_index].count("GET /settings/api/status") == 1
+        assert requests[:update_index].count("GET /settings/api/libraries") == 1
+    else:
+        assert "data-live-update-enabled=" not in completed.stdout
+        assert 'data-final-update-disabled="true"' in completed.stdout
+        assert update_path not in requests
+        assert requests.count("GET /settings/api/status") == 1
+        assert requests.count("GET /settings/api/libraries") == 1
+
+
+@pytest.mark.skipif(
+    _chrome() is None,
     reason="Chrome/Chromium unavailable for persistent Libraries control proof",
 )
 @pytest.mark.parametrize(

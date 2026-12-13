@@ -260,6 +260,13 @@
         margin: 0;
       }
 
+      .library-section-heading {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+      }
+
       .library-drawer-header h2 {
         font-family: Georgia, "Times New Roman", serif;
         font-size: 1.45rem;
@@ -1158,9 +1165,12 @@
                           aria-label="Library download progress">0%</progress>
               </section>
               <section class="library-section" aria-labelledby="available-libraries-title">
-                <h3 id="available-libraries-title">Available libraries</h3>
+                <div class="library-section-heading">
+                  <h3 id="available-libraries-title">Available libraries</h3>
+                  <button id="library-check-updates" type="button" disabled>Check for updates</button>
+                </div>
                 <p class="library-section-intro" id="library-catalog-intro">
-                  Connect authenticated Settings to browse the reviewed catalog.
+                  Connect authenticated Settings access to browse the reviewed catalog.
                 </p>
                 <label for="library-catalog-search" class="sr-only">Search available libraries</label>
                 <input class="library-catalog-search" id="library-catalog-search" type="search"
@@ -1170,7 +1180,7 @@
                 <div class="library-catalog-groups" id="library-catalog-groups"></div>
               </section>
               <section class="library-section" id="library-auth" aria-labelledby="library-auth-title" hidden>
-                <h3 id="library-auth-title">Unlock Library Settings</h3>
+                <h3 id="library-auth-title">Unlock library controls</h3>
                 <p class="library-section-intro" id="library-auth-message">
                   Enter your Settings password to continue.
                 </p>
@@ -1195,12 +1205,9 @@
               <section class="library-section" aria-labelledby="local-install-title">
                 <h3 id="local-install-title">Local install</h3>
                 <p class="library-section-intro" id="local-install-status">
-                  Local install is unavailable until Settings advertises secure import support.
+                  Local install is unavailable until secure import support is connected.
                 </p>
-                <a class="library-manage-link" id="local-install-link" href="" target="_blank"
-                   rel="noopener noreferrer" referrerpolicy="no-referrer" hidden>
-                  Open secure local install in Settings
-                </a>
+                <button id="local-install-unlock" type="button" hidden>Unlock local install</button>
                 <form id="local-install-form" hidden>
                   <label>Reviewed library
                     <select id="local-install-library" required></select>
@@ -1215,10 +1222,6 @@
                   </div>
                 </form>
               </section>
-              <a class="library-manage-link" id="library-manager-link" href="" target="_blank"
-                 rel="noopener noreferrer" referrerpolicy="no-referrer" hidden>
-                Open Library Settings
-              </a>
             </div>
           </details>
           <span class="archive-pill" id="archive-status" aria-label="Reading the local archive catalog"
@@ -1450,16 +1453,16 @@
         const libraryMenuLabel = document.querySelector("#library-menu-label");
         const libraryMenuClose = document.querySelector("#library-menu-close");
         const libraryPicker = document.querySelector("#library-picker");
-        const libraryManagerLink = document.querySelector("#library-manager-link");
         const libraryCatalogIntro = document.querySelector("#library-catalog-intro");
         const libraryCatalogSearch = document.querySelector("#library-catalog-search");
+        const libraryCheckUpdates = document.querySelector("#library-check-updates");
         const libraryCatalogStatus = document.querySelector("#library-catalog-status");
         const libraryCatalogGroups = document.querySelector("#library-catalog-groups");
         const libraryOperation = document.querySelector("#library-operation");
         const libraryOperationDetail = document.querySelector("#library-operation-detail");
         const libraryOperationProgress = document.querySelector("#library-operation-progress");
         const localInstallStatus = document.querySelector("#local-install-status");
-        const localInstallLink = document.querySelector("#local-install-link");
+        const localInstallUnlock = document.querySelector("#local-install-unlock");
         const libraryAuth = document.querySelector("#library-auth");
         const libraryAuthForm = document.querySelector("#library-auth-form");
         const libraryAuthMessage = document.querySelector("#library-auth-message");
@@ -2199,9 +2202,43 @@
           }
         }
 
+        async function checkLibraryUpdates() {
+          if (!settingsCsrf) {
+            pendingLibraryAction = { action: "check-updates" };
+            showLibraryAuth();
+            return;
+          }
+          if (!actionGate("update")) {
+            libraryCatalogStatus.textContent = "Online content update checks are unavailable.";
+            return;
+          }
+          libraryCheckUpdates.disabled = true;
+          libraryCatalogStatus.textContent = "Checking the reviewed online catalog…";
+          try {
+            const result = await settingsRequest("/libraries/check-updates", {
+              method: "POST",
+              body: "{}"
+            });
+            if (!Array.isArray(result?.updates)) {
+              throw new Error("Settings returned an unsupported update-check response.");
+            }
+            await refreshProtectedLibraries();
+            libraryCatalogStatus.textContent = result.updates.length
+              ? `${result.updates.length} content update${result.updates.length === 1 ? "" : "s"} available.`
+              : "Library content is up to date.";
+          } catch (error) {
+            libraryCatalogStatus.textContent = `Content update check failed: ${error.message}`;
+          } finally {
+            libraryCheckUpdates.disabled = publicLibraryProjection?.capabilities.update !== true
+              || authenticatedStatus?.operation.state === "running";
+          }
+        }
+
         function renderCatalog(query = libraryCatalogSearch.value) {
           libraryCatalogGroups.replaceChildren();
           const projection = publicLibraryProjection;
+          libraryCheckUpdates.disabled = projection?.capabilities.update !== true
+            || authenticatedStatus?.operation.state === "running";
           if (!projection?.capabilities.catalog) return;
           const normalized = query.trim().toLowerCase();
           const matches = projection.libraries.filter((library) =>
@@ -2333,28 +2370,19 @@
 
         function renderLocalInstall() {
           localInstallForm.hidden = true;
-          localInstallLink.hidden = true;
-          localInstallLink.dataset.unlock = "false";
-          localInstallLink.target = "_blank";
-          localInstallLink.textContent = "Open secure local install in Settings";
+          localInstallUnlock.hidden = true;
           const projection = publicLibraryProjection;
           if (!projection?.settings.available || !projection.settings.url) {
-            localInstallStatus.textContent = "Local install is unavailable because Library Settings is not connected.";
+            localInstallStatus.textContent = "Local install is unavailable because secure Settings access is not connected.";
             return;
           }
-          libraryManagerLink.href = projection.settings.url;
-          libraryManagerLink.hidden = false;
-          localInstallLink.href = projection.settings.url;
-          localInstallLink.hidden = false;
           if (!projection.capabilities.local_library_import) {
             localInstallStatus.textContent = "This manager does not advertise secure local import support.";
             return;
           }
           if (!settingsCsrf) {
-            localInstallStatus.textContent = "Unlock Library Settings to validate a local ZIM file.";
-            localInstallLink.textContent = "Unlock to check local install";
-            localInstallLink.removeAttribute("target");
-            localInstallLink.dataset.unlock = "true";
+            localInstallStatus.textContent = "Unlock library controls to validate a local ZIM file.";
+            localInstallUnlock.hidden = false;
             return;
           }
           const capability = authenticatedStatus?.capabilities.local_library_import;
@@ -2372,7 +2400,6 @@
             return option;
           }));
           localInstallForm.hidden = false;
-          localInstallLink.hidden = true;
         }
 
         function wait(milliseconds) {
@@ -2381,7 +2408,7 @@
 
         async function readProtectedStatus() {
           const status = protectedStatus(await settingsRequest("/status"));
-          if (!status) throw new Error("Library Settings returned an unsupported operation contract.");
+          if (!status) throw new Error("Settings returned an unsupported library operation contract.");
           return status;
         }
 
@@ -2402,7 +2429,7 @@
               && operation.request_id === requestId
             ) {
               if (localUploadOperationId && localUploadOperationId !== operation.operation_id) {
-                throw new Error("Library Settings returned mismatched operation receipts.");
+                throw new Error("Settings returned mismatched library operation receipts.");
               }
               localUploadOperationId = operation.operation_id;
               authenticatedStatus = status;
@@ -2433,7 +2460,7 @@
             if (operation.state !== "running") return operation;
             await wait(500);
           }
-          throw new Error("Cancellation is still pending. Check Library Settings before retrying.");
+          throw new Error("Cancellation is still pending. Check Libraries before retrying.");
         }
 
         async function requestCancelAndPoll(operationId) {
@@ -2494,7 +2521,7 @@
             ]);
             const statusPayload = protectedStatus(rawStatus);
             const catalogPayload = protectedCatalog(rawCatalog);
-            if (!statusPayload || !catalogPayload) throw new Error("Library Settings returned an unsupported contract.");
+            if (!statusPayload || !catalogPayload) throw new Error("Settings returned an unsupported library contract.");
             authenticatedStatus = statusPayload;
             authenticatedCatalog = catalogPayload;
             renderLibraryOperation(statusPayload.operation, statusPayload.transfer);
@@ -2566,7 +2593,7 @@
           if (!publicLibraryProjection?.settings.available) return;
           try {
             const state = authState(await settingsRequest("/auth/state"));
-            if (!state) throw new Error("Library Settings authentication is unavailable.");
+            if (!state) throw new Error("Settings authentication is unavailable.");
             settingsAuthMode = state.mode;
             settingsCsrf = state.csrf;
             if (state.authenticated) await refreshProtectedLibraries();
@@ -2593,7 +2620,7 @@
             const projection = libraryProjection(JSON.parse(text));
             if (!projection?.capabilities.catalog) return;
             publicLibraryProjection = projection;
-            libraryCatalogIntro.textContent = "Search the reviewed catalog. Unlock Settings only when you choose an action.";
+            libraryCatalogIntro.textContent = "Search and manage the reviewed catalog here. Unlock only when you choose a protected action.";
             libraryCatalogSearch.hidden = false;
             libraryCatalogSearch.disabled = false;
             renderCatalog();
@@ -2607,8 +2634,6 @@
         function renderManagerStatus(value) {
           settingsLink.hidden = true;
           settingsLink.removeAttribute("href");
-          libraryManagerLink.hidden = true;
-          libraryManagerLink.removeAttribute("href");
           brandVersion.hidden = true;
           brandVersion.textContent = "";
           aboutVersion.textContent = "Unavailable";
@@ -2622,8 +2647,6 @@
           if (!payload.available) return;
           settingsLink.setAttribute("href", payload.settings_url);
           settingsLink.hidden = false;
-          libraryManagerLink.setAttribute("href", payload.settings_url);
-          libraryManagerLink.hidden = false;
         }
 
         async function loadManagerStatus() {
@@ -2872,6 +2895,7 @@
         supportDownload.addEventListener("click", downloadSupportReport);
 
         libraryCatalogSearch.addEventListener("input", () => renderCatalog());
+        libraryCheckUpdates.addEventListener("click", checkLibraryUpdates);
         libraryAuthCancel.addEventListener("click", hideLibraryAuth);
         libraryAuthForm.addEventListener("submit", async (event) => {
           event.preventDefault();
@@ -2890,7 +2914,7 @@
           try {
             const response = await settingsRequest(path, { method: "POST", body: JSON.stringify(payload) });
             if (response?.authenticated !== true || !boundedText(response.csrf, 512)) {
-              throw new Error("Library Settings returned an unsupported authentication response.");
+              throw new Error("Settings returned an unsupported authentication response.");
             }
             settingsCsrf = response.csrf;
             libraryAuth.hidden = true;
@@ -2902,6 +2926,8 @@
             } else if (pending?.action === "import") {
               renderLocalInstall();
               localInstallFile.focus({ preventScroll: true });
+            } else if (pending?.action === "check-updates") {
+              await checkLibraryUpdates();
             }
           } catch (error) {
             libraryAuthMessage.textContent = error.message;
@@ -2910,9 +2936,7 @@
             libraryAuthSubmit.disabled = false;
           }
         });
-        localInstallLink.addEventListener("click", (event) => {
-          if (localInstallLink.dataset.unlock !== "true") return;
-          event.preventDefault();
+        localInstallUnlock.addEventListener("click", () => {
           pendingLibraryAction = { action: "import" };
           showLibraryAuth();
         });
@@ -2976,15 +3000,15 @@
           try {
             const response = await uploadRequest;
             const acceptedId = validOperationId(response?.operation?.operation_id);
-            if (!acceptedId) throw new Error("Library Settings did not return an operation receipt.");
+            if (!acceptedId) throw new Error("Settings did not return a library operation receipt.");
             if (acceptedId === baselineOperationId) {
-              throw new Error("Library Settings reused a stale operation receipt.");
+              throw new Error("Settings reused a stale library operation receipt.");
             }
             if (response?.operation?.request_id !== requestId) {
-              throw new Error("Library Settings returned an unowned operation receipt.");
+              throw new Error("Settings returned an unowned library operation receipt.");
             }
             if (localUploadOperationId && localUploadOperationId !== acceptedId) {
-              throw new Error("Library Settings returned mismatched operation receipts.");
+              throw new Error("Settings returned mismatched library operation receipts.");
             }
             localUploadOperationId = acceptedId;
             localInstallStatus.textContent = "Upload received. Validation and catalog proof are continuing locally.";

@@ -7,8 +7,6 @@ import http.client
 import io
 import json
 import os
-import shutil
-import subprocess
 import sys
 import threading
 import time
@@ -44,21 +42,6 @@ from tangleark.manager import (
 ROOT = Path(__file__).parents[1]
 TOKEN = "a" * 32
 REQUEST_ID = "b" * 43
-
-
-def _manager_function_source(name: str) -> str:
-    start = manager_module._MANAGER_JS.index(f"function {name}(")
-    opening = manager_module._MANAGER_JS.index("{", start)
-    depth = 0
-    for offset in range(opening, len(manager_module._MANAGER_JS)):
-        character = manager_module._MANAGER_JS[offset]
-        if character == "{":
-            depth += 1
-        elif character == "}":
-            depth -= 1
-            if depth == 0:
-                return manager_module._MANAGER_JS[start : offset + 1]
-    raise AssertionError(f"unterminated manager JavaScript function: {name}")
 
 
 def _tiny_registry(tmp_path: Path, payload: bytes = b"tiny approved zim") -> Path:
@@ -121,40 +104,25 @@ def test_settings_explains_complete_software_update_and_rollback_status() -> Non
     assert "Offline mode overrides the saved Automatic" in manager_module._MANAGER_JS
 
 
-def test_settings_shows_live_library_download_progress() -> None:
-    assert 'id="operation-progress" max="100" value="0" hidden' in manager_module._MANAGER_HTML
-    assert 'aria-label="Library download progress"' in manager_module._MANAGER_HTML
-    assert (
-        'id="operation" class="notice" role="status" aria-live="polite"'
-        in manager_module._MANAGER_HTML
-    )
-    assert "operationProgress=byId('operation-progress')" in manager_module._MANAGER_JS
-    assert "operationProgress.hidden=!running||percent===null" in manager_module._MANAGER_JS
-    assert "operationProgress.value=Math.max(0,Math.min(100,percent))" in manager_module._MANAGER_JS
+def test_settings_keeps_only_access_and_software_update_controls() -> None:
+    html = manager_module._MANAGER_HTML
+    script = manager_module._MANAGER_JS
 
-
-def test_settings_progress_ignores_stale_transfer_for_partial_local_import() -> None:
-    node = shutil.which("node")
-    if not node:
-        pytest.skip("Node.js is unavailable for Settings progress contract test")
-    source = f"""
-      {_manager_function_source("libraryProgressPercent")}
-      const staleTransfer = {{state: "ready", progress_percent: 100}};
-      const partialImport = {{operation: {{
-        state: "running", action: "import", expected_bytes: 100, received_bytes: 42
-      }}, transfer: staleTransfer}};
-      const onlineInstall = {{operation: {{
-        state: "running", action: "install", expected_bytes: null, received_bytes: 0
-      }}, transfer: {{state: "downloading", progress_percent: 42}}}};
-      console.log(JSON.stringify([
-        libraryProgressPercent(partialImport),
-        libraryProgressPercent(onlineInstall)
-      ]));
-    """
-    completed = subprocess.run(
-        [node, "-e", source], check=True, capture_output=True, text=True, timeout=10
-    )
-    assert json.loads(completed.stdout) == [42, 42]
+    assert "<h1>Settings</h1>" in html
+    assert 'id="settings-auth"' in html
+    assert 'id="software-updates"' in html
+    for removed_id in (
+        "first-library",
+        "protected-settings",
+        "libraries",
+        "check-updates",
+        "cancel",
+        "operation",
+        "operation-progress",
+    ):
+        assert f'id="{removed_id}"' not in html
+    assert "/api/libraries" not in script
+    assert "/api/onboarding" not in script
 
 
 def test_settings_credits_visual_works_with_a_safe_external_link() -> None:
@@ -186,7 +154,7 @@ def test_settings_links_back_to_the_public_https_library(tmp_path: Path) -> None
     assert manager_module._LIBRARY_URL_MARKER not in html
     assert 'href="/settings/manager.css"' in html
     assert 'src="/settings/manager.js"' in html
-    assert "'/settings/api/libraries'" in manager_module._manager_js(config)
+    assert "'/settings/api/software-updates/check'" in manager_module._manager_js(config)
 
 
 def test_settings_links_back_to_the_local_archive_origin(tmp_path: Path) -> None:
@@ -1449,16 +1417,13 @@ def test_manager_assets_use_strict_csp_and_no_html_injection_sink(manager_server
     assert "script-src 'self'" in policy
     assert "manager.js" in html
     assert "Temporary sharing" not in html
-    assert 'id="check-updates"' in html
-    assert "/api/libraries/check-updates" in script
-    assert "checkUpdates.disabled=offlineMode" in script
+    assert 'id="software-check"' in html
+    assert "/api/software-updates/check" in script
+    assert "/api/libraries" not in script
     assert "/api/libraries/import" not in script
     assert "innerHTML" not in script
     assert "textContent" in script
     assert "/api/share/" not in script
-    assert "transfer.progress_percent" in script
-    assert "transfer.downloaded_bytes" not in script
-    assert "transfer.expected_bytes" not in script
     assert "Manager token" not in html
     assert "localStorage" not in script
     assert "sessionBearer" not in script
@@ -1475,39 +1440,12 @@ def test_manager_assets_use_strict_csp_and_no_html_injection_sink(manager_server
     assert 'id="password-row"' in html
     assert 'id="password-help"' in html
     assert "Use 10-256 characters" in html
-    assert 'id="first-library"' in html
-    assert "Install your first offline library" in html
-    assert "/api/onboarding" in script
-    assert "The built-in demo is ready." in script
-    assert "available as your first offline library" in script
-    assert "Plan for about ${peak} GB free during installation" in script
-    assert "Plan for about ${peak} GB free at peak" in script
-    assert "is not bundled with TangleArk" in script
-    assert "Create password to install" in script
-    assert "firstLibraryAction.addEventListener" in script
-    assert "updateOnboardingFromCatalog(items)" in script
-    assert "library.active_version||(installed[0]&&installed[0].version)" in script
-    assert "Install disabled — review pending" in script
-    assert "Observed update pattern:" in script
-    assert "Last catalog release:" in script
-    assert "Last update check:" in script
-    assert "catalog-category" in manager_module._MANAGER_CSS
-    assert "group.category.name" in script
-    assert "formatSize(library.size_bytes)" in script
-    assert "Direct source:" in script
-    assert "Checksum:" in script
-    assert "Attribution:" in script
-    assert "Reinstall current" not in script
-    assert "Installed · current" in script
-    assert "Installed · update available" in script
-    assert "Installed · current" in script
-    assert "stateText='Active'" in script
-    assert "stateText='Review pending'" in script
-    assert "stateText=phase==='verifying'||phase==='validating'?'Verifying'" in script
-    assert "states.append(element('span','Offline','pill offline'))" in script
-    assert "snapshot.collection_id||library.id" in script
-    assert 'id="protected-settings" hidden' in html
-    assert '</section></div>\n<section class="card settings-locked" id="software-updates"' in html
+    assert '<h1>Settings</h1>' in html
+    assert "Library work stays in the Libraries drawer." in html
+    assert 'id="first-library"' not in html
+    assert 'id="protected-settings"' not in html
+    assert "/api/onboarding" not in script
+    assert "/api/libraries" not in script
     assert 'id="software-check" class="secondary" type="button" disabled' in html
     assert 'id="software-check-control" tabindex="0"' in html
     assert 'title="Create or enter your Settings password to unlock Check now."' in html
@@ -1522,7 +1460,6 @@ def test_manager_assets_use_strict_csp_and_no_html_injection_sink(manager_server
     assert "Automatic updates are On by default." in script
     assert "confirm live status or use Check now" in script
     assert "[hidden]{display:none!important}" in manager_module._MANAGER_CSS
-    assert "protectedSettings.hidden=!signedIn" in script
 
 
 def test_fresh_settings_password_onboarding_issues_ephemeral_session(tmp_path: Path) -> None:

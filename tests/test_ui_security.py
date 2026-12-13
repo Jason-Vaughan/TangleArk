@@ -84,8 +84,8 @@ def test_header_and_offline_help_keep_the_mvp_contract_local() -> None:
     assert "libraryMenu.hidden = libraries.length < 2" not in INDEX
     assert 'libraryMenuLabel.textContent = "Libraries"' in INDEX
     assert INDEX.count('id="brand-library"') == 1
-    assert 'id="library-manager-link"' in INDEX
-    assert "Open Library Settings" in INDEX
+    assert 'id="library-manager-link"' not in INDEX
+    assert "Open Library Settings" not in INDEX
     assert 'id="installed-library-label"' not in INDEX
     assert 'id="installed-libraries-title">Installed libraries</h3>' in INDEX
     assert "brandLibrary.textContent = library.title" in INDEX
@@ -95,9 +95,12 @@ def test_header_and_offline_help_keep_the_mvp_contract_local() -> None:
     assert '<a class="brand" href="/">' in INDEX
     assert 'aria-label="TangleArk home"' not in INDEX
     assert 'id="available-libraries-title">Available libraries</h3>' in INDEX
+    assert 'id="library-check-updates"' in INDEX
     assert 'id="library-catalog-search"' in INDEX
     assert 'id="local-install-title">Local install</h3>' in INDEX
-    assert "Local install is unavailable until Settings advertises secure import support." in INDEX
+    assert "Local install is unavailable until secure import support is connected." in INDEX
+    assert 'id="local-install-unlock"' in INDEX
+    assert 'id="local-install-link"' not in INDEX
     assert "const realLibraries = libraries.filter" in INDEX
     assert 'aria-haspopup="dialog"' in INDEX
     assert 'aria-controls="help-dialog"' in INDEX
@@ -696,7 +699,7 @@ def test_library_control_persists_after_real_browser_catalog_hydration(
     probe = """<script>
       setTimeout(() => {
         const menu = document.querySelector("#library-menu");
-        const manager = document.querySelector("#library-manager-link");
+        const settings = document.querySelector("#manager-link");
         const active = document.querySelector("#brand-library");
         const brand = document.querySelector(".brand");
         document.body.dataset.libraryMenuVisible = String(
@@ -722,9 +725,9 @@ def test_library_control_persists_after_real_browser_catalog_hydration(
         document.body.dataset.libraryOptions = String(
           document.querySelectorAll('#library-picker button[role="option"]').length
         );
-        document.body.dataset.libraryManagerVisible = String(
-          !manager.hidden
-          && manager.href === new URL("/settings/", location.origin).href
+        document.body.dataset.settingsVisible = String(
+          !settings.hidden
+          && settings.href === new URL("/settings/", location.origin).href
         );
       }, 1000);
     </script>"""
@@ -807,7 +810,7 @@ def test_library_control_persists_after_real_browser_catalog_hydration(
     assert 'data-brand-accessible="true"' in completed.stdout
     assert 'data-library-control-compact="true"' in completed.stdout
     assert f'data-library-options="{expected_options}"' in completed.stdout
-    assert f'data-library-manager-visible="{str(manager_available).lower()}"' in completed.stdout
+    assert f'data-settings-visible="{str(manager_available).lower()}"' in completed.stdout
 
 
 def test_drawer_progress_ignores_stale_transfer_for_partial_local_import() -> None:
@@ -983,6 +986,7 @@ def test_unified_libraries_drawer_switches_searches_unlocks_and_gates_actions() 
           setTimeout(() => {
             search.value = "";
             search.dispatchEvent(new Event("input", {bubbles: true}));
+            document.querySelector("#library-check-updates").click();
             const wikipedia = document.querySelector('[data-library-id="wikipedia_en_all_maxi"]');
             document.body.dataset.drawerUpdate = wikipedia.querySelector(
               ".library-state"
@@ -1151,6 +1155,18 @@ def test_unified_libraries_drawer_switches_searches_unlocks_and_gates_actions() 
                     detail="Receiving reviewed library.",
                 )
                 self._json({"operation": operation}, status=202)
+            elif path == "/settings/api/libraries/check-updates":
+                self._json(
+                    {
+                        "updates": [
+                            {
+                                "collection_id": "wikipedia_en_all_maxi",
+                                "version": "2026-12",
+                                "size_bytes": 127_000_000_000,
+                            }
+                        ]
+                    }
+                )
             elif path == "/settings/api/libraries/remove":
                 self._json({"ok": True})
             else:
@@ -1205,12 +1221,19 @@ def test_unified_libraries_drawer_switches_searches_unlocks_and_gates_actions() 
     remove = next(
         request for request in requests if request["path"] == "/settings/api/libraries/remove"
     )
+    update_check = next(
+        request
+        for request in requests
+        if request["path"] == "/settings/api/libraries/check-updates"
+    )
     assert login["csrf"] is None
     assert install["origin"] == expected_origin
     assert install["csrf"] == "csrf-session-value"
     assert "tangleark_settings_session=session" in str(install["cookie"])
     assert remove["origin"] == expected_origin
     assert remove["csrf"] == "csrf-session-value"
+    assert update_check["origin"] == expected_origin
+    assert update_check["csrf"] == "csrf-session-value"
 
 
 @pytest.mark.skipif(
@@ -1281,7 +1304,7 @@ def test_local_import_cancel_binds_receipt_and_polls_authoritative_terminal_stat
     probe = """<script>
       setTimeout(() => {
         document.querySelector("#library-menu").open = true;
-        document.querySelector("#local-install-link").click();
+        document.querySelector("#local-install-unlock").click();
         document.querySelector("#library-password").value = "correct horse battery";
         document.querySelector("#library-auth-form").requestSubmit();
         setTimeout(() => {
@@ -1828,10 +1851,10 @@ def test_hydrated_main_settings_help_catalog_and_back_navigation_in_a_real_brows
                 _send(self, payload, "application/json", "default-src 'none'")
             elif path == "/settings/":
                 body = b"""<!doctype html><title>Settings</title>
-                  <h1>Library Manager</h1>
+                  <h1>Settings</h1>
                   <a id='settings-help' href='/#help-content'>Help &amp; installed catalog</a>
                   <script>
-                    const ready = document.querySelector('h1').textContent === 'Library Manager'
+                    const ready = document.querySelector('h1').textContent === 'Settings'
                       && document.querySelector('#settings-help').textContent
                         .includes('catalog');
                     if (ready) document.querySelector('#settings-help').click();

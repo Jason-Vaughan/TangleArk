@@ -1956,12 +1956,12 @@ _MANAGER_BASE_MARKER = "__TANGLEARK_MANAGER_BASE__"
 _MANAGER_HTML = """<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>TangleArk Manager</title><link rel="stylesheet" href="__TANGLEARK_MANAGER_BASE__/manager.css">
+<title>TangleArk Settings</title><link rel="stylesheet" href="__TANGLEARK_MANAGER_BASE__/manager.css">
 <script src="__TANGLEARK_MANAGER_BASE__/manager.js" defer></script></head><body>
 <header>__TANGLEARK_PREVIEW_MARKER__<a class="back-link" href="__TANGLEARK_LIBRARY_URL__">← Back to TangleArk</a>
 <a class="back-link" href="__TANGLEARK_LIBRARY_URL__#help-content">Help &amp; installed catalog</a>
-<p class="eyebrow">TangleArk</p><h1>Library Manager</h1>
-<p>Install, activate, and roll back local knowledge packs.</p></header>
+<p class="eyebrow">TangleArk</p><h1>Settings</h1>
+<p>Manage protected access and TangleArk software updates. Library work stays in the Libraries drawer.</p></header>
 <main>
 <section class="card" id="settings-auth"><h2>Settings access</h2>
 <p id="auth-status" class="notice">Checking Settings protection…</p>
@@ -1973,19 +1973,6 @@ _MANAGER_HTML = """<!doctype html>
 <input id="settings-confirmation" type="password" autocomplete="new-password"></div>
 <p id="password-help" class="meta">Use 10-256 characters and enter the same password twice.</p>
 <button id="auth-submit" type="button">Sign in</button></section>
-<section class="card first-library" id="first-library"><p class="eyebrow">Start here</p>
-<h2>Install your first offline library</h2>
-<p id="first-library-summary" class="notice">Checking your library…</p>
-<p id="first-library-details" class="meta">The small built-in demo works immediately and does not require a download.</p>
-<button id="first-library-action" type="button" disabled>Loading…</button></section>
-<div id="protected-settings" hidden>
-<section class="card"><div class="section-title"><h2>Libraries</h2>
-<button id="check-updates" class="secondary" type="button">Check for updates</button>
-<button id="cancel" class="secondary" type="button" hidden>Cancel download</button></div>
-<div id="operation" class="notice" role="status" aria-live="polite">Connect to view local status.</div>
-<progress id="operation-progress" max="100" value="0" hidden
-aria-label="Library download progress">0%</progress>
-<div id="libraries"></div></section></div>
 <section class="card settings-locked" id="software-updates" aria-disabled="true"
 aria-describedby="software-unlock-hint"><div class="section-title"><h2>Software updates</h2>
 <span class="check-control" id="software-check-control" tabindex="0"
@@ -2010,13 +1997,13 @@ target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer">Visual Wo
 
 _MANAGER_CSS = """
 :root{color-scheme:dark;--bg:#0c1210;--panel:#17211c;--line:#2b3d33;--ink:#edf5ef;
---muted:#a7b8ae;--accent:#70d69c;--danger:#ff9f92}*{box-sizing:border-box}
+--muted:#a7b8ae;--accent:#70d69c}*{box-sizing:border-box}
 body{font:16px/1.45 system-ui,sans-serif;max-width:960px;margin:0 auto;padding:40px 20px;
 background:var(--bg);color:var(--ink)}header{margin-bottom:28px}.eyebrow{color:var(--accent);
 font-weight:800;letter-spacing:.12em;text-transform:uppercase}h1{font-size:clamp(2rem,6vw,4rem);
-margin:.1em 0}h2,h3{margin-top:0}.card,.library{background:var(--panel);border:1px solid var(--line);
-padding:20px;border-radius:14px;margin:14px 0}.library{background:#111a16}.row,.section-title,
-.snapshot{display:flex;gap:10px;align-items:center;flex-wrap:wrap}.section-title{justify-content:space-between}
+margin:.1em 0}h2,h3{margin-top:0}.card{background:var(--panel);border:1px solid var(--line);
+padding:20px;border-radius:14px;margin:14px 0}.row,.section-title{display:flex;gap:10px;
+align-items:center;flex-wrap:wrap}.section-title{justify-content:space-between}
 .back-link{display:inline-block;margin-bottom:14px;color:var(--accent);font-weight:750;
 text-decoration:none}.back-link:hover{text-decoration:underline}.back-link:focus-visible{outline:3px solid var(--accent);
 outline-offset:4px;border-radius:3px}
@@ -2026,12 +2013,6 @@ color:var(--accent);font-size:.78rem;font-weight:850;letter-spacing:.08em;text-t
 .creator-credit{margin:32px 0 8px;color:var(--muted);font-size:.82rem;text-align:center}
 .creator-credit a{color:var(--accent);font-weight:700}
 .auth-field{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin:10px 0}
-.first-library{border-color:#3f7555;background:linear-gradient(135deg,#17211c,#142a1d)}
-.first-library .eyebrow{margin:0 0 4px}.first-library h2{margin-bottom:8px}
-.catalog-category{margin:24px 0}.catalog-category>h3{margin-bottom:4px}
-.catalog-category>.meta{margin-top:0}.library h4{font-size:1.15rem;margin:0 0 8px}
-.catalog-state{display:flex;gap:7px;flex-wrap:wrap;margin:10px 0}.disclaimer{color:#ffd7a3}
-.pill.pending{background:#4b3a24;color:#ffd7a3}.pill.offline{background:#353a38;color:#d7dfda}
 .settings-locked{background:#101612;border-color:#536159}.settings-locked>:not(.locked-callout){opacity:.46}
 .locked-callout{padding:10px 12px;border:1px solid #59675f;border-radius:8px;background:#1c2420;
 color:var(--ink);font-weight:700}.check-control{position:relative;display:inline-block}
@@ -2041,12 +2022,9 @@ padding:8px 10px;border:1px solid var(--line);border-radius:8px;background:#0508
 content:attr(data-locked-message);font-size:.82rem;font-weight:650;line-height:1.3;opacity:1}
 label{color:var(--muted)}button,input{font:inherit;padding:10px 12px;border-radius:8px}
 button{background:var(--accent);color:#07110b;border:0;font-weight:750;cursor:pointer}
-button.secondary{background:transparent;color:var(--ink);border:1px solid var(--line)}button.danger{color:var(--danger)}
+button.secondary{background:transparent;color:var(--ink);border:1px solid var(--line)}
 button:disabled{opacity:.5;cursor:not-allowed}input{background:#0a100d;color:var(--ink);border:1px solid var(--line)}
-.meta,.license,.notice{color:var(--muted)}.snapshot{border-top:1px solid var(--line);padding:12px 0}
-.snapshot span:first-child{flex:1}.pill{font-size:.78rem;padding:3px 8px;border-radius:999px;
-background:#254231;color:var(--accent)}progress{width:100%;margin:10px 0;accent-color:var(--accent)}
-pre{white-space:pre-wrap;color:var(--muted)}
+.meta,.notice{color:var(--muted)}
 """
 
 
@@ -2123,37 +2101,22 @@ _MANAGER_JS = r"""
 const byId=(id)=>document.getElementById(id);
 const password=byId('settings-password'),confirmation=byId('settings-confirmation');
 const accessCode=byId('access-code'),authStatus=byId('auth-status'),authSubmit=byId('auth-submit');
-const libraries=byId('libraries'),operation=byId('operation'),operationProgress=byId('operation-progress');
-const cancel=byId('cancel'),checkUpdates=byId('check-updates');
 const softwareCheck=byId('software-check'),softwareAutomatic=byId('software-automatic');
 const softwareStatus=byId('software-status'),softwareInstall=byId('software-install');
 const softwareRollback=byId('software-rollback');
 const softwareSection=byId('software-updates'),softwareUnlock=byId('software-unlock-hint');
 const softwareCheckControl=byId('software-check-control');
-const protectedSettings=byId('protected-settings');
-const firstLibrarySummary=byId('first-library-summary'),firstLibraryDetails=byId('first-library-details');
-const firstLibraryAction=byId('first-library-action'),settingsAuth=byId('settings-auth');
-let availableUpdates=new Map(),lastCheckMessage='',offlineMode=false,authMode='password';
-let onboardingLibrary=null,currentStatus=null,ownedOperationId=null;
+let offlineMode=false,authMode='password';
 let sessionCsrf='';
 const headers=()=>({'X-TangleArk-CSRF':sessionCsrf,'Content-Type':'application/json'});
 async function api(path,options={}){options.headers={...headers(),...(options.headers||{})};const response=await fetch(path,options);
   const body=await response.json();if(!response.ok)throw Error(body.error||response.status);return body}
 function clearAuthFields(){password.value='';confirmation.value='';accessCode.value=''}
-function renderOnboarding(){if(!onboardingLibrary)return;
-  const size=(onboardingLibrary.size_bytes/1e9).toFixed(1),peak=(onboardingLibrary.size_bytes*2/1e9).toFixed(1);
-  if(onboardingLibrary.installed){firstLibrarySummary.textContent=`${onboardingLibrary.name} is already installed${onboardingLibrary.active?' and ready to browse.':'.'}`;
-    firstLibraryDetails.textContent=`Installed library version: ${onboardingLibrary.installed_version}. The built-in demo remains available for testing.`}
-  else{firstLibrarySummary.textContent=`The built-in demo is ready. ${onboardingLibrary.name} is available as your first offline library.`;
-    firstLibraryDetails.textContent=`Available version: ${onboardingLibrary.version}. Download size: ${size} GB. Plan for about ${peak} GB free during installation while TangleArk verifies and promotes the download. The large library is optional and is not bundled with TangleArk.`}
-  firstLibraryAction.disabled=false;
-  firstLibraryAction.textContent=authMode==='signed-in'?'View library options':authMode==='setup'?'Create password to install':'Sign in to install'}
 function renderAuth(mode){authMode=mode;clearAuthFields();
   const setup=mode==='setup',legacy=mode==='legacy',signedIn=mode==='signed-in';
   byId('password-row').hidden=signedIn;byId('legacy-row').hidden=signedIn||!legacy;
   byId('confirm-row').hidden=signedIn||!(setup||legacy);authSubmit.hidden=signedIn;
   byId('password-help').hidden=signedIn||!(setup||legacy);
-  protectedSettings.hidden=!signedIn;
   softwareSection.classList.toggle('settings-locked',!signedIn);
   softwareSection.setAttribute('aria-disabled',String(!signedIn));softwareUnlock.hidden=signedIn;
   if(signedIn)softwareCheckControl.removeAttribute('tabindex');else softwareCheckControl.tabIndex=0;
@@ -2165,20 +2128,14 @@ function renderAuth(mode){authMode=mode;clearAuthFields();
     softwareStatus.textContent=setup
       ?'Automatic updates are On by default. Create your Settings password above to confirm live status or use Check now.'
       :'Automatic updates are On by default. Enter your Settings password above to confirm live status or use Check now.'}
-  if(signedIn){authStatus.textContent='Signed in to Settings for this browser session.';renderOnboarding();return}
+  if(signedIn){authStatus.textContent='Signed in to Settings for this browser session.';return}
   byId('password-label').textContent=setup||legacy?'Create Settings password':'Settings password';
   password.autocomplete=setup||legacy?'new-password':'current-password';
   authSubmit.textContent=setup?'Create password':legacy?'Replace access code with password':'Sign in';
   authStatus.textContent=setup
     ?'Create your Settings password. This is the only credential you will use here; reading your library never needs it.'
     :legacy?'Enter your existing Settings access code, then create a password. No credential is exposed or sent to the archive site.'
-    :'Enter your Settings password to make protected changes.';renderOnboarding()}
-async function initializeOnboarding(){try{const response=await fetch('/api/onboarding');const body=await response.json();
-  if(!response.ok)throw Error(body.error||response.status);onboardingLibrary=body.library;
-  if(!onboardingLibrary){firstLibrarySummary.textContent='No offline libraries are currently offered.';
-    firstLibraryDetails.textContent='The built-in demo is ready to browse.';return}renderOnboarding()}
-  catch(error){firstLibrarySummary.textContent=`Library status unavailable: ${error.message}`;
-    firstLibraryDetails.textContent='The built-in demo is still available.'}}
+    :'Enter your Settings password to make protected changes.'}
 async function fetchAuthState(){const response=await fetch('/api/auth/state');const body=await response.json();
   if(!response.ok)throw Error(body.error||response.status);return body}
 async function initializeAuth(){try{const state=await fetchAuthState();sessionCsrf=state.csrf||'';
@@ -2196,106 +2153,6 @@ authSubmit.addEventListener('click',async()=>{authSubmit.disabled=true;try{let r
   const body=await result.json();if(!result.ok)throw Error(body.error||result.status);
   sessionCsrf=body.csrf;renderAuth('signed-in');await refresh()}
   catch(error){await initializeAuth();authStatus.textContent=error.message}finally{authSubmit.disabled=false}});
-firstLibraryAction.addEventListener('click',()=>{if(authMode==='signed-in'){
-  protectedSettings.scrollIntoView({behavior:'smooth',block:'start'});return}
-  settingsAuth.scrollIntoView({behavior:'smooth',block:'start'});password.focus()});
-const element=(tag,text,className)=>{const node=document.createElement(tag);if(text!==undefined)node.textContent=text;
-  if(className)node.className=className;return node};
-function action(label,handler,className){const button=element('button',label,className);button.type='button';
-  button.addEventListener('click',async()=>{button.disabled=true;lastCheckMessage='';try{await handler();await refresh()}
-  catch(error){operation.textContent=error.message}finally{button.disabled=false}});return button}
-function duration(hours){if(hours<1)return `${Math.max(1,Math.ceil(hours*60))} minutes`;
-  return `${hours.toFixed(hours<10?1:0)} hours`}
-function formatSize(bytes){if(bytes>=1e9)return `${(bytes/1e9).toFixed(1)} GB (${(bytes/1073741824).toFixed(1)} GiB)`;
-  return `${(bytes/1e6).toFixed(1)} MB (${(bytes/1048576).toFixed(1)} MiB)`}
-const normalizeIdentity=(value)=>value.toLowerCase().replace(/[^a-z0-9]+/g,'_').replace(/^_|_$/g,'');
-function operationFor(library,status){const current=status.operation.collection_id;if(!current)return false;
-  return [library.id,library.identity].map(normalizeIdentity).includes(normalizeIdentity(current))}
-function renderLibraries(items,status){libraries.replaceChildren();const grouped=new Map();
-  for(const library of items){const category=library.category;
-    if(!grouped.has(category.id))grouped.set(category.id,{category,items:[]});grouped.get(category.id).items.push(library)}
-  const groups=[...grouped.values()].sort((a,b)=>a.category.priority-b.category.priority);
-  for(const group of groups){const section=element('section',undefined,'catalog-category');
-    section.append(element('h3',group.category.name));section.append(element('p',group.category.description,'meta'));
-    group.items.sort((a,b)=>a.priority-b.priority);for(const library of group.items){
-  const update=availableUpdates.get(library.id),installed=library.installed||[];
-  const isRunning=status.operation.state==='running'&&operationFor(library,status);
-  const card=element('article',undefined,'library');card.append(element('h4',library.name));
-  card.append(element('p',library.description,'meta'));
-  card.append(element('p',`Catalog release ${library.version} · ${formatSize(library.size_bytes)}`,'meta'));
-  card.append(element('p',`Observed update pattern: ${library.update_pattern}. Last catalog release: ${library.last_catalog_release}.`,'meta'));
-  const states=element('div',undefined,'catalog-state');let stateText='Not installed',stateClass='pill';
-  if(library.install_status==='review_pending'){stateText='Review pending';stateClass='pill pending'}
-  else if(isRunning){const phase=(status.transfer&&status.transfer.phase)||'downloading';
-    stateText=phase==='verifying'||phase==='validating'?'Verifying':phase==='promoting'?'Promoting':'Downloading'}
-  else if(library.active_version!==null)stateText='Active';
-  else if(installed.length&&(update||library.update_available))stateText='Installed · update available';
-  else if(installed.length)stateText='Installed · current';states.append(element('span',stateText,stateClass));
-  if(status.offline_mode)states.append(element('span','Offline','pill offline'));card.append(states);
-  if(update)card.append(element('p',`Online update ${update.version} available`,'pill'));
-  else if(library.update_available)card.append(element('p','Update available in reviewed registry','pill'));
-  card.append(element('p',`Last update check: ${status.content_checked_at||'Not yet checked'}.`,'meta'));
-  if(library.source){const directSource=library.source.url_pattern.replace('{version}',library.version);
-    const checksum=library.source.checksum_url_pattern.replace('{version}',library.version);
-    card.append(element('p',`Direct source: ${directSource}. Checksum: ${checksum}.`,'meta'))}
-  if(library.license)card.append(element('p',`License: ${library.license.name} (${library.license.spdx})`,'license'));
-  else card.append(element('p','License/redistribution evidence: review pending.','license'));
-  if(library.attribution)card.append(element('p',`Attribution: ${library.attribution}`,'license'));
-  for(const warning of library.disclaimers||[])card.append(element('p',warning,'disclaimer'));
-  let install;if(library.install_status==='review_pending'){
-    install=element('button','Install disabled — review pending');install.type='button';install.disabled=true;
-    card.append(element('p',library.review_note,'meta'))}
-  else if(installed.length&&!update&&!library.update_available){install=element('button','Installed · current');install.type='button';install.disabled=true}
-  else install=action(update?`Download ${update.version}`:(installed.length?`Download ${library.version}`:'Install'),async()=>{
-    const installSize=update?update.size_bytes:library.size_bytes;
-    const size=(installSize/1e9).toFixed(1),peak=(installSize*2/1e9).toFixed(1),free=(status.capacity.free_bytes/1e9).toFixed(1);
-    const fastest=installSize*8/100e6/3600,slowest=installSize*8/25e6/3600;
-    const message=`Download ${size} GB of ${library.name}. Plan for about ${peak} GB free at peak; ${free} GB is currently free. `+
-      `Transfer alone is roughly ${duration(slowest)} at 25 Mbps or ${duration(fastest)} at 100 Mbps; `+
-      `verification takes additional time. License: ${library.license.spdx}. Continue?`;
-    if(!window.confirm(message))return;const payload={collection_id:library.id};
-    if(update){payload.target_version=update.version;payload.target_size_bytes=update.size_bytes}
-    const result=await api('/api/libraries/install',{method:'POST',body:JSON.stringify(payload)});
-    const id=result?.operation?.operation_id;
-    if(!/^[A-Za-z0-9_-]{43}$/.test(id||''))throw new Error('Server returned an invalid operation');
-    ownedOperationId=id});
-  install.disabled=install.disabled||status.offline_mode===true||isRunning;card.append(install);
-  for(const snapshot of installed){const row=element('div',undefined,'snapshot');
-    row.append(element('span',`${snapshot.version} · ${formatSize(snapshot.size_bytes)}`));
-    if(snapshot.active){row.append(element('span','Active','pill'));
-      row.append(action('Take offline',()=>api('/api/libraries/active',
-        {method:'POST',body:JSON.stringify({collection_id:snapshot.collection_id||library.id,version:snapshot.version,online:false})}),'secondary'))}
-    else{row.append(action('Activate / roll back',()=>api('/api/libraries/active',
-      {method:'POST',body:JSON.stringify({collection_id:snapshot.collection_id||library.id,version:snapshot.version,online:true})}),'secondary'));
-      row.append(action('Remove',()=>api('/api/libraries/remove',
-        {method:'POST',body:JSON.stringify({collection_id:snapshot.collection_id||library.id,version:snapshot.version})}),'secondary danger'))}
-    card.append(row)}section.append(card)}libraries.append(section)}updateOnboardingFromCatalog(items)}
-function updateOnboardingFromCatalog(items){if(!onboardingLibrary)return;
-  const library=items.find(item=>item.id===onboardingLibrary.id);if(!library)return;
-  const installed=library.installed||[];onboardingLibrary.installed=installed.length>0;
-  onboardingLibrary.active=library.active_version!==null;
-  onboardingLibrary.installed_version=library.active_version||(installed[0]&&installed[0].version)||null;
-  renderOnboarding()}
-function libraryProgressPercent(status){const op=status.operation||{},transfer=status.transfer||{};
-  if(op.state!=='running')return null;
-  if(op.action==='import'&&Number.isSafeInteger(op.expected_bytes)&&op.expected_bytes>0&&
-    Number.isSafeInteger(op.received_bytes)&&op.received_bytes>=0)
-    return Math.min(100,Math.round(op.received_bytes/op.expected_bytes*100));
-  if(op.action==='install'&&typeof transfer.progress_percent==='number')
-    return Math.max(0,Math.min(100,transfer.progress_percent));
-  return null}
-function renderStatus(status){const running=status.operation.state==='running';
-  const cancellable=running&&status.operation.cancellable===true&&status.operation.operation_id===ownedOperationId;
-  cancel.hidden=!cancellable;
-  const percent=libraryProgressPercent(status);let text=`${status.operation.action||'Library'}: ${status.operation.state}`;
-  if(status.operation.detail)text+=` — ${status.operation.detail}`;
-  if(percent!==null)text+=` — ${percent}%`;
-  if(!running&&status.offline_mode)text='Offline mode — online checks and installs are disabled.';
-  else if(!running&&lastCheckMessage)text=lastCheckMessage;
-  operation.textContent=text;
-  operationProgress.hidden=!running||percent===null;if(percent!==null){operationProgress.value=Math.max(0,Math.min(100,percent));
-    operationProgress.textContent=`${percent}%`}
-  if(!running&&status.operation.operation_id===ownedOperationId)ownedOperationId=null}
 function renderSoftware(status){const update=status.software_update;softwareAutomatic.checked=update.automatic;
   softwareAutomatic.disabled=false;softwareCheck.disabled=update.offline;
   softwareStatus.textContent=`State: ${update.state}. ${update.message} `+
@@ -2309,24 +2166,9 @@ function renderSoftware(status){const update=status.software_update;softwareAuto
   softwareInstall.hidden=update.state!=='available';
   softwareRollback.hidden=!update.rollback_available;
   softwareInstall.disabled=update.offline}
-async function refresh(){try{const [catalog,status]=await Promise.all([api('/api/libraries'),api('/api/status')]);
-  currentStatus=status;offlineMode=status.offline_mode===true;checkUpdates.disabled=offlineMode;
-  renderLibraries(catalog.libraries,status);renderStatus(status);renderSoftware(status)}catch(error){operation.textContent=error.message}}
-checkUpdates.addEventListener('click',async()=>{checkUpdates.disabled=true;availableUpdates.clear();
-  lastCheckMessage='';operation.textContent='Checking the official Kiwix catalog…';
-  try{if(offlineMode)throw Error('Online checks are disabled in offline mode.');
-    const result=await api('/api/libraries/check-updates',{method:'POST',body:'{}'});
-    availableUpdates=new Map(result.updates.map(item=>[item.collection_id,item]));
-    lastCheckMessage=result.updates.length
-      ?`${result.updates.length} online update${result.updates.length===1?'':'s'} available.`
-      :'You are up to date. No newer snapshot was found.';await refresh()}
-  catch(error){availableUpdates.clear();lastCheckMessage='';operation.textContent=`Online check failed: ${error.message}`}
-  finally{checkUpdates.disabled=offlineMode}});
-cancel.addEventListener('click',async()=>{try{const id=ownedOperationId;
-  if(!/^[A-Za-z0-9_-]{43}$/.test(id||'')||currentStatus?.operation?.operation_id!==id)
-    throw new Error('No cancellable operation is available');
-  await api('/api/libraries/cancel',{method:'POST',body:JSON.stringify({operation_id:id})});await refresh()}
-  catch(error){operation.textContent=error.message}});
+async function refresh(){try{const status=await api('/api/status');
+  offlineMode=status.offline_mode===true;renderSoftware(status)}
+  catch(error){softwareStatus.textContent=error.message}}
 softwareAutomatic.addEventListener('change',async()=>{try{await api('/api/software-updates/preference',
   {method:'POST',body:JSON.stringify({automatic:softwareAutomatic.checked})});await refresh()}
   catch(error){softwareStatus.textContent=error.message}});
@@ -2341,6 +2183,6 @@ softwareRollback.addEventListener('click',async()=>{softwareRollback.disabled=tr
   softwareStatus.textContent='Authenticating and restoring the previous release…';
   try{await api('/api/software-updates/rollback',{method:'POST',body:'{}'});await refresh()}
   catch(error){softwareStatus.textContent=error.message}finally{softwareRollback.disabled=false}});
-initializeAuth();initializeOnboarding();
+initializeAuth();
 window.setInterval(()=>{if(sessionCsrf)refresh()},2000);
 """

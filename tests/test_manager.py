@@ -146,11 +146,12 @@ def test_settings_links_back_to_the_public_https_library(tmp_path: Path) -> None
 
     html = _manager_html(config)
 
-    assert 'class="back-link"' in html
+    assert 'class="brand"' in html
     assert 'href="https://ark.example.test:8443/"' in html
     assert 'href="https://ark.example.test:8443/#help-content"' in html
-    assert "Help &amp; installed catalog" in html
-    assert "← Back to TangleArk" in html
+    assert 'aria-label="Back to TangleArk home"' in html
+    assert 'aria-current="page"' in html
+    assert ">Help</a>" in html
     assert manager_module._LIBRARY_URL_MARKER not in html
     assert 'href="/settings/manager.css"' in html
     assert 'src="/settings/manager.js"' in html
@@ -1411,7 +1412,11 @@ def test_manager_assets_use_strict_csp_and_no_html_injection_sink(manager_server
     assert "textContent" in script
     assert "/api/share/" not in script
     assert "Manager token" not in html
-    assert "localStorage" not in script
+    assert "localStorage" in script
+    assert "tangleark-theme" in script
+    assert "tangleark-library-label" in script
+    for forbidden_storage in ("token", "password", "authorization", "csrf"):
+        assert f"localStorage.setItem('{forbidden_storage}" not in script.lower()
     assert "Authorization" not in script
     assert "sessionCsrf" not in script
     assert "/api/auth/" not in script

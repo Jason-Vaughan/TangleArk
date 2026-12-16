@@ -1172,6 +1172,7 @@ def test_application_header_preserves_complete_labels_without_overlap(
         ].filter((control) => control && !control.hidden);
         const rects = controls.map((control) => control.getBoundingClientRect());
         const brandRect = brand.getBoundingClientRect();
+        const statusRect = status.getBoundingClientRect();
         const overlaps = rects.some((left, index) => rects.slice(index + 1).some((right) =>
           left.left < right.right && left.right > right.left
           && left.top < right.bottom && left.bottom > right.top
@@ -1196,7 +1197,7 @@ def test_application_header_preserves_complete_labels_without_overlap(
           rects.every((rect) => Math.abs(rect.top - firstTop) < 2)
         );
         document.body.dataset.headerWrapped = String(
-          status.getBoundingClientRect().top >= brandRect.bottom - 1
+          statusRect.top >= brandRect.bottom + 2
         );
         document.body.dataset.selectedLabel = selected.textContent;
         document.body.dataset.brandComplete = String(

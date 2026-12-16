@@ -180,14 +180,25 @@ def test_settings_software_controls_are_immediately_usable_without_credentials()
 )
 @pytest.mark.parametrize(
     ("viewport_width", "expect_header_wrapped"),
-    [(1530, False), (700, True)],
+    [
+        (1530, False),
+        (1300, False),
+        (1200, False),
+        (1121, False),
+        (1120, True),
+        (900, True),
+        (700, True),
+    ],
 )
 def test_settings_keeps_the_responsive_application_header_and_active_state(
     viewport_width: int,
     expect_header_wrapped: bool,
 ) -> None:
     probe = """<script>
-      localStorage.setItem('tangleark-library-label', 'Based Cooking');
+      localStorage.setItem(
+        'tangleark-library-label',
+        'Sustainable Living & Appropriate Technology'
+      );
       window.addEventListener('DOMContentLoaded', () => {
         const waitFor = (condition, action) => condition()
           ? action()
@@ -201,10 +212,15 @@ def test_settings_keeps_the_responsive_application_header_and_active_state(
             const nav = document.querySelector('.app-nav');
             const controls = Array.from(nav.children);
             const rects = controls.map((control) => control.getBoundingClientRect());
+            const brandRect = brand.getBoundingClientRect();
             const overlaps = rects.some((left, index) => rects.slice(index + 1).some((right) =>
               left.left < right.right && left.right > right.left
               && left.top < right.bottom && left.bottom > right.top
             ));
+            const brandOverlap = rects.some((control) =>
+              brandRect.left < control.right && brandRect.right > control.left
+              && brandRect.top < control.bottom && brandRect.bottom > control.top
+            );
             document.body.dataset.headerFits = String(
               header.scrollWidth <= header.clientWidth
               && rects.every((rect) => rect.left >= 0 && rect.right <= innerWidth)
@@ -213,6 +229,7 @@ def test_settings_keeps_the_responsive_application_header_and_active_state(
               nav.getBoundingClientRect().top >= brand.getBoundingClientRect().bottom - 1
             );
             document.body.dataset.controlsOverlap = String(overlaps);
+            document.body.dataset.brandOverlap = String(brandOverlap);
             document.body.dataset.pillsWhole = String(controls.every((control) =>
               getComputedStyle(control).whiteSpace === 'nowrap'
               && control.scrollHeight <= control.clientHeight
@@ -226,7 +243,7 @@ def test_settings_keeps_the_responsive_application_header_and_active_state(
             document.body.dataset.brandRoute = brand.getAttribute('href');
             document.body.dataset.selectedLabel = selected.textContent;
             document.body.dataset.brandComplete = String(
-              selected.textContent === 'Based Cooking'
+              selected.textContent === 'Sustainable Living & Appropriate Technology'
               && selected.scrollWidth <= selected.clientWidth
               && getComputedStyle(selected).whiteSpace === 'nowrap'
             );
@@ -306,11 +323,14 @@ def test_settings_keeps_the_responsive_application_header_and_active_state(
     assert 'data-header-fits="true"' in completed.stdout
     assert f'data-header-wrapped="{str(expect_header_wrapped).lower()}"' in completed.stdout
     assert 'data-controls-overlap="false"' in completed.stdout
+    assert 'data-brand-overlap="false"' in completed.stdout
     assert 'data-pills-whole="true"' in completed.stdout
     assert 'data-active-section="⚙ Settings"' in completed.stdout
     assert 'data-active-lit="true"' in completed.stdout
     assert 'data-brand-route="/home"' in completed.stdout
-    assert 'data-selected-label="Based Cooking"' in completed.stdout
+    assert (
+        'data-selected-label="Sustainable Living &amp; Appropriate Technology"' in completed.stdout
+    )
     assert 'data-brand-complete="true"' in completed.stdout
     assert 'data-help-route="/home#help-content"' in completed.stdout
     assert 'data-theme-changed="true"' in completed.stdout

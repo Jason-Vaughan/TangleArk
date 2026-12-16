@@ -1882,14 +1882,14 @@ _MANAGER_CSS = """
 --accent-soft:rgba(23,107,71,.14)}
 *{box-sizing:border-box}body{font:16px/1.45 system-ui,sans-serif;max-width:1440px;margin:0 auto;
 padding:0 20px 40px;background:var(--bg);color:var(--ink)}
-.app-header{position:sticky;z-index:20;top:0;display:flex;align-items:center;
+.app-header{position:sticky;z-index:20;top:0;display:flex;align-items:center;flex-wrap:wrap;
 justify-content:space-between;gap:12px 20px;padding:18px 0;background:color-mix(in srgb,var(--bg) 92%,transparent);
 backdrop-filter:blur(18px)}.brand{display:inline-flex;flex:0 0 auto;align-items:center;gap:7px;
 color:var(--ink);text-decoration:none;white-space:nowrap}.brand-mark{font-size:1.08rem;font-weight:800;
 letter-spacing:-.035em}.brand-version{color:var(--muted);font-size:.66rem;font-weight:650}
 .brand-library{border-radius:999px;padding:4px 8px;background:var(--accent-soft);color:var(--accent);
 font-family:Georgia,"Times New Roman",serif;font-size:1rem;letter-spacing:-.025em;white-space:nowrap}
-.app-nav{display:flex;min-width:0;align-items:center;justify-content:flex-end;gap:6px;flex-wrap:nowrap}
+.app-nav{display:flex;flex:0 0 auto;align-items:center;justify-content:flex-end;gap:6px;flex-wrap:nowrap}
 .nav-pill{display:inline-flex;min-height:42px;flex:0 0 auto;align-items:center;gap:6px;padding:8px 11px;
 border:1px solid var(--line);border-radius:999px;background:var(--panel);color:var(--ink);
 font-size:.86rem;font-weight:650;text-decoration:none;white-space:nowrap}.nav-pill:hover{background:var(--panel-strong)}
@@ -1912,7 +1912,7 @@ button{background:var(--accent);color:var(--bg);border:0;font-weight:750;cursor:
 button.secondary{background:transparent;color:var(--ink);border:1px solid var(--line)}
 button:disabled{opacity:.5;cursor:not-allowed}input{background:var(--panel);color:var(--ink);border:1px solid var(--line)}
 .meta,.notice{color:var(--muted)}
-@media(max-width:1120px){.app-header{flex-wrap:wrap}.app-nav{width:100%;justify-content:flex-start;
+@media(max-width:1120px){.app-nav{width:100%;justify-content:flex-start;
 flex-wrap:wrap}.settings-intro{margin-top:28px}}
 @media(max-width:560px){body{padding-right:11px;padding-left:11px}.app-header{padding:12px 0}
 .app-nav{gap:6px}.nav-pill{min-height:38px;padding:7px 10px}.settings-intro{margin-top:22px}}

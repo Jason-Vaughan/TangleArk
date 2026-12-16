@@ -1142,7 +1142,15 @@ def test_library_control_persists_after_real_browser_catalog_hydration(
 )
 @pytest.mark.parametrize(
     ("viewport_width", "expect_header_wrapped"),
-    [(1530, False), (900, True)],
+    [
+        (1530, False),
+        (1300, True),
+        (1200, True),
+        (1121, True),
+        (1120, True),
+        (900, True),
+        (700, True),
+    ],
 )
 def test_application_header_preserves_complete_labels_without_overlap(
     viewport_width: int,
@@ -1163,10 +1171,15 @@ def test_application_header_preserves_complete_labels_without_overlap(
           document.querySelector('#theme-toggle')
         ].filter((control) => control && !control.hidden);
         const rects = controls.map((control) => control.getBoundingClientRect());
+        const brandRect = brand.getBoundingClientRect();
         const overlaps = rects.some((left, index) => rects.slice(index + 1).some((right) =>
           left.left < right.right && left.right > right.left
           && left.top < right.bottom && left.bottom > right.top
         ));
+        const brandOverlap = rects.some((control) =>
+          brandRect.left < control.right && brandRect.right > control.left
+          && brandRect.top < control.bottom && brandRect.bottom > control.top
+        );
         const wholeLabels = controls.every((control) =>
           getComputedStyle(control).whiteSpace === 'nowrap'
           && control.scrollHeight <= control.clientHeight
@@ -1177,16 +1190,17 @@ def test_application_header_preserves_complete_labels_without_overlap(
           && rects.every((rect) => rect.left >= 0 && rect.right <= innerWidth)
         );
         document.body.dataset.controlsOverlap = String(overlaps);
+        document.body.dataset.brandOverlap = String(brandOverlap);
         document.body.dataset.wholeLabels = String(wholeLabels);
         document.body.dataset.singleRow = String(
           rects.every((rect) => Math.abs(rect.top - firstTop) < 2)
         );
         document.body.dataset.headerWrapped = String(
-          status.getBoundingClientRect().top >= brand.getBoundingClientRect().bottom - 1
+          status.getBoundingClientRect().top >= brandRect.bottom - 1
         );
         document.body.dataset.selectedLabel = selected.textContent;
         document.body.dataset.brandComplete = String(
-          selected.textContent === 'Based Cooking'
+          selected.textContent === 'Sustainable Living & Appropriate Technology'
           && selected.scrollWidth <= selected.clientWidth
           && getComputedStyle(selected).textOverflow !== 'ellipsis'
           && getComputedStyle(selected).whiteSpace === 'nowrap'
@@ -1209,9 +1223,10 @@ def test_application_header_preserves_complete_labels_without_overlap(
             elif path == "/catalog/v2/entries":
                 catalog = b"""<?xml version='1.0'?>
                   <feed xmlns='http://www.w3.org/2005/Atom'>
-                    <entry><title>Based Cooking</title><language>eng</language>
+                    <entry><title>Sustainable Living &amp; Appropriate Technology</title>
+                    <language>eng</language>
                     <articleCount>321</articleCount>
-                    <link type='text/html' href='/content/based.cooking_en_all_2026-11/'/>
+                    <link type='text/html' href='/content/appropedia_en_all_2026-11/'/>
                     </entry>
                   </feed>"""
                 _send(self, catalog, "application/atom+xml", "default-src 'none'")
@@ -1258,10 +1273,14 @@ def test_application_header_preserves_complete_labels_without_overlap(
 
     assert 'data-header-fits="true"' in completed.stdout
     assert 'data-controls-overlap="false"' in completed.stdout
+    assert 'data-brand-overlap="false"' in completed.stdout
     assert 'data-whole-labels="true"' in completed.stdout
-    assert 'data-single-row="true"' in completed.stdout
+    if viewport_width == 1530:
+        assert 'data-single-row="true"' in completed.stdout
     assert f'data-header-wrapped="{str(expect_header_wrapped).lower()}"' in completed.stdout
-    assert 'data-selected-label="Based Cooking"' in completed.stdout
+    assert (
+        'data-selected-label="Sustainable Living &amp; Appropriate Technology"' in completed.stdout
+    )
     assert 'data-brand-complete="true"' in completed.stdout
     assert 'data-theme-compact="true"' in completed.stdout
 

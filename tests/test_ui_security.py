@@ -1196,6 +1196,9 @@ def test_application_header_preserves_complete_labels_without_overlap(
         document.body.dataset.singleRow = String(
           rects.every((rect) => Math.abs(rect.top - firstTop) < 2)
         );
+        document.body.dataset.desktopHeadroom = String(
+          topbar.clientWidth - brandRect.width - statusRect.width >= 32
+        );
         document.body.dataset.headerWrapped = String(
           statusRect.top >= brandRect.bottom + 2
         );
@@ -1278,6 +1281,7 @@ def test_application_header_preserves_complete_labels_without_overlap(
     assert 'data-whole-labels="true"' in completed.stdout
     if viewport_width == 1530:
         assert 'data-single-row="true"' in completed.stdout
+        assert 'data-desktop-headroom="true"' in completed.stdout
     assert f'data-header-wrapped="{str(expect_header_wrapped).lower()}"' in completed.stdout
     assert (
         'data-selected-label="Sustainable Living &amp; Appropriate Technology"' in completed.stdout

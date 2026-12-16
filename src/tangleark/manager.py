@@ -1880,10 +1880,10 @@ _MANAGER_CSS = """
 :root[data-theme="light"]{color-scheme:light;--bg:#f6f7fb;--panel:#fff;--panel-strong:#eef1f7;
 --line:#d9dee8;--ink:#1d2433;--muted:#657083;--accent:#176b47;
 --accent-soft:rgba(23,107,71,.14)}
-*{box-sizing:border-box}body{font:16px/1.45 system-ui,sans-serif;max-width:1440px;margin:0 auto;
+*{box-sizing:border-box}body{font:16px/1.45 system-ui,sans-serif;max-width:1500px;margin:0 auto;
 padding:0 20px 40px;background:var(--bg);color:var(--ink)}
 .app-header{position:sticky;z-index:20;top:0;display:flex;align-items:center;flex-wrap:wrap;
-justify-content:space-between;gap:12px 20px;padding:18px 0;background:color-mix(in srgb,var(--bg) 92%,transparent);
+justify-content:space-between;gap:12px;padding:18px 0;background:color-mix(in srgb,var(--bg) 92%,transparent);
 backdrop-filter:blur(18px)}.brand{display:inline-flex;flex:0 0 auto;align-items:center;gap:7px;
 color:var(--ink);text-decoration:none;white-space:nowrap}.brand-mark{font-size:1.08rem;font-weight:800;
 letter-spacing:-.035em}.brand-version{color:var(--muted);font-size:.66rem;font-weight:650}

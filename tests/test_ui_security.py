@@ -75,7 +75,9 @@ def test_reader_is_an_opaque_hostile_content_boundary() -> None:
 
 def test_header_and_offline_help_keep_the_mvp_contract_local() -> None:
     """Keep Help offline and expose only validated local status metadata."""
-    assert '<span class="brand-library" id="brand-library" hidden>Wikipedia</span>' in INDEX
+    assert (
+        '<span class="brand-library" id="brand-library" aria-current="page" hidden>Wikipedia</span>'
+    ) in INDEX
     assert 'class="brand-version" id="brand-version" hidden' in INDEX
     assert 'id="about-version">Unavailable</strong>' in INDEX
     assert "Offline · ${library.title} · ${snapshot}" in INDEX
@@ -1132,6 +1134,136 @@ def test_library_control_persists_after_real_browser_catalog_hydration(
     assert 'data-library-control-compact="true"' in completed.stdout
     assert f'data-library-options="{expected_options}"' in completed.stdout
     assert f'data-settings-visible="{str(manager_available).lower()}"' in completed.stdout
+
+
+@pytest.mark.skipif(
+    _chrome() is None,
+    reason="Chrome/Chromium unavailable for responsive application-header proof",
+)
+@pytest.mark.parametrize(
+    ("viewport_width", "expect_header_wrapped"),
+    [(1530, False), (900, True)],
+)
+def test_application_header_preserves_complete_labels_without_overlap(
+    viewport_width: int,
+    expect_header_wrapped: bool,
+) -> None:
+    """Keep complete brand and pill text at screenshot and narrower widths."""
+    probe = """<script>
+      setTimeout(() => {
+        const topbar = document.querySelector('.topbar');
+        const brand = document.querySelector('.brand');
+        const selected = document.querySelector('#brand-library');
+        const status = document.querySelector('.topbar-status');
+        const controls = [
+          document.querySelector('#library-menu-label'),
+          document.querySelector('#archive-status'),
+          document.querySelector('#manager-link'),
+          document.querySelector('#help-button'),
+          document.querySelector('#theme-toggle')
+        ].filter((control) => control && !control.hidden);
+        const rects = controls.map((control) => control.getBoundingClientRect());
+        const overlaps = rects.some((left, index) => rects.slice(index + 1).some((right) =>
+          left.left < right.right && left.right > right.left
+          && left.top < right.bottom && left.bottom > right.top
+        ));
+        const wholeLabels = controls.every((control) =>
+          getComputedStyle(control).whiteSpace === 'nowrap'
+          && control.scrollHeight <= control.clientHeight
+        );
+        const firstTop = rects[0]?.top;
+        document.body.dataset.headerFits = String(
+          topbar.scrollWidth <= topbar.clientWidth
+          && rects.every((rect) => rect.left >= 0 && rect.right <= innerWidth)
+        );
+        document.body.dataset.controlsOverlap = String(overlaps);
+        document.body.dataset.wholeLabels = String(wholeLabels);
+        document.body.dataset.singleRow = String(
+          rects.every((rect) => Math.abs(rect.top - firstTop) < 2)
+        );
+        document.body.dataset.headerWrapped = String(
+          status.getBoundingClientRect().top >= brand.getBoundingClientRect().bottom - 1
+        );
+        document.body.dataset.selectedLabel = selected.textContent;
+        document.body.dataset.brandComplete = String(
+          selected.textContent === 'Based Cooking'
+          && selected.scrollWidth <= selected.clientWidth
+          && getComputedStyle(selected).textOverflow !== 'ellipsis'
+          && getComputedStyle(selected).whiteSpace === 'nowrap'
+        );
+        const theme = document.querySelector('#theme-toggle').getBoundingClientRect();
+        document.body.dataset.themeCompact = String(theme.width < 150 && theme.height <= 44);
+      }, 1000);
+    </script>"""
+    instrumented = INDEX.replace("</body>", f"{probe}</body>").encode()
+
+    class HeaderHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            path = urlsplit(self.path).path
+            csp = (
+                "default-src 'self'; script-src 'self' 'unsafe-inline'; "
+                "style-src 'self' 'unsafe-inline'; connect-src 'self'; object-src 'none'"
+            )
+            if path == "/":
+                _send(self, instrumented, "text/html; charset=utf-8", csp)
+            elif path == "/catalog/v2/entries":
+                catalog = b"""<?xml version='1.0'?>
+                  <feed xmlns='http://www.w3.org/2005/Atom'>
+                    <entry><title>Based Cooking</title><language>eng</language>
+                    <articleCount>321</articleCount>
+                    <link type='text/html' href='/content/based.cooking_en_all_2026-11/'/>
+                    </entry>
+                  </feed>"""
+                _send(self, catalog, "application/atom+xml", "default-src 'none'")
+            elif path == "/status/manager.json":
+                origin = f"http://127.0.0.1:{self.server.server_port}"
+                payload = json.dumps(
+                    {
+                        "schema": 3,
+                        "available": True,
+                        "settings_url": f"{origin}/settings/",
+                        "release_version": "v0.1.2",
+                    }
+                ).encode()
+                _send(self, payload, "application/json", "default-src 'none'")
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+        def log_message(self, _format: str, *_args: object) -> None:
+            return
+
+    with _server(HeaderHandler) as server, tempfile.TemporaryDirectory() as profile:
+        completed = subprocess.run(
+            [
+                _chrome() or "",
+                "--headless=new",
+                "--disable-background-networking",
+                "--disable-component-update",
+                "--disable-default-apps",
+                "--disable-extensions",
+                "--disable-sync",
+                "--no-first-run",
+                f"--user-data-dir={profile}",
+                f"--window-size={viewport_width},900",
+                "--virtual-time-budget=2500",
+                "--dump-dom",
+                f"http://127.0.0.1:{server.server_port}/",
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+
+    assert 'data-header-fits="true"' in completed.stdout
+    assert 'data-controls-overlap="false"' in completed.stdout
+    assert 'data-whole-labels="true"' in completed.stdout
+    assert 'data-single-row="true"' in completed.stdout
+    assert f'data-header-wrapped="{str(expect_header_wrapped).lower()}"' in completed.stdout
+    assert 'data-selected-label="Based Cooking"' in completed.stdout
+    assert 'data-brand-complete="true"' in completed.stdout
+    assert 'data-theme-compact="true"' in completed.stdout
 
 
 def test_drawer_progress_ignores_stale_transfer_for_partial_local_import() -> None:

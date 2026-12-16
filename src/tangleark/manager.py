@@ -1832,11 +1832,24 @@ _MANAGER_BASE_MARKER = "__TANGLEARK_MANAGER_BASE__"
 _MANAGER_HTML = """<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#f6f7fb">
 <title>TangleArk Settings</title><link rel="stylesheet" href="__TANGLEARK_MANAGER_BASE__/manager.css">
 <script src="__TANGLEARK_MANAGER_BASE__/manager.js" defer></script></head><body>
-<header>__TANGLEARK_PREVIEW_MARKER__<a class="back-link" href="__TANGLEARK_LIBRARY_URL__">← Back to TangleArk</a>
-<a class="back-link" href="__TANGLEARK_LIBRARY_URL__#help-content">Help &amp; installed catalog</a>
-<p class="eyebrow">TangleArk</p><h1>Settings</h1>
+__TANGLEARK_PREVIEW_MARKER__
+<nav class="app-header" aria-label="Primary navigation">
+<a class="brand" href="__TANGLEARK_LIBRARY_URL__" aria-label="Back to TangleArk home">
+<span class="brand-mark">TangleArk</span><span class="brand-version" id="settings-brand-version" hidden></span>
+<span class="brand-library" id="settings-brand-library" hidden></span>
+</a>
+<div class="app-nav">
+<a class="nav-pill" href="__TANGLEARK_LIBRARY_URL__">Libraries</a>
+<span class="nav-pill archive-pill" aria-label="TangleArk is available offline">Offline</span>
+<span class="nav-pill is-active" aria-current="page"><span aria-hidden="true">⚙</span> Settings</span>
+<a class="nav-pill" href="__TANGLEARK_LIBRARY_URL__#help-content">Help</a>
+<button class="nav-pill theme-toggle" id="theme-toggle" type="button" aria-label="Change color theme">Theme: System</button>
+</div>
+</nav>
+<header class="settings-intro"><p class="eyebrow">TangleArk</p><h1>Settings</h1>
 <p>Manage TangleArk software updates. Library work stays in the Libraries drawer.</p></header>
 <main>
 <section class="card" id="software-updates"><div class="section-title"><h2>Software updates</h2>
@@ -1856,27 +1869,53 @@ target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer">Visual Wo
 </body></html>"""
 
 _MANAGER_CSS = """
-:root{color-scheme:dark;--bg:#0c1210;--panel:#17211c;--line:#2b3d33;--ink:#edf5ef;
---muted:#a7b8ae;--accent:#70d69c}*{box-sizing:border-box}
-body{font:16px/1.45 system-ui,sans-serif;max-width:960px;margin:0 auto;padding:40px 20px;
-background:var(--bg);color:var(--ink)}header{margin-bottom:28px}.eyebrow{color:var(--accent);
+:root{color-scheme:light;--bg:#f6f7fb;--panel:#fff;--panel-strong:#eef1f7;--line:#d9dee8;
+--ink:#1d2433;--muted:#657083;--accent:#176b47;--accent-soft:rgba(23,107,71,.14)}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){color-scheme:dark;--bg:#0f131c;
+--panel:#171d29;--panel-strong:#202838;--line:#303a4d;--ink:#edf1f8;--muted:#a9b3c5;
+--accent:#67d39a;--accent-soft:rgba(103,211,154,.17)}}
+:root[data-theme="dark"]{color-scheme:dark;--bg:#0f131c;--panel:#171d29;--panel-strong:#202838;
+--line:#303a4d;--ink:#edf1f8;--muted:#a9b3c5;--accent:#67d39a;
+--accent-soft:rgba(103,211,154,.17)}
+:root[data-theme="light"]{color-scheme:light;--bg:#f6f7fb;--panel:#fff;--panel-strong:#eef1f7;
+--line:#d9dee8;--ink:#1d2433;--muted:#657083;--accent:#176b47;
+--accent-soft:rgba(23,107,71,.14)}
+*{box-sizing:border-box}body{font:16px/1.45 system-ui,sans-serif;max-width:1440px;margin:0 auto;
+padding:0 20px 40px;background:var(--bg);color:var(--ink)}
+.app-header{position:sticky;z-index:20;top:0;display:flex;align-items:center;
+justify-content:space-between;gap:12px 20px;padding:18px 0;background:color-mix(in srgb,var(--bg) 92%,transparent);
+backdrop-filter:blur(18px)}.brand{display:inline-flex;flex:0 0 auto;align-items:center;gap:7px;
+color:var(--ink);text-decoration:none;white-space:nowrap}.brand-mark{font-size:1.08rem;font-weight:800;
+letter-spacing:-.035em}.brand-version{color:var(--muted);font-size:.66rem;font-weight:650}
+.brand-library{border-radius:999px;padding:4px 8px;background:var(--accent-soft);color:var(--accent);
+font-family:Georgia,"Times New Roman",serif;font-size:1rem;letter-spacing:-.025em;white-space:nowrap}
+.app-nav{display:flex;min-width:0;align-items:center;justify-content:flex-end;gap:6px;flex-wrap:nowrap}
+.nav-pill{display:inline-flex;min-height:42px;flex:0 0 auto;align-items:center;gap:6px;padding:8px 11px;
+border:1px solid var(--line);border-radius:999px;background:var(--panel);color:var(--ink);
+font-size:.86rem;font-weight:650;text-decoration:none;white-space:nowrap}.nav-pill:hover{background:var(--panel-strong)}
+.nav-pill.is-active{border-color:color-mix(in srgb,var(--accent) 48%,var(--line));
+background:var(--accent-soft);color:var(--accent)}.archive-pill::before{width:8px;height:8px;flex:0 0 auto;
+border-radius:50%;background:var(--accent);content:"";box-shadow:0 0 0 3px var(--accent-soft)}
+.theme-toggle{font:inherit;font-size:.86rem;cursor:pointer}.settings-intro,main{width:min(960px,100%);margin-right:auto;
+margin-left:auto}.settings-intro{margin-top:46px;margin-bottom:28px}.eyebrow{color:var(--accent);
 font-weight:800;letter-spacing:.12em;text-transform:uppercase}h1{font-size:clamp(2rem,6vw,4rem);
 margin:.1em 0}h2,h3{margin-top:0}.card{background:var(--panel);border:1px solid var(--line);
 padding:20px;border-radius:14px;margin:14px 0}.row,.section-title{display:flex;gap:10px;
 align-items:center;flex-wrap:wrap}.section-title{justify-content:space-between}
-.back-link{display:inline-block;margin-bottom:14px;color:var(--accent);font-weight:750;
-text-decoration:none}.back-link:hover{text-decoration:underline}.back-link:focus-visible{outline:3px solid var(--accent);
-outline-offset:4px;border-radius:3px}
 [hidden]{display:none!important}.preview-watermark{position:fixed;z-index:10;top:18px;right:18px;
-padding:7px 12px;border:1px solid var(--accent);border-radius:999px;background:#17211cee;
+padding:7px 12px;border:1px solid var(--accent);border-radius:999px;background:var(--panel);
 color:var(--accent);font-size:.78rem;font-weight:850;letter-spacing:.08em;text-transform:uppercase}
-.creator-credit{margin:32px 0 8px;color:var(--muted);font-size:.82rem;text-align:center}
+.creator-credit{width:min(960px,100%);margin:32px auto 8px;color:var(--muted);font-size:.82rem;text-align:center}
 .creator-credit a{color:var(--accent);font-weight:700}
 label{color:var(--muted)}button,input{font:inherit;padding:10px 12px;border-radius:8px}
-button{background:var(--accent);color:#07110b;border:0;font-weight:750;cursor:pointer}
+button{background:var(--accent);color:var(--bg);border:0;font-weight:750;cursor:pointer}
 button.secondary{background:transparent;color:var(--ink);border:1px solid var(--line)}
-button:disabled{opacity:.5;cursor:not-allowed}input{background:#0a100d;color:var(--ink);border:1px solid var(--line)}
+button:disabled{opacity:.5;cursor:not-allowed}input{background:var(--panel);color:var(--ink);border:1px solid var(--line)}
 .meta,.notice{color:var(--muted)}
+@media(max-width:1120px){.app-header{flex-wrap:wrap}.app-nav{width:100%;justify-content:flex-start;
+flex-wrap:wrap}.settings-intro{margin-top:28px}}
+@media(max-width:560px){body{padding-right:11px;padding-left:11px}.app-header{padding:12px 0}
+.app-nav{gap:6px}.nav-pill{min-height:38px;padding:7px 10px}.settings-intro{margin-top:22px}}
 """
 
 
@@ -1961,11 +2000,35 @@ const byId=(id)=>document.getElementById(id);
 const softwareCheck=byId('software-check'),softwareAutomatic=byId('software-automatic');
 const softwareStatus=byId('software-status'),softwareInstall=byId('software-install');
 const softwareRollback=byId('software-rollback');
+const themeButton=byId('theme-toggle'),themeColor=document.querySelector('meta[name="theme-color"]');
+const brandVersion=byId('settings-brand-version'),darkMedia=matchMedia('(prefers-color-scheme: dark)');
+const brandLibrary=byId('settings-brand-library');
+const themeKey='tangleark-theme',libraryLabelKey='tangleark-library-label';
+const themeChoices=['system','dark','light'];
 let offlineMode=false;
+function storedTheme(){try{const value=localStorage.getItem(themeKey);
+  return themeChoices.includes(value)?value:'system'}catch(_error){return 'system'}}
+function applyTheme(choice){if(choice==='system')document.documentElement.removeAttribute('data-theme');
+  else document.documentElement.dataset.theme=choice;
+  const dark=choice==='dark'||(choice==='system'&&darkMedia.matches);
+  themeColor.content=dark?'#0f131c':'#f6f7fb';
+  themeButton.textContent=`Theme: ${choice[0].toUpperCase()}${choice.slice(1)}`;
+  themeButton.dataset.theme=choice}
+function storedLibraryLabel(){try{const value=localStorage.getItem(libraryLabelKey);
+  return typeof value==='string'&&value===value.trim()&&value.length>0&&value.length<=120
+    &&!/\p{C}/u.test(value)?value:''}catch(_error){return ''}}
+const selectedLibraryLabel=storedLibraryLabel();
+if(selectedLibraryLabel){brandLibrary.textContent=selectedLibraryLabel;brandLibrary.hidden=false}
+applyTheme(storedTheme());
+themeButton.addEventListener('click',()=>{const current=themeButton.dataset.theme||'system';
+  const next=themeChoices[(themeChoices.indexOf(current)+1)%themeChoices.length];
+  try{localStorage.setItem(themeKey,next)}catch(_error){}applyTheme(next)});
+darkMedia.addEventListener('change',()=>{if((themeButton.dataset.theme||'system')==='system')applyTheme('system')});
 const headers=()=>({'Content-Type':'application/json'});
 async function api(path,options={}){options.headers={...headers(),...(options.headers||{})};const response=await fetch(path,options);
   const body=await response.json();if(!response.ok)throw Error(body.error||response.status);return body}
 function renderSoftware(status){const update=status.software_update;softwareAutomatic.checked=update.automatic;
+  brandVersion.textContent=update.current_version;brandVersion.hidden=false;
   softwareAutomatic.disabled=false;softwareCheck.disabled=update.offline;
   softwareStatus.textContent=`State: ${update.state}. ${update.message} `+
     `Current installed release: ${update.current_version} (${update.current_sha}). `+

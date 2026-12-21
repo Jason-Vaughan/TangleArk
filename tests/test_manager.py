@@ -1425,6 +1425,9 @@ def test_manager_assets_use_strict_csp_and_no_html_injection_sink(manager_server
     assert "unlock" not in html.lower()
     assert "<h1>Settings</h1>" in html
     assert "Library work stays in the Libraries drawer." in html
+    assert 'title="Select, install, or remove libraries"' in html
+    assert '#libraries"' in html
+    assert "archive-pill" not in html
     assert 'id="first-library"' not in html
     assert 'id="protected-settings"' not in html
     assert "/api/onboarding" not in script

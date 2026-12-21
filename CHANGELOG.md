@@ -4,6 +4,10 @@ All notable changes to this project are documented here. Format: [Keep a Changel
 
 ## [Unreleased]
 
+### Changed
+- Keep the active library linked beside Libraries and move offline snapshot details into
+  the drawer. Open that drawer directly from Settings.
+
 ### Removed
 - Remove the Settings password/access-code/session system and all unlock gates so library lifecycle
   and software-update preferences are immediately usable, while preserving exact-origin mutation

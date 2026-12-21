@@ -142,13 +142,20 @@
         letter-spacing: 0.01em;
       }
 
+      .brand-library:hover,
+      .brand-library:focus-visible {
+        text-decoration: underline;
+      }
+
       .brand-library {
+        text-decoration: none;
         color: var(--brand);
         font-family: "Linux Libertine", Georgia, "Times New Roman", serif;
         font-size: 1rem;
         font-variant-caps: small-caps;
         letter-spacing: -0.025em;
-        white-space: nowrap;
+        min-width: 0;
+        overflow-wrap: anywhere;
       }
 
       .brand-library[aria-current="page"] {
@@ -170,8 +177,12 @@
         display: none;
       }
 
-      .library-menu {
-        position: relative;
+      .library-controls {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        max-width: 100%;
+        margin-right: auto;
       }
 
       .library-menu summary {
@@ -209,10 +220,10 @@
       .library-list {
         position: absolute;
         z-index: 30;
-        top: calc(100% + 8px);
-        right: 0;
-        width: min(560px, calc(100vw - 32px));
-        max-height: min(760px, calc(100vh - 92px));
+        top: calc(100% - 6px);
+        left: 0;
+        width: min(560px, 100%);
+        max-height: min(760px, calc(100dvh - 175px));
         overflow: auto;
         padding: 18px;
         border: 1px solid var(--border);
@@ -457,39 +468,6 @@
 
       .library-manage-link:hover {
         text-decoration: underline;
-      }
-
-      .archive-pill {
-        display: inline-flex;
-        min-height: 42px;
-        align-items: center;
-        gap: 8px;
-        margin: 0;
-        padding: 8px 11px;
-        border: 1px solid var(--border);
-        border-radius: 999px;
-        background: var(--surface);
-        color: var(--muted);
-        cursor: default;
-        font-size: 0.86rem;
-        font-weight: 650;
-        text-decoration: none;
-        white-space: nowrap;
-      }
-
-      .archive-pill:hover {
-        background: var(--surface-strong);
-        color: var(--text);
-      }
-
-      .archive-pill::before {
-        width: 8px;
-        height: 8px;
-        flex: 0 0 auto;
-        border-radius: 50%;
-        background: var(--brand);
-        content: "";
-        box-shadow: 0 0 0 3px var(--brand-soft);
       }
 
       .theme-toggle {
@@ -1060,52 +1038,8 @@
           padding: 12px 0;
         }
 
-        .topbar-status {
-          width: 100%;
-          display: grid;
-          grid-template-areas:
-            "library library library"
-            "archive archive archive"
-            "settings help theme";
-          grid-template-columns: minmax(0, 1fr) auto auto;
-        }
-
-        .library-menu {
-          grid-area: library;
-          min-width: 0;
-        }
-
-        .library-menu summary {
-          white-space: nowrap;
-        }
-
         .library-list {
-          position: fixed;
-          z-index: 50;
-          inset: auto 9px 9px;
-          width: auto;
-          max-height: min(82vh, 760px);
-          border-radius: 20px;
-          padding: 18px;
-        }
-
-        .archive-pill {
-          grid-area: archive;
-          min-height: 36px;
-          padding: 6px 10px;
-        }
-
-        .settings-link {
-          grid-area: settings;
-          justify-self: start;
-        }
-
-        .help-button {
-          grid-area: help;
-        }
-
-        .theme-toggle {
-          grid-area: theme;
+          max-height: min(760px, 55dvh);
         }
 
         .help-dialog {
@@ -1153,18 +1087,19 @@
         <a class="brand" href="/">
           <span class="brand-mark">TangleArk</span>
           <span class="brand-version" id="brand-version" hidden></span>
-          <span class="brand-library" id="brand-library" aria-current="page" hidden>Wikipedia</span>
         </a>
-        <div class="topbar-status">
+        <div class="library-controls">
+          <a class="brand-library" id="brand-library" href="/" aria-current="page" hidden>Wikipedia</a>
           <details class="library-menu" id="library-menu">
             <summary id="library-menu-label" aria-controls="library-drawer"
-                     aria-expanded="false">Libraries</summary>
+                     title="Select, install, or remove libraries" aria-expanded="false">Libraries</summary>
             <div class="library-list" id="library-drawer" aria-label="Libraries">
               <div class="library-drawer-header">
                 <h2>Libraries</h2>
                 <button class="library-menu-close" id="library-menu-close" type="button"
                         aria-label="Close Libraries">×</button>
               </div>
+              <p class="library-section-intro" id="archive-status">Checking archive…</p>
               <section class="library-section" aria-labelledby="installed-libraries-title">
                 <h3 id="installed-libraries-title">Installed libraries</h3>
                 <p class="library-section-intro">Select the library shown beside TangleArk.</p>
@@ -1217,10 +1152,8 @@
               </section>
             </div>
           </details>
-          <span class="archive-pill" id="archive-status" aria-label="Reading the local archive catalog"
-                title="Reading the local archive catalog">
-            Checking archive…
-          </span>
+        </div>
+        <div class="topbar-status">
           <a class="settings-link" id="manager-link" href="" target="_blank"
              rel="noopener noreferrer" referrerpolicy="no-referrer" hidden>
             <span aria-hidden="true">⚙</span> Settings
@@ -3232,6 +3165,10 @@
         const initialArticle = new URL(window.location.href).searchParams.get("article");
         if (canonicalContentURL(initialArticle)) {
           openReader(initialArticle, "Offline article", { updateHistory: false });
+        }
+        if (window.location.hash === "#libraries") {
+          libraryMenu.open = true;
+          history.replaceState(history.state, "", location.pathname + location.search);
         }
         openHelpFromLocation();
       })();

@@ -188,6 +188,7 @@ def test_settings_software_controls_are_immediately_usable_without_credentials()
         (1120, True),
         (900, True),
         (700, True),
+        (390, True),
     ],
 )
 def test_settings_keeps_the_responsive_application_header_and_active_state(
@@ -210,7 +211,7 @@ def test_settings_keeps_the_responsive_application_header_and_active_state(
             const brand = document.querySelector('.brand');
             const selected = document.querySelector('#settings-brand-library');
             const nav = document.querySelector('.app-nav');
-            const controls = Array.from(nav.children);
+            const controls = [header.querySelector('.libraries-link'), ...nav.children];
             const rects = controls.map((control) => control.getBoundingClientRect());
             const brandRect = brand.getBoundingClientRect();
             const overlaps = rects.some((left, index) => rects.slice(index + 1).some((right) =>
@@ -240,12 +241,19 @@ def test_settings_keeps_the_responsive_application_header_and_active_state(
               getComputedStyle(active).backgroundColor
                 !== getComputedStyle(document.querySelector('.nav-pill')).backgroundColor
             );
+            document.body.dataset.activeLibraryRoute = selected.getAttribute('href');
+            document.body.dataset.libraryRoute = header.querySelector(
+              '.libraries-link'
+            ).getAttribute('href');
+            document.body.dataset.libraryAdjacent = String(
+              rects[0].left - selected.getBoundingClientRect().right === 8
+            );
             document.body.dataset.brandRoute = brand.getAttribute('href');
             document.body.dataset.selectedLabel = selected.textContent;
             document.body.dataset.brandComplete = String(
               selected.textContent === 'Sustainable Living & Appropriate Technology'
               && selected.scrollWidth <= selected.clientWidth
-              && getComputedStyle(selected).whiteSpace === 'nowrap'
+              && selected.getBoundingClientRect().right <= innerWidth
             );
             document.body.dataset.helpRoute = document.querySelector(
               '.app-nav a[href$="#help-content"]'
@@ -327,6 +335,9 @@ def test_settings_keeps_the_responsive_application_header_and_active_state(
     assert 'data-pills-whole="true"' in completed.stdout
     assert 'data-active-section="⚙ Settings"' in completed.stdout
     assert 'data-active-lit="true"' in completed.stdout
+    assert 'data-active-library-route="/home"' in completed.stdout
+    assert 'data-library-route="/home#libraries"' in completed.stdout
+    assert 'data-library-adjacent="true"' in completed.stdout
     assert 'data-brand-route="/home"' in completed.stdout
     assert (
         'data-selected-label="Sustainable Living &amp; Appropriate Technology"' in completed.stdout
@@ -340,10 +351,17 @@ def test_settings_keeps_the_responsive_application_header_and_active_state(
 @pytest.mark.skipif(
     _chrome() is None, reason="Chrome/Chromium unavailable for Settings navigation proof"
 )
-def test_settings_brand_navigates_back_to_the_application_home() -> None:
-    probe = """<script>
-      sessionStorage.setItem('settings-home-proof', 'settings-brand-home');
-      document.querySelector('.brand').click();
+@pytest.mark.parametrize("selector", [".brand", "#settings-brand-library"])
+def test_settings_brand_navigates_back_to_the_application_home(selector: str) -> None:
+    """Both the product name and the selected library return to the reader."""
+    probe = f"""<script>
+      localStorage.setItem('tangleark-library-label', 'Wikipedia');
+      window.addEventListener('DOMContentLoaded', () => {{
+        const link = document.querySelector('{selector}');
+        if (!link.getClientRects().length) return;
+        sessionStorage.setItem('settings-home-proof', 'settings-brand-home');
+        link.click();
+      }});
     </script>"""
     html = (
         manager_module._MANAGER_HTML.replace(manager_module._MANAGER_BASE_MARKER, "")

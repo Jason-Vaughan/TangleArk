@@ -72,6 +72,9 @@ idempotent and preserves installation preferences. The browser is then at
 local Unix socket. If `zimcheck` is outside `PATH`, pass its absolute path with
 `--zimcheck`.
 
+Choose **Libraries** beside the active library name to select, install, or remove libraries
+and check the local snapshot date. The same control in Settings opens the drawer directly.
+
 To install a full library, use the manager described below or the archive command. Full English
 Wikipedia requires roughly 128 GB for the final snapshot plus safe staging headroom.
 

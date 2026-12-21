@@ -76,7 +76,8 @@ def test_reader_is_an_opaque_hostile_content_boundary() -> None:
 def test_header_and_offline_help_keep_the_mvp_contract_local() -> None:
     """Keep Help offline and expose only validated local status metadata."""
     assert (
-        '<span class="brand-library" id="brand-library" aria-current="page" hidden>Wikipedia</span>'
+        '<a class="brand-library" id="brand-library" href="/" '
+        'aria-current="page" hidden>Wikipedia</a>'
     ) in INDEX
     assert 'class="brand-version" id="brand-version" hidden' in INDEX
     assert 'id="about-version">Unavailable</strong>' in INDEX
@@ -181,10 +182,10 @@ def test_help_keyboard_focus_and_responsive_header_contracts() -> None:
     assert "first.focus()" in focus_trap
     assert 'if (event.key !== "Escape") return;' in INDEX
     assert 'helpDialog.addEventListener("close", () => helpButton.focus())' in INDEX
-    assert '"library library library"' in INDEX
-    assert '"archive archive archive"' in INDEX
-    assert '"settings help theme"' in INDEX
-    assert "grid-template-columns: minmax(0, 1fr) auto auto" in INDEX
+    assert 'title="Select, install, or remove libraries"' in INDEX
+    assert 'class="archive-pill"' not in INDEX
+    assert INDEX.index('id="library-drawer"') < INDEX.index('id="archive-status"')
+    assert 'window.location.hash === "#libraries"' in INDEX
     assert 'libraryMenuLabel.setAttribute("aria-expanded", String(libraryMenu.open))' in INDEX
     assert 'event.key === "Escape"' in INDEX
     assert 'event.key !== "Tab"' in INDEX
@@ -1025,6 +1026,10 @@ def test_library_control_persists_after_real_browser_catalog_hydration(
         const settings = document.querySelector("#manager-link");
         const active = document.querySelector("#brand-library");
         const brand = document.querySelector(".brand");
+        document.body.dataset.drawerLinked = String(
+          menu.open && !location.hash && menu.contains(document.querySelector('#archive-status'))
+          && document.querySelector('#library-drawer').getBoundingClientRect().left >= 0
+        );
         document.body.dataset.libraryMenuVisible = String(
           !menu.hidden && getComputedStyle(menu).display !== "none"
         );
@@ -1034,14 +1039,15 @@ def test_library_control_persists_after_real_browser_catalog_hydration(
         document.body.dataset.activeLibrary = active.textContent;
         document.body.dataset.brandAccessible = String(
           brand.getAttribute("aria-label") === null
-          && brand.textContent.includes(active.textContent)
+          && brand.textContent.includes("TangleArk") && active.nextElementSibling === menu
+          && active.matches('a[href="/"]') && active.tabIndex === 0
         );
         const libraryPill = document.querySelector("#library-menu-label").getBoundingClientRect();
         document.body.dataset.libraryControlCompact = String(
           libraryPill.width > libraryPill.height
           && libraryPill.height <= 60
           && getComputedStyle(document.querySelector("#library-menu-label")).whiteSpace === "nowrap"
-          && getComputedStyle(active).whiteSpace === "nowrap"
+          && active.scrollWidth <= active.clientWidth
           && !menu.hidden
           && document.querySelector("#installed-library-menu") === null
         );
@@ -1119,7 +1125,7 @@ def test_library_control_persists_after_real_browser_catalog_hydration(
                 f"--user-data-dir={profile}",
                 "--virtual-time-budget=2500",
                 "--dump-dom",
-                f"http://127.0.0.1:{server.server_port}/",
+                f"http://127.0.0.1:{server.server_port}/#libraries",
             ],
             check=True,
             capture_output=True,
@@ -1127,6 +1133,7 @@ def test_library_control_persists_after_real_browser_catalog_hydration(
             timeout=30,
         )
 
+    assert 'data-drawer-linked="true"' in completed.stdout
     assert 'data-library-menu-visible="true"' in completed.stdout
     assert f'data-library-label="{expected_label}"' in completed.stdout
     assert f'data-active-library="{expected_active_library}"' in completed.stdout
@@ -1144,12 +1151,13 @@ def test_library_control_persists_after_real_browser_catalog_hydration(
     ("viewport_width", "expect_header_wrapped"),
     [
         (1530, False),
-        (1300, True),
-        (1200, True),
-        (1121, True),
+        (1300, False),
+        (1200, False),
+        (1121, False),
         (1120, True),
         (900, True),
         (700, True),
+        (390, True),
     ],
 )
 def test_application_header_preserves_complete_labels_without_overlap(
@@ -1165,7 +1173,6 @@ def test_application_header_preserves_complete_labels_without_overlap(
         const status = document.querySelector('.topbar-status');
         const controls = [
           document.querySelector('#library-menu-label'),
-          document.querySelector('#archive-status'),
           document.querySelector('#manager-link'),
           document.querySelector('#help-button'),
           document.querySelector('#theme-toggle')
@@ -1196,8 +1203,11 @@ def test_application_header_preserves_complete_labels_without_overlap(
         document.body.dataset.singleRow = String(
           rects.every((rect) => Math.abs(rect.top - firstTop) < 2)
         );
+        document.body.dataset.libraryAdjacent = String(
+          rects[0].left - selected.getBoundingClientRect().right === 8
+        );
         document.body.dataset.desktopHeadroom = String(
-          topbar.clientWidth - brandRect.width - statusRect.width >= 32
+          rects[1].left - rects[0].right >= 32
         );
         document.body.dataset.headerWrapped = String(
           statusRect.top >= brandRect.bottom + 2
@@ -1207,7 +1217,7 @@ def test_application_header_preserves_complete_labels_without_overlap(
           selected.textContent === 'Sustainable Living & Appropriate Technology'
           && selected.scrollWidth <= selected.clientWidth
           && getComputedStyle(selected).textOverflow !== 'ellipsis'
-          && getComputedStyle(selected).whiteSpace === 'nowrap'
+          && selected.getBoundingClientRect().right <= innerWidth
         );
         const theme = document.querySelector('#theme-toggle').getBoundingClientRect();
         document.body.dataset.themeCompact = String(theme.width < 150 && theme.height <= 44);
@@ -1279,6 +1289,7 @@ def test_application_header_preserves_complete_labels_without_overlap(
     assert 'data-controls-overlap="false"' in completed.stdout
     assert 'data-brand-overlap="false"' in completed.stdout
     assert 'data-whole-labels="true"' in completed.stdout
+    assert 'data-library-adjacent="true"' in completed.stdout
     if viewport_width == 1530:
         assert 'data-single-row="true"' in completed.stdout
         assert 'data-desktop-headroom="true"' in completed.stdout

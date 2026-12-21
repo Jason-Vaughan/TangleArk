@@ -1839,11 +1839,13 @@ __TANGLEARK_PREVIEW_MARKER__
 <nav class="app-header" aria-label="Primary navigation">
 <a class="brand" href="__TANGLEARK_LIBRARY_URL__" aria-label="Back to TangleArk home">
 <span class="brand-mark">TangleArk</span><span class="brand-version" id="settings-brand-version" hidden></span>
-<span class="brand-library" id="settings-brand-library" hidden></span>
 </a>
+<div class="library-controls">
+<a class="brand-library" id="settings-brand-library" href="__TANGLEARK_LIBRARY_URL__" hidden></a>
+<a class="nav-pill libraries-link" href="__TANGLEARK_LIBRARY_URL__#libraries"
+   title="Select, install, or remove libraries">Libraries</a>
+</div>
 <div class="app-nav">
-<a class="nav-pill" href="__TANGLEARK_LIBRARY_URL__">Libraries</a>
-<span class="nav-pill archive-pill" aria-label="TangleArk is available offline">Offline</span>
 <span class="nav-pill is-active" aria-current="page"><span aria-hidden="true">⚙</span> Settings</span>
 <a class="nav-pill" href="__TANGLEARK_LIBRARY_URL__#help-content">Help</a>
 <button class="nav-pill theme-toggle" id="theme-toggle" type="button" aria-label="Change color theme">Theme: System</button>
@@ -1888,14 +1890,16 @@ backdrop-filter:blur(18px)}.brand{display:inline-flex;flex:0 0 auto;align-items:
 color:var(--ink);text-decoration:none;white-space:nowrap}.brand-mark{font-size:1.08rem;font-weight:800;
 letter-spacing:-.035em}.brand-version{color:var(--muted);font-size:.66rem;font-weight:650}
 .brand-library{border-radius:999px;padding:4px 8px;background:var(--accent-soft);color:var(--accent);
-font-family:Georgia,"Times New Roman",serif;font-size:1rem;letter-spacing:-.025em;white-space:nowrap}
+font-family:Georgia,"Times New Roman",serif;font-size:1rem;letter-spacing:-.025em;min-width:0;
+overflow-wrap:anywhere;text-decoration:none}
+.brand-library:hover,.brand-library:focus-visible{text-decoration:underline}
+.library-controls{display:flex;align-items:center;gap:8px;max-width:100%;margin-right:auto}
 .app-nav{display:flex;flex:0 0 auto;align-items:center;justify-content:flex-end;gap:6px;flex-wrap:nowrap}
 .nav-pill{display:inline-flex;min-height:42px;flex:0 0 auto;align-items:center;gap:6px;padding:8px 11px;
 border:1px solid var(--line);border-radius:999px;background:var(--panel);color:var(--ink);
 font-size:.86rem;font-weight:650;text-decoration:none;white-space:nowrap}.nav-pill:hover{background:var(--panel-strong)}
 .nav-pill.is-active{border-color:color-mix(in srgb,var(--accent) 48%,var(--line));
-background:var(--accent-soft);color:var(--accent)}.archive-pill::before{width:8px;height:8px;flex:0 0 auto;
-border-radius:50%;background:var(--accent);content:"";box-shadow:0 0 0 3px var(--accent-soft)}
+background:var(--accent-soft);color:var(--accent)}
 .theme-toggle{font:inherit;font-size:.86rem;cursor:pointer}.settings-intro,main{width:min(960px,100%);margin-right:auto;
 margin-left:auto}.settings-intro{margin-top:46px;margin-bottom:28px}.eyebrow{color:var(--accent);
 font-weight:800;letter-spacing:.12em;text-transform:uppercase}h1{font-size:clamp(2rem,6vw,4rem);

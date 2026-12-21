@@ -3,13 +3,22 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import stat
+import tempfile
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from tangleark.library import LibraryError, _active_link, _fsync_directory, _safe_root, inventory
+from tangleark.library import (
+    LibraryError,
+    _active_link,
+    _fsync_directory,
+    _safe_root,
+    inventory,
+    mutation_lease,
+)
 
 
 def trash_root(root: Path) -> Path:
@@ -111,36 +120,87 @@ def describe_libraries(root: Path, rows: list[dict[str, Any]], reference: Path) 
             details["can_remove"] = not details["removed"] and len(active_ids) > 1
 
 
+def _file_id(path: Path) -> list[int]:
+    """Bind each recovery step to its original inode, rejecting symlinks."""
+    info = path.lstat()
+    if not (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode)):
+        raise LibraryError("unsafe library move source")
+    return [info.st_dev, info.st_ino]
+
+
+def _move(source: Path, destination: Path, files: dict[str, list[int]]) -> None:
+    """Apply trusted basenames in order, tolerating an already completed prefix."""
+    for name, identity in files.items():
+        old, new = source / name, destination / name
+        if os.path.lexists(new):
+            if os.path.lexists(old) or _file_id(new) != identity:
+                raise LibraryError("unexpected file at library destination")
+            continue
+        if _file_id(old) != identity:
+            raise LibraryError("library identity changed during move")
+        os.rename(old, new)
+    _fsync_directory(source)
+    _fsync_directory(destination)
+
+
+def _rollback(root: Path, reload: Callable[[], None], allowed: set[str]) -> None:
+    """Reverse an interrupted move before accepting new archive operations."""
+    trash = trash_root(root)
+    journal = trash / ".pending"
+    if not _regular_readonly(journal) or journal.stat().st_size > 4096:
+        raise LibraryError("unsafe library recovery record")
+    record = json.loads(journal.read_bytes())
+    key, restore, files = record["key"], record["restore"], record["files"]
+    if key not in allowed or not isinstance(restore, bool):
+        raise LibraryError("unrecognized library recovery record")
+    active = _active_link(root, key).name
+    if set(files) not in ({active}, {active, key}):
+        raise LibraryError("invalid library recovery paths")
+    source, destination = (root, trash) if restore else (trash, root)
+    _move(source, destination, dict(reversed(files.items())))
+    reload()
+    journal.unlink()
+    _fsync_directory(trash)
+
+
+def recover_library_move(root: Path, allowed: set[str], reload: Callable[[], None]) -> None:
+    """Reconcile a durable move journal on startup while holding the acquisition lease."""
+    if root.exists() and os.path.lexists(trash_root(root) / ".pending"):
+        with mutation_lease(root):
+            _rollback(root, reload, allowed)
+
+
 def relocate_library(root: Path, key: str, *, restore: bool, reload: Callable[[], None]) -> None:
-    """Move the active link and all versions under the caller's lease, undoing failed reloads."""
+    """Move an entire library under the caller's lease, retaining a durable undo record."""
     trash = trash_root(root)
     trash.mkdir(mode=0o700, parents=True, exist_ok=True)
+    _fsync_directory(root)
+    _fsync_directory(trash.parent)
+    journal = trash / ".pending"
+    if os.path.lexists(journal):
+        raise LibraryError("pending library recovery requires a manager restart")
     source, destination = (trash, root) if restore else (root, trash)
     names = [_active_link(source, key).name]
     if (source / key).is_dir():
         names.append(key)
     if restore:
         names.reverse()
-    moved: list[str] = []
+    files = {name: _file_id(source / name) for name in names}
+    with tempfile.NamedTemporaryFile(dir=trash, mode="w", delete=False) as stream:
+        json.dump({"key": key, "restore": restore, "files": files}, stream)
+        stream.flush()
+        os.fchmod(stream.fileno(), 0o400)
+        os.fsync(stream.fileno())
+    os.replace(stream.name, journal)
+    _fsync_directory(trash)
     try:
-        for name in names:
-            if os.path.lexists(destination / name) or (source / name).is_symlink():
-                raise LibraryError("library paths changed; refresh and retry")
-            os.rename(source / name, destination / name)
-            moved.append(name)
-        _fsync_directory(source)
-        _fsync_directory(destination)
+        _move(source, destination, files)
         reload()
     except Exception as error:
-        if moved:
-            try:
-                for name in reversed(moved):
-                    if os.path.lexists(source / name):
-                        raise LibraryError("cannot overwrite library during rollback")
-                    os.rename(destination / name, source / name)
-                _fsync_directory(source)
-                _fsync_directory(destination)
-                reload()
-            except Exception as recovery:
-                raise LibraryError("library rollback needs operator verification") from recovery
+        try:
+            _rollback(root, reload, {key})
+        except Exception as recovery:
+            raise LibraryError("library rollback needs operator verification") from recovery
         raise LibraryError("library change failed; previous state preserved") from error
+    journal.unlink()
+    _fsync_directory(trash)

@@ -52,7 +52,12 @@ from tangleark.library import (
     move_to_trash,
     mutation_lease,
 )
-from tangleark.library_removal import describe_libraries, relocate_library, trash_root
+from tangleark.library_removal import (
+    describe_libraries,
+    recover_library_move,
+    relocate_library,
+    trash_root,
+)
 from tangleark.registry import (
     RegistryError,
     load_and_validate_registry,
@@ -202,6 +207,13 @@ class ManagerState:
             current_commit=config.release_commit,
             current_release_date=config.release_installed_at,
         )
+        if config.archive_root.exists() and os.path.lexists(
+            trash_root(config.archive_root) / ".pending"
+        ):
+            reviewed = load_and_validate_registry(config.registry_path)["collections"]
+            keys = {key for row in reviewed for key in (row["id"], row["identity"])}
+            recover_library_move(config.archive_root, keys, self._reload_inventory)
+            self._audit("library_move_recovered")
         if recovered_interruption:
             self._remove_stale_imports()
             self._publish_operation()
@@ -896,18 +908,19 @@ class ManagerState:
             key = info["key"]
             self._audit("library_change_requested", collection_id=collection_id, restore=restore)
 
-            def reload_and_verify() -> None:
-                """Require exactly the online archive links after either move or rollback."""
-                expected = {p.stem for p in root.glob("active-*.zim")}
-                if not expected:
-                    raise ManagerError("No remaining library to serve")
-                self._reload_browser(key, None, expected_books=expected)
-
-            relocate_library(root, key, restore=restore, reload=reload_and_verify)
+            relocate_library(root, key, restore=restore, reload=self._reload_inventory)
             self.available_updates.pop(collection_id, None)
             self._audit(
                 "library_restored" if restore else "library_trashed", collection_id=collection_id
             )
+
+    def _reload_inventory(self) -> None:
+        """Check every surviving active file, including the unchanged fallback."""
+        root = self.config.archive_root
+        expected = {p.stem for p in root.glob("active-*.zim")}
+        if not expected:
+            raise ManagerError("No remaining library to serve")
+        self._reload_browser("library inventory", None, expected_books=expected)
 
     def _activate(self, collection_id: str, version: str, *, lease_held: bool = False) -> None:
         def transition() -> None:
@@ -976,9 +989,26 @@ class ManagerState:
 
         def verify(body: bytes) -> None:
             """Check whole-library changes against all remaining active links."""
+            books = _catalog_book_ids(body)
+            root = self.config.archive_root
             if expected_books is not None:
-                if _catalog_book_ids(body) != expected_books:
+                missing = expected_books - books
+                alternatives = set()
+                for name in missing:
+                    key = name.removeprefix("active-")
+                    installed = active_version(root, key)
+                    if installed is None:
+                        raise ManagerError("Kiwix is missing an active library")
+                    alternatives.add(f"{key}_{installed}")
+                if books != (expected_books - missing) | alternatives:
                     raise ManagerError("Kiwix did not load the expected set of libraries")
+            elif version is not None and f"active-{collection_id}" in books:
+                # Kiwix uses the hardlink basename on appliances. It has no version
+                # suffix, so bind it to the validated snapshot inode after restart.
+                if active_version(root, collection_id) != version or any(
+                    name.startswith(f"{collection_id}_") for name in books
+                ):
+                    raise ManagerError("Kiwix active link does not prove the requested version")
             else:
                 _verify_catalog_snapshot(body, collection_id, version)
 

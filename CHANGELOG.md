@@ -9,6 +9,8 @@ All notable changes to this project are documented here. Format: [Keep a Changel
   Confirm its size, switch to another library automatically and restore without downloading.
 
 ### Fixed
+- Roll back interrupted library moves on restart and verify active Kiwix links against
+  the installed version on disk.
 - Recognize existing reader archives, including pinned shared Wikipedia files, so the
   catalog no longer offers a duplicate download.
 

@@ -2494,3 +2494,63 @@ def test_fixed_kiwix_reload_socket(tmp_path: Path, response: bytes) -> None:
                     state._restart_kiwix()
             thread.join(timeout=4)
             assert received == [b"RELOAD\n"]
+
+
+@pytest.mark.parametrize("restore", [True, False])
+@pytest.mark.parametrize("interrupt_after", [1, 2])
+def test_interrupted_library_move_reconciled_on_restart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, restore: bool, interrupt_after: int
+) -> None:
+    """Simulate process exit between renames or before reload in both directions."""
+    state = _removal_state(tmp_path)
+    key = "practical_cooking"
+    root = state.config.archive_root
+    if restore:
+        state.change_library(key, _life(state, key)["revision"], restore=False)
+    revision = _life(state, key)["revision"]
+    rename = os.rename
+    calls = 0
+
+    def interrupt(source: Path, target: Path) -> None:
+        """Stop after a durable namespace change without running Python compensation."""
+        nonlocal calls
+        rename(source, target)
+        calls += 1
+        if calls == interrupt_after:
+            raise SystemExit
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "rename", interrupt)
+        with pytest.raises(SystemExit):
+            state.change_library(key, revision, restore=restore)
+
+    assert (root / ".trash/libraries/.pending").exists()
+    restarted = ManagerState(state.config)
+    assert _life(restarted, key)["removed"] is restore
+    assert not (root / ".trash/libraries/.pending").exists()
+    restarted.change_library(key, _life(restarted, key)["revision"], restore=restore)
+    assert _life(restarted, key)["removed"] is not restore
+
+
+def test_active_book_ids_verify_version_through_uninstall_and_restore(tmp_path: Path) -> None:
+    """Use the same real-world Kiwix link IDs for activation, removal, and restoration."""
+    state = _removal_state(tmp_path)
+    key = "practical_cooking"
+    state.set_active(key, "2026-10", active=True)
+    assert active_version(state.config.archive_root, key) == "2026-10"
+    with pytest.raises(ManagerError, match="requested version"):
+        state._reload_browser(key, "2026-11")
+    state.change_library(key, _life(state, key)["revision"], restore=False)
+    state.change_library(key, _life(state, key)["revision"], restore=True)
+    assert active_version(state.config.archive_root, key) == "2026-10"
+
+
+def test_versioned_catalog_proof_requires_matching_active_file(tmp_path: Path) -> None:
+    """Also accept old-style Kiwix IDs only for the version still linked on disk."""
+    state = _removal_state(tmp_path)
+    books = ["active-wikipedia_en_all_maxi", "practical_cooking_2026-11"]
+    state.config = replace(state.config, reload_callback=lambda: _kiwix_catalog(*books))
+    state._reload_inventory()
+    books[1] = "practical_cooking_2026-10"
+    with pytest.raises(ManagerError, match="expected set"):
+        state._reload_inventory()

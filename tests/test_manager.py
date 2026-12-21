@@ -2352,7 +2352,8 @@ def test_restore_refuses_corrupt_evidence_and_symlink(tmp_path: Path) -> None:
         state.change_library(key, revision, restore=True)
 
 
-def test_library_drawer_uninstall_and_restore_in_chrome(tmp_path: Path) -> None:
+@pytest.mark.parametrize("versioned", [False, True])
+def test_library_drawer_uninstall_and_restore_in_chrome(tmp_path: Path, versioned: bool) -> None:
     """Exercise the real manager and reader together against two disposable archives."""
     import shutil
     import subprocess
@@ -2372,6 +2373,14 @@ def test_library_drawer_uninstall_and_restore_in_chrome(tmp_path: Path) -> None:
     if not chrome:
         pytest.skip("Chrome unavailable")
     state = _removal_state(tmp_path)
+    if versioned:
+        original_catalog = state.config.reload_callback
+        state.config = replace(
+            state.config,
+            reload_callback=lambda: original_catalog().replace(
+                b"active-practical_cooking", b"practical_cooking_2026-11"
+            ),
+        )
     server = ThreadingHTTPServer(("127.0.0.1", 0), _handler(state))
     origin = f"http://127.0.0.1:{server.server_port}"
     state.config = replace(
@@ -2391,6 +2400,7 @@ def test_library_drawer_uninstall_and_restore_in_chrome(tmp_path: Path) -> None:
         document.body.dataset.wiki = wiki.innerText.includes("Download")
           ? "duplicate" : "installed";
         const active = find('#library-picker button[aria-pressed="true"]').parentElement;
+        document.body.dataset.selectedBook = active.querySelector("[data-book-id]").dataset.bookId;
         active.querySelector(".library-action").click();
         window.confirm = () => true;
         active.querySelector(".library-action").click();
@@ -2405,6 +2415,13 @@ def test_library_drawer_uninstall_and_restore_in_chrome(tmp_path: Path) -> None:
       });
     </script>"""
     reader = (ROOT / "deploy/ui/index.html").read_text().replace("</body>", probe + "</body>")
+
+    if versioned:
+        reader = reader.replace(
+            "<head>",
+            "<head><script>localStorage.setItem('tangleark-library',"
+            "'practical_cooking_2026-11')</script>",
+        )
 
     class Reader(_handler(state)):
         def do_GET(self) -> None:
@@ -2456,6 +2473,8 @@ def test_library_drawer_uninstall_and_restore_in_chrome(tmp_path: Path) -> None:
         server.server_close()
         thread.join()
     assert events == ["/settings/api/libraries/uninstall", "/settings/api/libraries/restore"]
+    if versioned:
+        assert 'data-selected-book="practical_cooking_2026-11"' in result.stdout
     assert 'data-wiki="installed"' in result.stdout
     assert 'data-switched="true"' in result.stdout
     assert 'data-recovered="yes"' in result.stdout
@@ -2554,3 +2573,38 @@ def test_versioned_catalog_proof_requires_matching_active_file(tmp_path: Path) -
     books[1] = "practical_cooking_2026-10"
     with pytest.raises(ManagerError, match="expected set"):
         state._reload_inventory()
+
+
+@pytest.mark.parametrize("fault", ["inventory", "callback"])
+def test_active_proof_io_failure_restores_prior_version(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str
+) -> None:
+    """A failed post-reload proof must trigger rollback before returning an error."""
+    import tangleark.library as library
+
+    state = _removal_state(tmp_path)
+    key = "practical_cooking"
+    root = state.config.archive_root
+    original = library._validate_installed_snapshot
+    attempts = []
+
+    def fail_once(directory, collection_id, version):
+        """Simulate a validation read failure only on the newly activated inode."""
+        if fault == "inventory" and version == "2026-10" and len(attempts) == 1:
+            monkeypatch.setattr(library, "_validate_installed_snapshot", original)
+            raise OSError("read failed")
+        return original(directory, collection_id, version)
+
+    def reload() -> bytes:
+        """Report the version seen on each restart."""
+        attempts.append((root / f"active-{key}.zim").read_bytes())
+        if fault == "callback" and len(attempts) == 1:
+            raise OSError("catalog unavailable")
+        return _kiwix_catalog(f"active-{key}", "active-wikipedia_en_all_maxi")
+
+    monkeypatch.setattr(library, "_validate_installed_snapshot", fail_once)
+    state.config = replace(state.config, reload_callback=reload)
+    with pytest.raises(ManagerError, match="prior snapshot 2026-11 was restored"):
+        state.set_active(key, "2026-10", active=True)
+    assert attempts == [b"2026-10", b"2026-11"]
+    assert active_version(root, key) == "2026-11"

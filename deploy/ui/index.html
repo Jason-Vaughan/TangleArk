@@ -2210,6 +2210,14 @@
           }
         }
 
+        function matchesActiveBook(bookId, library, life) {
+          if (bookId === `active-${life.key}`) return true;
+          const entry = authenticatedCatalog.get(library.id);
+          return entry.installed.some((snapshot) => snapshot.active
+            && snapshot.collection_id === life.key && snapshot.version === entry.active_version
+            && bookId === `${life.key}_${snapshot.version}`);
+        }
+
         function renderLibraryActions() {
           trashItems.replaceChildren();
           libraryTrash.hidden = true;
@@ -2232,7 +2240,7 @@
               continue;
             }
             const option = Array.from(libraryPicker.querySelectorAll("button[data-book-id]"))
-              .find((item) => item.dataset.bookId === `active-${life.key}`);
+              .find((item) => matchesActiveBook(item.dataset.bookId, library, life));
             if (!option) continue;
             button.setAttribute("aria-label", `Remove library: ${library.name} · ${bytes}`);
             if (!life.can_remove) button.textContent = "Keep one library online";
@@ -2244,7 +2252,7 @@
           if (changingLibrary || !actionGate("remove") || protectedLibrariesLoading) return;
           const restore = life.removed;
           const size = formatBytes(life.size_bytes);
-          const switching = !restore && selectedLibrary?.bookId === `active-${life.key}`;
+          const switching = !restore && matchesActiveBook(selectedLibrary?.bookId, library, life);
           const next = libraries.find((item) => item.bookId !== selectedLibrary?.bookId);
           const message = restore
             ? `Restore ${library.name} (${size}) from Trash without downloading it again?`

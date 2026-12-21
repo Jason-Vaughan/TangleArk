@@ -985,6 +985,15 @@ class ManagerState:
     def _reload_browser(
         self, collection_id: str, version: str | None, *, expected_books: set[str] | None = None
     ) -> None:
+        """Normalize filesystem and catalog proof failures for activation rollback."""
+        try:
+            self._restart_and_verify(collection_id, version, expected_books)
+        except (LibraryError, OSError) as error:
+            raise ManagerError("Cannot verify the active archive after reload") from error
+
+    def _restart_and_verify(
+        self, collection_id: str, version: str | None, expected_books: set[str] | None
+    ) -> None:
         """Restart Kiwix and prove the browser catalog reflects the requested state."""
 
         def verify(body: bytes) -> None:

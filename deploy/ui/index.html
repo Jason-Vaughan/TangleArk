@@ -249,11 +249,11 @@
       }
 
       .library-list button:hover,
-      .library-list button[aria-selected="true"] {
+      .library-list button[aria-pressed="true"] {
         background: var(--brand-soft);
       }
 
-      .library-list button[aria-selected="true"]::after {
+      .library-list button[aria-pressed="true"]::after {
         float: right;
         color: var(--brand);
         content: "✓";
@@ -324,12 +324,38 @@
         gap: 6px;
       }
 
+      .library-row {
+        display: flex;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: 6px;
+      }
+
+      .library-row button[data-book-id] {
+        flex: 1 1 175px;
+        overflow-wrap: anywhere;
+      }
+
+      .library-row .library-action {
+        width: auto;
+        padding: 8px;
+        font-size: .85rem;
+        text-decoration: underline;
+        text-underline-offset: 3px;
+      }
+
+      .library-row .library-action:disabled {
+        color: var(--muted);
+        text-decoration: none;
+        cursor: default;
+      }
+
       .library-picker button {
         min-height: 46px;
         border: 1px solid transparent;
       }
 
-      .library-picker button[aria-selected="true"] {
+      .library-picker button[aria-pressed="true"] {
         border-color: color-mix(in srgb, var(--brand) 42%, var(--border));
       }
 
@@ -1103,10 +1129,16 @@
               <section class="library-section" aria-labelledby="installed-libraries-title">
                 <h3 id="installed-libraries-title">Installed libraries</h3>
                 <p class="library-section-intro">Select the library shown beside TangleArk.</p>
-                <div class="library-picker" id="library-picker" role="listbox"
+                <div class="library-picker" id="library-picker" role="group"
                      aria-label="Installed libraries">
                   <p>Loading installed libraries…</p>
                 </div>
+              </section>
+              <p id="library-change" class="library-section-intro" role="status"></p>
+              <section id="library-trash" class="library-section" hidden>
+                <h3>Trash</h3>
+                <p class="library-section-intro">Kept locally for recovery. Restoring needs no download.</p>
+                <div id="library-trash-items"></div>
               </section>
               <section class="library-section library-operation" id="library-operation" hidden
                        aria-labelledby="library-operation-title">
@@ -1430,6 +1462,10 @@
         let selectedLibrary = null;
         let publicLibraryProjection = null;
         let authenticatedCatalog = new Map();
+        let changingLibrary = false;
+        const libraryChange = document.querySelector("#library-change");
+        const libraryTrash = document.querySelector("#library-trash");
+        const trashItems = document.querySelector("#library-trash-items");
         let authenticatedStatus = null;
         let protectedLibrariesLoading = true;
         let protectedLibrariesRequest = null;
@@ -1835,8 +1871,9 @@
         }
 
         function installedFromReader(library) {
-          const prefix = `${library.identity}_`.toLowerCase();
-          return libraries.some((installed) => installed.bookId.toLowerCase().startsWith(prefix));
+          return libraries.some((book) => [library.id, library.identity].some((key) =>
+            book.bookId === `active-${key}` || book.bookId.toLowerCase().startsWith(`${key}_`.toLowerCase())
+          ));
         }
 
         function normalizedLibraryIdentity(value) {
@@ -1929,7 +1966,16 @@
             }
             if (!(library.active_version === null || boundedText(library.active_version, 80))) return null;
             if (!reviewed) continue;
+            const life = library.lifecycle;
+            if (life !== undefined && (
+              !life || ![id, identity].includes(life.key)
+              || typeof life.revision !== "string" || !/^[a-f0-9]{64}$/.test(life.revision)
+              || !Number.isSafeInteger(life.size_bytes) || life.size_bytes < 1
+              || typeof life.shared !== "boolean" || typeof life.removed !== "boolean"
+              || typeof life.can_remove !== "boolean" || (life.removed && life.can_remove)
+            )) return null;
             result.set(reviewed.id, {
+              lifecycle: life,
               installed: snapshots,
               active_version: library.active_version,
               update_available: library.update_available
@@ -2164,7 +2210,77 @@
           }
         }
 
+        function renderLibraryActions() {
+          trashItems.replaceChildren();
+          libraryTrash.hidden = true;
+          for (const element of libraryPicker.querySelectorAll(".library-action")) element.remove();
+          if (!actionGate("remove")) return;
+          const busy = changingLibrary || protectedLibrariesLoading
+            || authenticatedStatus.operation.state === "running";
+          for (const library of publicLibraryProjection.libraries) {
+            const life = authenticatedCatalog.get(library.id)?.lifecycle;
+            if (!life) continue;
+            const bytes = formatBytes(life.size_bytes);
+            const button = actionButton(
+              life.removed ? `Restore ${library.name} · ${bytes}` : `Remove library · ${bytes}`,
+              () => changeLibrary(library, life), busy || (!life.removed && !life.can_remove)
+            );
+            button.className = "library-action";
+            if (life.removed) {
+              trashItems.append(button);
+              libraryTrash.hidden = false;
+              continue;
+            }
+            const option = Array.from(libraryPicker.querySelectorAll("button[data-book-id]"))
+              .find((item) => item.dataset.bookId === `active-${life.key}`);
+            if (!option) continue;
+            button.setAttribute("aria-label", `Remove library: ${library.name} · ${bytes}`);
+            if (!life.can_remove) button.textContent = "Keep one library online";
+            option.parentElement.append(button);
+          }
+        }
+
+        async function changeLibrary(library, life) {
+          if (changingLibrary || !actionGate("remove") || protectedLibrariesLoading) return;
+          const restore = life.removed;
+          const size = formatBytes(life.size_bytes);
+          const switching = !restore && selectedLibrary?.bookId === `active-${life.key}`;
+          const next = libraries.find((item) => item.bookId !== selectedLibrary?.bookId);
+          const message = restore
+            ? `Restore ${library.name} (${size}) from Trash without downloading it again?`
+            : `Remove ${library.name} (${size}) from this reader? All versions move to recoverable Trash. `
+              + (life.shared ? "The shared archive stays on disk." : "Trash still uses disk space.")
+              + (switching && next ? ` The reader will switch to ${next.title}.` : "");
+          if (!window.confirm(message)) return;
+          changingLibrary = true;
+          renderLibraryActions();
+          libraryChange.textContent = `${restore ? "Restoring" : "Removing"} ${library.name}…`;
+          try {
+            const result = await settingsRequest(restore ? "/libraries/restore" : "/libraries/uninstall", {
+              method: "POST", body: JSON.stringify({ collection_id: library.id, revision: life.revision })
+            });
+            if (result?.ok !== true) throw new Error("Refresh Libraries to verify the change.");
+            if (switching) {
+              closeReader({ updateHistory: true });
+              results.replaceChildren();
+              status.textContent = "";
+              document.body.removeAttribute("data-has-results");
+              if (next) showLibrary(next);
+            }
+            await loadLibraries();
+            await refreshProtectedLibraries();
+            libraryChange.textContent = restore ? `${library.name} restored.` : `${library.name} moved to Trash. Restore it below.`;
+          } catch (error) {
+            libraryChange.textContent = error.message;
+          } finally {
+            changingLibrary = false;
+            renderLibraryActions();
+            libraryMenuClose.focus({ preventScroll: true });
+          }
+        }
+
         function renderCatalog(query = libraryCatalogSearch.value) {
+          renderLibraryActions();
           libraryCatalogGroups.replaceChildren();
           const projection = publicLibraryProjection;
           libraryCheckUpdates.disabled = protectedLibrariesLoading
@@ -2189,9 +2305,9 @@
             group.append(heading);
             for (const library of items) {
               const privateLibrary = authenticatedCatalog.get(library.id);
-              const installed = privateLibrary
-                ? privateLibrary.installed.length > 0
-                : installedFromReader(library);
+              const removed = privateLibrary?.lifecycle?.removed;
+              const installed = !removed && (privateLibrary?.installed.length > 0
+                || Boolean(privateLibrary?.lifecycle) || installedFromReader(library));
               const card = document.createElement("article");
               card.className = "library-card";
               card.dataset.libraryId = library.id;
@@ -2205,6 +2321,7 @@
                 ? authenticatedStatus.operation.phase || "Working"
                 : authenticatedStatus?.operation.state === "running"
                   ? "Another action is running"
+                : removed ? "In Trash"
                 : privateLibrary?.update_available
                   ? "Update available"
                   : installed ? "Installed" : "Available";
@@ -2225,7 +2342,7 @@
               const blockedRemoval = privateLibrary?.installed.find(
                 (snapshot) => !snapshot.removable && snapshot.remove_block_reason
               );
-              if (blockedRemoval) {
+              if (blockedRemoval && !privateLibrary?.lifecycle) {
                 const removalNote = document.createElement("p");
                 removalNote.className = "library-card-meta";
                 removalNote.textContent = `Removal unavailable: ${blockedRemoval.remove_block_reason}`;
@@ -2258,7 +2375,7 @@
                 // Protected state is still loading; render direct controls after it arrives.
               } else {
                 const lacksHeadroom = authenticatedStatus.capacity.free_bytes < library.size_bytes * 2;
-                if (!installed && actionGate("install")) {
+                if (!installed && !removed && actionGate("install")) {
                   actions.append(actionButton(
                     lacksHeadroom ? "Not enough free space" : "Download",
                     () => performLibraryAction(library, "install"),
@@ -2275,7 +2392,7 @@
                 const removable = privateLibrary?.installed.find((snapshot) => snapshot.removable);
                 if (removable && actionGate("remove")) {
                   actions.append(actionButton(
-                    `Remove · reclaim ${formatBytes(removable.size_bytes)}`,
+                    `Remove old version · ${formatBytes(removable.size_bytes)}`,
                     () => performLibraryAction(library, "remove", removable)
                   ));
                 }
@@ -2313,7 +2430,12 @@
           if (!localUploadController) {
             localInstallStatus.textContent = `Choose a reviewed library and a local ZIM up to ${formatBytes(capability.max_request_bytes)}. Validation happens before activation.`;
           }
-          localInstallLibrary.replaceChildren(...projection.libraries.map((library) => {
+          const choices = projection.libraries.filter((library) => !authenticatedCatalog.get(library.id)?.lifecycle);
+          if (!choices.length) {
+            localInstallStatus.textContent = "All reviewed libraries are installed or in Trash.";
+            return;
+          }
+          localInstallLibrary.replaceChildren(...choices.map((library) => {
             const option = document.createElement("option");
             option.value = library.id;
             option.textContent = `${library.name} · ${library.version}`;
@@ -2657,7 +2779,7 @@
         }
 
         function libraryCopy(library) {
-          const isWikipedia = library.bookId.split("_")[0].toLowerCase() === "wikipedia";
+          const isWikipedia = library.bookId.replace(/^active-/, "").split("_")[0].toLowerCase() === "wikipedia";
           const title = library.title;
           const searchName = isWikipedia && library.language === "eng"
             ? "English Wikipedia"
@@ -2684,8 +2806,8 @@
           input.disabled = false;
           form.querySelector('button[type="submit"]').disabled = false;
           const copy = libraryCopy(library);
-          Array.from(libraryPicker.querySelectorAll("button")).forEach((button) => {
-            button.setAttribute("aria-selected", String(button.dataset.bookId === library.bookId));
+          Array.from(libraryPicker.querySelectorAll("button[data-book-id]")).forEach((button) => {
+            button.setAttribute("aria-pressed", String(button.dataset.bookId === library.bookId));
           });
           brandLibrary.textContent = library.title;
           brandLibrary.hidden = false;
@@ -2743,6 +2865,7 @@
         async function loadLibraries() {
           try {
             const response = await fetch("/catalog/v2/entries?count=-1", {
+              cache: "no-store",
               headers: { Accept: "application/atom+xml" }
             });
             if (!response.ok) throw new Error(`Catalog returned HTTP ${response.status}`);
@@ -2771,13 +2894,16 @@
             libraryPicker.replaceChildren(...libraries.map((library) => {
               const button = document.createElement("button");
               button.type = "button";
-              button.setAttribute("role", "option");
+              const row = document.createElement("div");
+              row.className = "library-row";
               button.dataset.bookId = library.bookId;
               button.textContent = libraryLabel(library);
-              return button;
+              row.append(button);
+              return row;
             }));
             const preferred = libraries.find((library) => library.bookId === storedLibrary())
-              || libraries.find((library) => library.bookId.startsWith("wikipedia_en_all_maxi_"))
+              || libraries.find((library) => library.bookId === "active-wikipedia_en_all_maxi"
+                || library.bookId.startsWith("wikipedia_en_all_maxi_"))
               || libraries[0];
             showLibrary(preferred);
             renderCatalog();
@@ -2957,8 +3083,8 @@
           }
         });
         libraryPicker.addEventListener("keydown", (event) => {
-          const options = Array.from(libraryPicker.querySelectorAll('button[role="option"]'));
-          if (!options.length) return;
+          const options = Array.from(libraryPicker.querySelectorAll('button[data-book-id]'));
+          if (!options.length || !event.target.matches("button[data-book-id]")) return;
           const current = options.indexOf(document.activeElement);
           let next = current;
           if (event.key === "ArrowDown") next = Math.min(options.length - 1, current + 1);

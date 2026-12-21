@@ -447,6 +447,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                     browser_manager_url=os.environ.get("TANGLEARK_BROWSER_MANAGER_URL") or None,
                     zimcheck_executable=args.zimcheck,
                     reload_command=reload_command,
+                    reload_socket=Path(os.environ["TANGLEARK_KIWIX_RELOAD_SOCKET"])
+                    if os.environ.get("TANGLEARK_KIWIX_RELOAD_SOCKET")
+                    else None,
                     project_root=args.project_root,
                     release_tag=os.environ.get("TANGLEARK_RELEASE_TAG", _installed_release_tag()),
                     release_commit=os.environ.get("TANGLEARK_RELEASE_COMMIT", ""),

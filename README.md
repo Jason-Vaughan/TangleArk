@@ -74,6 +74,18 @@ local Unix socket. If `zimcheck` is outside `PATH`, pass its absolute path with
 
 Choose **Libraries** beside the active library name to select, install, or remove libraries
 and check the local snapshot date. The same control in Settings opens the drawer directly.
+Choose **Remove library** beside an installed title and check the size before confirming.
+The reader switches away from a removed selection. Keep one library online for Kiwix.
+**Trash → Restore** returns all versions without downloading. The displayed size is the
+library size. Recoverable files and shared archives still occupy disk space.
+
+For container deployments, the manager can use a host-owned Unix socket specified by
+`TANGLEARK_KIWIX_RELOAD_SOCKET`. The service must accept only `RELOAD` followed by a
+newline and EOF, restart only the fixed Kiwix instance, and return `OK` followed by a
+newline on success. Restrict socket access to the manager. Never mount the Docker socket.
+A shared archive without a managed snapshot directory needs a read-only reference file
+at `/opt/tangleark-reference/active-<collection-id>.zim` pointing to the same inode as
+the active archive. Removing this library moves only the reader's link into Trash.
 
 To install a full library, use the manager described below or the archive command. Full English
 Wikipedia requires roughly 128 GB for the final snapshot plus safe staging headroom.

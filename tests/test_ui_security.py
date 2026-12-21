@@ -1052,7 +1052,7 @@ def test_library_control_persists_after_real_browser_catalog_hydration(
           && document.querySelector("#installed-library-menu") === null
         );
         document.body.dataset.libraryOptions = String(
-          document.querySelectorAll('#library-picker button[role="option"]').length
+          document.querySelectorAll('#library-picker button[data-book-id]').length
         );
         document.body.dataset.settingsVisible = String(
           !settings.hidden
@@ -1705,9 +1705,10 @@ def test_unified_libraries_drawer_runs_direct_actions_and_gates_capabilities() -
             },
         ]
     }
+    # Cooking must be absent from the reader for the Download exercise.
     catalog = b"""<?xml version='1.0'?><feed xmlns='http://www.w3.org/2005/Atom'>
-      <entry><title>Based Cooking</title><language>eng</language><articleCount>321</articleCount>
-      <link type='text/html' href='/content/based.cooking_en_all_2026-11/'/></entry>
+      <entry><title>First Aid</title><language>eng</language><articleCount>321</articleCount>
+      <link type='text/html' href='/content/first_aid_en_all_2026-11/'/></entry>
       <entry><title>Wikipedia</title><language>eng</language><articleCount>6900000</articleCount>
       <link type='text/html' href='/content/wikipedia_en_all_maxi_2026-11/'/></entry>
     </feed>"""
@@ -1723,7 +1724,7 @@ def test_unified_libraries_drawer_runs_direct_actions_and_gates_capabilities() -
           document.body.dataset.drawerExpanded = document.querySelector(
             "#library-menu-label"
           ).getAttribute("aria-expanded");
-          document.querySelector('button[data-book-id^="based.cooking_"]').click();
+          document.querySelector('button[data-book-id^="first_aid_"]').click();
           document.body.dataset.drawerSwitched = document.querySelector(
             "#archive-status"
           ).textContent;
@@ -1949,7 +1950,7 @@ def test_unified_libraries_drawer_runs_direct_actions_and_gates_capabilities() -
 
     assert 'data-drawer-pill="Libraries"' in completed.stdout
     assert 'data-drawer-expanded="true"' in completed.stdout
-    assert 'data-drawer-switched="Offline · Based Cooking · Nov 2026"' in completed.stdout
+    assert 'data-drawer-switched="Offline · First Aid · Nov 2026"' in completed.stdout
     assert 'data-drawer-cards="1"' in completed.stdout
     assert "23 MB" in completed.stdout
     assert 'data-drawer-credential-ui="false"' in completed.stdout
@@ -2514,7 +2515,7 @@ def test_hydrated_main_settings_help_catalog_and_back_navigation_in_a_real_brows
           const helpReady = document.querySelector("#help-dialog").open
             && !document.querySelector("#help-content").hidden;
           const catalogReady = document.querySelectorAll(
-            '#library-picker button[role="option"]'
+            '#library-picker button[data-book-id]'
           ).length === 1;
           if (helpReady && catalogReady) {
             sessionStorage.setItem(
@@ -2525,7 +2526,7 @@ def test_hydrated_main_settings_help_catalog_and_back_navigation_in_a_real_brows
           return;
         }
         const catalogReady = document.querySelectorAll(
-          '#library-picker button[role="option"]'
+          '#library-picker button[data-book-id]'
         ).length === 1;
         const settings = document.querySelector("#manager-link");
         if (catalogReady && !settings.hidden) location.href = settings.href;

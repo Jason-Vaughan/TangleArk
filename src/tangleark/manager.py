@@ -14,6 +14,7 @@ import secrets
 import selectors
 import shlex
 import shutil
+import socket
 import socketserver
 import stat
 import subprocess
@@ -51,6 +52,7 @@ from tangleark.library import (
     move_to_trash,
     mutation_lease,
 )
+from tangleark.library_removal import describe_libraries, relocate_library, trash_root
 from tangleark.registry import (
     RegistryError,
     load_and_validate_registry,
@@ -72,6 +74,10 @@ _OPERATION_ID_RE = re.compile(r"^[A-Za-z0-9_-]{43}$")
 
 class ManagerError(RuntimeError):
     """Raised for invalid manager configuration."""
+
+
+class LibraryUnavailable(ManagerError):
+    """An existing pinned or trashed library cannot be acquired again."""
 
 
 class OperationConflict(ManagerError):
@@ -125,6 +131,8 @@ class ManagerConfig:
     release_commit: str = ""
     release_installed_at: str = "Unknown"
     preview_label: str | None = None
+    reload_socket: Path | None = None
+    reference_root: Path = Path("/opt/tangleark-reference")
 
 
 def parse_reload_command(value: str) -> tuple[str, ...]:
@@ -700,7 +708,10 @@ class ManagerState:
 
     def _is_strictly_newer_install(self, collection_id: str, target_version: str | None) -> bool:
         """Return whether a requested version advances the newest installed snapshot."""
-        newest = self._newest_installed_version(collection_id)
+        try:
+            newest = self._newest_installed_version(collection_id)
+        except LibraryUnavailable:
+            return False
         if newest is None:
             return True
         requested = target_version or self._registry_collection_version(collection_id)
@@ -725,6 +736,16 @@ class ManagerState:
             )
             if collection is None:
                 return None
+            root = self.config.archive_root
+            if root.exists():
+                for key in (collection["id"], collection["identity"]):
+                    if os.path.lexists(trash_root(root) / f"active-{key}.zim"):
+                        raise LibraryUnavailable(
+                            "Restore the library from Trash before installing updates."
+                        )
+                    active_path = root / f"active-{key}.zim"
+                    if active_path.exists() and not (root / key).exists():
+                        raise LibraryUnavailable("This shared library is already installed.")
             aliases = {
                 normalize_collection_identity(collection["id"]),
                 normalize_collection_identity(collection["identity"]),
@@ -860,6 +881,34 @@ class ManagerState:
         )
         return destination
 
+    def change_library(self, collection_id: str, revision: str, *, restore: bool) -> None:
+        """Apply one confirmed whole-library operation under the shared archive lease."""
+        root = self.config.archive_root
+        with self.lock, mutation_lease(root):
+            if self.operation.state == "running":
+                raise ManagerError("another library mutation is already running")
+            row = next((r for r in self.private_catalog() if r["id"] == collection_id), None)
+            info = row and row.get("lifecycle")
+            if not info or info["revision"] != revision or info["removed"] != restore:
+                raise ManagerError("Library changed. Refresh Libraries before trying again.")
+            if not restore and not info["can_remove"]:
+                raise ManagerError("Keep at least one library online. Install another first.")
+            key = info["key"]
+            self._audit("library_change_requested", collection_id=collection_id, restore=restore)
+
+            def reload_and_verify() -> None:
+                """Require exactly the online archive links after either move or rollback."""
+                expected = {p.stem for p in root.glob("active-*.zim")}
+                if not expected:
+                    raise ManagerError("No remaining library to serve")
+                self._reload_browser(key, None, expected_books=expected)
+
+            relocate_library(root, key, restore=restore, reload=reload_and_verify)
+            self.available_updates.pop(collection_id, None)
+            self._audit(
+                "library_restored" if restore else "library_trashed", collection_id=collection_id
+            )
+
     def _activate(self, collection_id: str, version: str, *, lease_held: bool = False) -> None:
         def transition() -> None:
             previous = active_version(self.config.archive_root, collection_id)
@@ -888,13 +937,19 @@ class ManagerState:
             with mutation_lease(self.config.archive_root):
                 transition()
 
-    def _reload_browser(self, collection_id: str, version: str | None) -> None:
-        """Restart Kiwix and prove its catalog reflects the requested snapshot state."""
-        if self.config.reload_callback is not None:
-            catalog_body = self.config.reload_callback()
-            if not isinstance(catalog_body, bytes):
-                raise ManagerError("reload callback must return Kiwix catalog bytes")
-            _verify_catalog_snapshot(catalog_body, collection_id, version)
+    def _restart_kiwix(self) -> None:
+        """Use the fixed-target preview broker or the existing trusted Compose command."""
+        if self.config.reload_socket is not None:
+            try:
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+                    client.settimeout(60)
+                    client.connect(str(self.config.reload_socket))
+                    client.sendall(b"RELOAD\n")
+                    client.shutdown(socket.SHUT_WR)
+                    if client.recv(3, socket.MSG_WAITALL) != b"OK\n":
+                        raise ManagerError("Kiwix reload was rejected")
+            except OSError as error:
+                raise ManagerError("Kiwix reload service unavailable") from error
             return
         command = list(self.config.reload_command)
         if not command or command[0].startswith("-"):
@@ -913,6 +968,27 @@ class ManagerState:
             )
         except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
             raise ManagerError(f"cannot reload Kiwix: {error}") from error
+
+    def _reload_browser(
+        self, collection_id: str, version: str | None, *, expected_books: set[str] | None = None
+    ) -> None:
+        """Restart Kiwix and prove the browser catalog reflects the requested state."""
+
+        def verify(body: bytes) -> None:
+            """Check whole-library changes against all remaining active links."""
+            if expected_books is not None:
+                if _catalog_book_ids(body) != expected_books:
+                    raise ManagerError("Kiwix did not load the expected set of libraries")
+            else:
+                _verify_catalog_snapshot(body, collection_id, version)
+
+        if self.config.reload_callback is not None:
+            catalog_body = self.config.reload_callback()
+            if not isinstance(catalog_body, bytes):
+                raise ManagerError("reload callback must return Kiwix catalog bytes")
+            verify(catalog_body)
+            return
+        self._restart_kiwix()
         request = Request(
             self.config.archive_origin + "/catalog/v2/entries?count=-1",
             headers={
@@ -927,7 +1003,7 @@ class ManagerState:
                 with urlopen(request, timeout=3) as response:
                     if response.status == 200:
                         body = response.read(_MAX_KIWIX_CATALOG_BYTES + 1)
-                        _verify_catalog_snapshot(body, collection_id, version)
+                        verify(body)
                         return
             except (OSError, ManagerError) as error:
                 last_error = str(error)
@@ -994,6 +1070,8 @@ class ManagerState:
     def private_catalog(self) -> list[dict[str, Any]]:
         """Add server-authoritative removal state to the validated catalog."""
         result = catalog(self.config.registry_path, self.config.archive_root)
+        if self.config.archive_root.exists():
+            describe_libraries(self.config.archive_root, result, self.config.reference_root)
         for library in result:
             active = library.get("active_version")
             for snapshot in library["installed"]:
@@ -1398,6 +1476,13 @@ def _handler(state: ManagerState) -> type[BaseHTTPRequestHandler]:
                 elif path == "/api/libraries/cancel":
                     operation = state.cancel_operation(payload.get("operation_id"))
                     self._json(HTTPStatus.ACCEPTED, {"operation": asdict(operation)})
+                elif path in {"/api/libraries/uninstall", "/api/libraries/restore"}:
+                    state.change_library(
+                        _required(payload, "collection_id"),
+                        _required(payload, "revision"),
+                        restore=path.endswith("/restore"),
+                    )
+                    self._json(HTTPStatus.OK, {"ok": True})
                 elif path == "/api/libraries/remove":
                     destination = state.remove(
                         _required(payload, "collection_id"),
@@ -1728,8 +1813,8 @@ def _publish_browser_manager_config(config: ManagerConfig) -> None:
     os.replace(temporary, path)
 
 
-def _verify_catalog_snapshot(body: bytes, collection_id: str, version: str | None) -> None:
-    """Require one exact snapshot in a bounded local Kiwix Atom catalog."""
+def _catalog_book_ids(body: bytes) -> set[str]:
+    """Read book IDs from a bounded local Kiwix Atom catalog."""
     if len(body) > _MAX_KIWIX_CATALOG_BYTES:
         raise ManagerError("Kiwix catalog exceeds the 1 MiB verification limit")
     text = _decode_catalog_xml(body)
@@ -1755,6 +1840,14 @@ def _verify_catalog_snapshot(body: bytes, collection_id: str, version: str | Non
                 if book_id and "/" not in book_id:
                     book_ids.add(book_id)
 
+    return book_ids
+
+
+def _verify_catalog_snapshot(body: bytes, collection_id: str, version: str | None) -> None:
+    """Require one exact snapshot in a bounded local Kiwix Atom catalog."""
+    book_ids = _catalog_book_ids(body)
+    if f"active-{collection_id}" in book_ids and version is None:
+        raise ManagerError("Kiwix still exposes the active library")
     prefix = f"{collection_id}_"
     loaded_versions = sorted(
         book_id.removeprefix(prefix) for book_id in book_ids if book_id.startswith(prefix)

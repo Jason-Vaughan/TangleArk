@@ -4,6 +4,14 @@ All notable changes to this project are documented here. Format: [Keep a Changel
 
 ## [Unreleased]
 
+### Added
+- Move an entire installed library to recoverable Trash from the Libraries drawer.
+  Confirm its size, switch to another library automatically and restore without downloading.
+
+### Fixed
+- Recognize existing reader archives, including pinned shared Wikipedia files, so the
+  catalog no longer offers a duplicate download.
+
 ### Changed
 - Keep the active library linked beside Libraries and move offline snapshot details into
   the drawer. Open that drawer directly from Settings.

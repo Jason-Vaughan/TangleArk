@@ -351,7 +351,14 @@ readiness clearly. Publishing these values does not create ingress routes; the t
 remains a separately approved deployment concern. Local administration uses the app origin's
 `/settings/` route, which proxies to the manager's local Unix socket.
 
-The current product registry offers the English Wikipedia pack only. **Check for updates** makes a
+The catalog includes Wikipedia, Practical Cooking, Emergency Preparedness UK and two
+English editions without pictures, [Wikivoyage](https://en.wikivoyage.org/wiki/Wikivoyage:Copyleft)
+and [Wikibooks](https://en.wikibooks.org/wiki/Wikibooks:Copyrights). Publishing a new catalog
+adds choices under **Libraries**. Each download starts only when you choose **Install**.
+For registry sizes, use the exact byte count from the archive's Kiwix Metalink file and
+verify it against the mirror response. The OPDS feed may round the size.
+
+**Check for updates** makes a
 bounded server-side request to Kiwix's public OPDS catalog, matches the exact reviewed archive
 family and flavour, and reports a newer version and byte size when one exists. The browser remains
 fully offline and never contacts Kiwix. Installing an update still downloads a complete immutable

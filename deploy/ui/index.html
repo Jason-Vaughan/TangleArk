@@ -225,7 +225,8 @@
         width: min(560px, 100%);
         max-height: min(760px, calc(100dvh - 175px));
         overflow: auto;
-        padding: 18px;
+        scroll-padding-top: 76px;
+        padding: 0 18px 18px;
         border: 1px solid var(--border);
         border-radius: 15px;
         background: var(--surface);
@@ -269,7 +270,18 @@
       }
 
       .library-drawer-header {
-        margin-bottom: 18px;
+        position: sticky;
+        top: 0;
+        z-index: 1;
+        margin: 0 -18px 12px;
+        padding: 12px 18px;
+        background: var(--surface);
+        border-bottom: 1px solid var(--border);
+      }
+
+      /* A click over the embedded article dismisses the drawer in this document. */
+      body:has(#library-menu[open]) .reader-frame {
+        pointer-events: none;
       }
 
       .library-drawer-header h2,
@@ -289,15 +301,19 @@
         font-size: 1.45rem;
       }
 
-      .library-menu-close {
-        width: 38px !important;
-        min-width: 38px;
-        height: 38px;
-        padding: 0 !important;
-        border: 1px solid var(--border) !important;
-        border-radius: 999px !important;
-        background: var(--surface-strong) !important;
-        text-align: center !important;
+      .library-list .library-menu-close {
+        width: auto;
+        min-height: 44px;
+        padding: 8px 14px;
+        border: 1px solid var(--border);
+        border-radius: 999px;
+        background: var(--surface-strong);
+        font-weight: 700;
+        white-space: nowrap;
+      }
+
+      .library-list .library-menu-close:hover {
+        background: var(--brand-soft);
       }
 
       .library-section + .library-section {
@@ -1123,7 +1139,7 @@
               <div class="library-drawer-header">
                 <h2>Libraries</h2>
                 <button class="library-menu-close" id="library-menu-close" type="button"
-                        aria-label="Close Libraries">×</button>
+                        aria-label="Close Libraries">Close <span aria-hidden="true">×</span></button>
               </div>
               <p class="library-section-intro" id="archive-status">Checking archive…</p>
               <section class="library-section" aria-labelledby="installed-libraries-title">
@@ -3070,6 +3086,11 @@
         refreshProtectedLibraries();
         window.setInterval(checkPublishedLibraries, 30000);
 
+        document.addEventListener("click", (event) => {
+          if (libraryMenu.open && !event.composedPath().includes(libraryMenu)) {
+            libraryMenu.open = false;
+          }
+        }, true);
         libraryMenuClose.addEventListener("click", () => {
           libraryMenu.open = false;
           libraryMenuLabel.focus();

@@ -1718,6 +1718,23 @@ def test_unified_libraries_drawer_runs_direct_actions_and_gates_capabilities() -
         const menu = document.querySelector("#library-menu");
         menu.open = true;
         setTimeout(() => {
+          const drawer = document.querySelector("#library-drawer");
+          const close = document.querySelector("#library-menu-close");
+          drawer.scrollTop = drawer.scrollHeight;
+          const bounds = drawer.getBoundingClientRect();
+          const button = close.getBoundingClientRect();
+          document.body.dataset.closePinned = String(drawer.scrollTop > 0
+            && button.top >= bounds.top && button.bottom <= bounds.bottom);
+          drawer.querySelector("h2").click();
+          document.body.dataset.insideOpen = String(menu.open);
+          close.click();
+          document.body.dataset.closeButton = String(!menu.open
+            && document.activeElement.id === "library-menu-label");
+          menu.open = true;
+          document.querySelector("#search-input").click();
+          document.body.dataset.outsideClosed = String(!menu.open);
+          menu.open = true;
+          drawer.scrollTop = 0;
           document.body.dataset.drawerPill = document.querySelector(
             "#library-menu-label"
           ).textContent;
@@ -1956,6 +1973,10 @@ def test_unified_libraries_drawer_runs_direct_actions_and_gates_capabilities() -
         )
         expected_origin = f"http://127.0.0.1:{server.server_port}"
 
+    assert 'data-close-pinned="true"' in completed.stdout
+    assert 'data-inside-open="true"' in completed.stdout
+    assert 'data-close-button="true"' in completed.stdout
+    assert 'data-outside-closed="true"' in completed.stdout
     assert 'data-drawer-pill="Libraries"' in completed.stdout
     assert 'data-drawer-expanded="true"' in completed.stdout
     assert 'data-drawer-switched="Offline · First Aid · Nov 2026"' in completed.stdout

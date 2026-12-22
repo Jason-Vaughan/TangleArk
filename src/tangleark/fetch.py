@@ -1318,12 +1318,32 @@ def _open_archive_request(request: Request, *, source_url: str, timeout: float) 
     if urlsplit(source_url).scheme != "https":
         return urlopen(request, timeout=timeout)
     try:
-        return open_reviewed_url(
-            request,
-            timeout=timeout,
-            allowed_origins=KIWIX_ARCHIVE_ORIGINS,
-        )
+        return open_reviewed_url(request, timeout=timeout, allowed_origins=KIWIX_ARCHIVE_ORIGINS)
     except NetworkPolicyError as error:
+        # Derive the mirror path solely from the original registry object. Never use a
+        # rejected Location, a saved resume URL, or a checksum as a fallback source.
+        archive = re.fullmatch(
+            r"https://download[.]kiwix[.]org(/zim/[A-Za-z0-9_-]+/[A-Za-z0-9_.-]+[.]zim)",
+            source_url,
+        )
+        if error.reason == "origin_not_reviewed" and request.full_url == source_url and archive:
+            mirror = "https://ftp.nluug.nl/pub/kiwix" + archive.group(1)
+            LOGGER.info("Kiwix redirect refused, trying the reviewed NLUUG archive mirror")
+            # urllib adds the original Host header during the first attempt.
+            headers = {
+                name: value
+                for name, value in request.header_items()
+                if name.lower() in {"user-agent", "range", "if-range"}
+            }
+            retry = Request(mirror, headers=headers)
+            try:
+                return open_reviewed_url(
+                    retry, timeout=timeout, allowed_origins=KIWIX_ARCHIVE_ORIGINS
+                )
+            except NetworkPolicyError as rejected:
+                raise AcquisitionPolicyError(
+                    str(rejected), rejected_host=rejected.rejected_host, reason=rejected.reason
+                ) from rejected
         raise AcquisitionPolicyError(
             str(error), rejected_host=error.rejected_host, reason=error.reason
         ) from error

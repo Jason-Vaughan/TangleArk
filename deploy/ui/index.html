@@ -708,6 +708,12 @@
         color: var(--muted);
       }
 
+      #help-plans li {
+        line-height: 1.5;
+        margin-bottom: 0.6em;
+      }
+
+      #help-plans strong,
       #help-start strong,
       #help-content strong {
         color: var(--text);
@@ -1308,11 +1314,8 @@
 
           <section class="help-section help-view" id="help-plans" tabindex="-1" hidden>
             <h3>Coming soon</h3>
-            <p>These are planned capabilities, not controls or features in this release.</p>
-            <ul>
-              <li><strong>Maps and ARK mode:</strong> downloadable offline maps and guided operation for a deliberately isolated local network.</li>
-              <li><strong>Authenticated arm64 offline-update bundles:</strong> tracked in GitHub issue #18. Normal authenticated online updates already support arm64.</li>
-            </ul>
+            <p id="plans-status" role="status">Checking for upcoming features…</p>
+            <ul id="plans-list"></ul>
           </section>
 
           <section class="help-section help-view" id="help-start" tabindex="-1" hidden>
@@ -1809,6 +1812,43 @@
           return helpRouteIds.has(route) ? route : "";
         }
 
+        let refreshingPlans = false;
+        let plansShown = false;
+        async function refreshPlans() {
+          if (refreshingPlans) return;
+          refreshingPlans = true;
+          const status = document.querySelector("#plans-status");
+          const list = document.querySelector("#plans-list");
+          try {
+            const { items } = await settingsRequest("/coming-soon");
+            if (!Array.isArray(items) || items.length > 20) throw new Error();
+            const entries = items.map((item) => {
+              if (!boundedText(item?.title, 80) || !boundedText(item?.summary, 220)
+                  || !Number.isSafeInteger(item.number) || item.number < 1) throw new Error();
+              const entry = document.createElement("li");
+              const title = document.createElement("strong");
+              title.textContent = item.title + ":";
+              entry.append(title, " " + item.summary + " (#" + item.number + ")");
+              return entry;
+            });
+            list.replaceChildren(...entries);
+            status.textContent = entries.length
+              ? "These features are planned for future releases."
+              : "There are no upcoming features to show right now.";
+            plansShown = true;
+          } catch {
+            if (!plansShown) status.textContent = "Upcoming features are unavailable right now. Try again when connected.";
+          } finally {
+            refreshingPlans = false;
+          }
+        }
+
+        window.setInterval(() => {
+          if (helpDialog.open && !document.hidden && !document.querySelector("#help-plans").hidden) {
+            refreshPlans();
+          }
+        }, 60000);
+
         function showHelpRoute(route) {
           const target = helpViews.find((view) => view.id === route);
           if (!target) return;
@@ -1818,6 +1858,7 @@
             else topic.removeAttribute("aria-current");
           }
           target.scrollTop = 0;
+          if (route === "help-plans") refreshPlans();
         }
 
         function openHelp() {

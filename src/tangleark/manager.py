@@ -64,6 +64,7 @@ from tangleark.registry import (
     normalize_collection_identity,
     structured_version,
 )
+from tangleark.roadmap import Roadmap
 from tangleark.software_update import SoftwareUpdateControl, SoftwareUpdateError
 from tangleark.updates import UpdateCandidate, UpdateDiscoveryError, discover_updates
 
@@ -192,6 +193,9 @@ class ManagerState:
 
     def __init__(self, config: ManagerConfig) -> None:
         self.config = config
+        self.roadmap = Roadmap(
+            config.status_path.with_name("coming-soon.json"), offline=config.offline_mode
+        )
         self.operation_path = config.status_path.with_name("operation.json")
         self.operation, recovered_interruption = self._load_operation()
         self.lock = threading.Lock()
@@ -1430,6 +1434,9 @@ def _handler(state: ManagerState) -> type[BaseHTTPRequestHandler]:
                 return
             if path == "/manager.js":
                 self._send_asset(_manager_js(state.config), "text/javascript; charset=utf-8")
+                return
+            if path == "/api/coming-soon":
+                self._json(HTTPStatus.OK, state.roadmap.read())
                 return
             if path == "/api/onboarding":
                 try:

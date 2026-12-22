@@ -2622,3 +2622,22 @@ def test_active_proof_io_failure_restores_prior_version(
         state.set_active(key, "2026-10", active=True)
     assert attempts == [b"2026-10", b"2026-11"]
     assert active_version(root, key) == "2026-11"
+
+
+def test_coming_soon_projects_only_public_summary(manager_server: str, monkeypatch) -> None:
+    monkeypatch.setattr(
+        "tangleark.roadmap._issues",
+        lambda: [
+            {
+                "number": 9,
+                "state": "open",
+                "author_association": "OWNER",
+                "title": "Maps",
+                "body": "## What\n\nDownload regional maps.\n\n## Internal\nDetails",
+            }
+        ],
+    )
+    with urlopen(f"{manager_server}/api/coming-soon") as response:
+        assert json.load(response) == {
+            "items": [{"number": 9, "title": "Maps", "summary": "Download regional maps."}]
+        }

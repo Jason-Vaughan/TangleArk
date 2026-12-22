@@ -135,6 +135,24 @@ installation continues to support both x86_64 and arm64.
 
 ### Coming soon
 
+In connected mode, opening **Help → Coming soon** checks the public TangleArk GitHub
+issues through the local manager. The open panel checks the manager every minute.
+The manager checks GitHub at most once every 15 minutes while in use. It keeps the
+last successful list on disk for disconnected use. Offline mode makes no requests
+to GitHub. No repository token or reader information is sent.
+
+Use the **Planned feature** issue template. Open issues labeled `enhancement` from
+the owner, members, or collaborators appear here. Close an issue or remove its label
+to retire it. The reader shows up to 20 entries from the newest 100 matches.
+The original Wikipedia and library management milestones (#2 and #8) are already
+in the MVP and excluded. Pull requests and malformed entries are skipped.
+
+Under `## Coming soon`, put a short heading on its own line (80 characters maximum),
+then one plain sentence (220 characters maximum). Keep links, Markdown and technical
+details outside this section. Older issues use their title and the first sentence
+under `## What` or `## Goal`.
+
+
 Authenticated arm64 offline-update bundles are tracked in
 [GitHub issue #18](https://github.com/Jason-Vaughan/TangleArk/issues?q=is%3Aissue+18). Until that issue is
 closed in a release, arm64 operators must use the authenticated online update path.

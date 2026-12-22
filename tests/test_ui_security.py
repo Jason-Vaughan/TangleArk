@@ -113,13 +113,10 @@ def test_header_and_offline_help_keep_the_mvp_contract_local() -> None:
     assert "Available without internet" in INDEX
     assert 'href="#help-plans">Coming soon' in INDEX
     assert "Coming soon" in INDEX
-    assert "These are planned capabilities, not controls or features in this release." in INDEX
-    for future_capability in (
-        "Maps and ARK mode",
-        "Authenticated arm64 offline-update bundles",
-        "GitHub issue #18",
-    ):
-        assert future_capability in INDEX
+    assert 'settingsRequest("/coming-soon")' in INDEX
+    assert "These features are planned for future releases." in INDEX
+    assert "api.github.com" not in INDEX
+    assert "Maps and ARK mode" not in INDEX
     assert '<a href="#help-content">Manage libraries</a>' in INDEX
     assert 'id="help-open-libraries">Open Libraries</button>' in INDEX
     assert "WAN connection" not in INDEX

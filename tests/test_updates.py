@@ -178,12 +178,19 @@ def test_discovery_bounds_catalog_response_and_processes_enabled_registry() -> N
                 identity="beready.campaign.gov.uk_en_all",
                 version="2026-11a",
             )
+        elif "name=wikivoyage_en_all" in query or "name=wikibooks_en_all" in query:
+            name = "wikivoyage_en_all" if "name=wikivoyage_en_all" in query else "wikibooks_en_all"
+            body = _feed(name=name, flavour="nopic", identity=f"{name}_nopic", version="2027-01")
         else:
             body = _feed()
         return _Response(body, request.full_url)
 
     candidates = discover_updates(ROOT / "collections.yaml", opener=opener)
-    assert [candidate.version for candidate in candidates] == ["2026-11"]
+    assert [(item.collection_id, item.version) for item in candidates] == [
+        ("wikipedia_en_all_maxi", "2026-11"),
+        ("wikivoyage_en_all_nopic", "2027-01"),
+        ("wikibooks_en_all_nopic", "2027-01"),
+    ]
 
 
 def test_discovery_rejects_dtd_and_entity_expansion() -> None:

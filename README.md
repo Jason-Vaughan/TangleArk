@@ -144,7 +144,7 @@ to GitHub. No repository token or reader information is sent.
 Use the **Planned feature** issue template. Open issues labeled `enhancement` from
 the owner, members, or collaborators appear here. Close an issue or remove its label
 to retire it. The reader shows up to 20 entries from the newest 100 matches.
-The original Wikipedia and library management milestones (#2 and #8) are already
+The original Wikipedia and library management milestones are already
 in the MVP and excluded. Pull requests and malformed entries are skipped.
 
 Under `## Coming soon`, put a short heading on its own line (80 characters maximum),

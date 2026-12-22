@@ -42,6 +42,18 @@ Tests must not download production archives or contact private services.
 - Include the exact test commands and commit SHA in the pull request. Do not merge your own change
   when independent review is required.
 
+## Closing issues at publication
+
+Link each change to the issues it addresses. The release owner closes an issue as
+**completed** as soon as all its acceptance criteria are verified. If delivery is
+required, verify the published build first. A preview alone cannot satisfy a release
+requirement.
+
+At every publication, compare the shipped changes with the linked issues. Close any
+completed issues still open and verify their closed state on GitHub before reporting
+publication complete. Keep partial or unverified issues open and record what remains.
+This keeps **Help → Coming soon** in sync with delivered features.
+
 ## Fixture provenance
 
 The tracked ZIM fixture is generated only from repository-authored synthetic content. Its exact

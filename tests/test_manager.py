@@ -2403,24 +2403,24 @@ def test_library_drawer_uninstall_and_restore_in_chrome(tmp_path: Path, versione
         const active = find('#library-picker button[aria-pressed="true"]').parentElement;
         document.body.dataset.selectedBook = active.querySelector("[data-book-id]").dataset.bookId;
         const uninstall = Array.from(document.querySelectorAll(".library-card-actions button"))
-          .find(button => button.textContent === "Uninstall" && !button.disabled
+          .find(button => button.textContent === "Remove" && !button.disabled
             && button.closest(".library-card").dataset.libraryId === "practical_cooking");
         document.body.dataset.uninstall = String(Boolean(uninstall));
         active.querySelector(".library-action").click();
         window.confirm = () => true;
         if (document.body.dataset.selectedBook === "practical_cooking_2026-11") uninstall.click();
         else active.querySelector(".library-action").click();
-        const restore = () => find('#library-trash-items button:not(:disabled)');
+        const restore = () => Array.from(document.querySelectorAll(".library-card-actions button"))
+          .find(button => button.textContent === "Install" && !button.disabled
+            && document.body.dataset.selectedBook.includes(
+              button.closest(".library-card").dataset.libraryId));
         wait(() => restore() && options().length === 1, () => {
           const label = find('#brand-library').textContent;
           document.body.dataset.switched = String(label === options()[0].textContent);
-          const reinstall = Array.from(document.querySelectorAll(".library-card-actions button"))
-            .find(button => button.textContent === "Reinstall from Trash" && !button.disabled);
-          const card = reinstall.closest(".library-card");
-          document.body.dataset.reinstall = String(card.innerText.includes("In Trash")
-            && !card.innerText.includes("Download"));
-          if (document.body.dataset.selectedBook === "practical_cooking_2026-11") reinstall.click();
-          else restore().click();
+          const card = restore().closest(".library-card");
+          document.body.dataset.reinstall = String(card.innerText.includes("Available")
+            && !card.innerText.includes("Trash") && !card.innerText.includes("Download"));
+          restore().click();
           wait(() => remove() && options().length === 2,
             () => document.body.dataset.recovered = "yes");
         });

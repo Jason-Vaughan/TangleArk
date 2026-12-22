@@ -1135,11 +1135,6 @@
                 </div>
               </section>
               <p id="library-change" class="library-section-intro" role="status"></p>
-              <section id="library-trash" class="library-section" hidden>
-                <h3>Trash</h3>
-                <p class="library-section-intro">Kept locally for recovery. Restoring needs no download.</p>
-                <div id="library-trash-items"></div>
-              </section>
               <section class="library-section library-operation" id="library-operation" hidden
                        aria-labelledby="library-operation-title">
                 <h3 id="library-operation-title">Download status</h3>
@@ -1464,8 +1459,6 @@
         let authenticatedCatalog = new Map();
         let changingLibrary = false;
         const libraryChange = document.querySelector("#library-change");
-        const libraryTrash = document.querySelector("#library-trash");
-        const trashItems = document.querySelector("#library-trash-items");
         let authenticatedStatus = null;
         let protectedLibrariesLoading = true;
         let protectedLibrariesRequest = null;
@@ -2219,31 +2212,24 @@
         }
 
         function renderLibraryActions() {
-          trashItems.replaceChildren();
-          libraryTrash.hidden = true;
           for (const element of libraryPicker.querySelectorAll(".library-action")) element.remove();
           if (!actionGate("remove")) return;
           const busy = changingLibrary || protectedLibrariesLoading
             || authenticatedStatus.operation.state === "running";
           for (const library of publicLibraryProjection.libraries) {
             const life = authenticatedCatalog.get(library.id)?.lifecycle;
-            if (!life) continue;
+            if (!life || life.removed) continue;
             const bytes = formatBytes(life.size_bytes);
             const button = actionButton(
-              life.removed ? `Restore ${library.name} · ${bytes}` : `Remove library · ${bytes}`,
-              () => changeLibrary(library, life), busy || (!life.removed && !life.can_remove)
+              "Remove",
+              () => changeLibrary(library, life), busy || !life.can_remove
             );
             button.className = "library-action";
-            if (life.removed) {
-              trashItems.append(button);
-              libraryTrash.hidden = false;
-              continue;
-            }
             const option = Array.from(libraryPicker.querySelectorAll("button[data-book-id]"))
               .find((item) => matchesActiveBook(item.dataset.bookId, library, life));
             if (!option) continue;
             button.setAttribute("aria-label", `Remove library: ${library.name} · ${bytes}`);
-            if (!life.can_remove) button.textContent = "Keep one library online";
+            if (!life.can_remove) button.title = "Keep one library online";
             option.parentElement.append(button);
           }
         }
@@ -2255,14 +2241,14 @@
           const switching = !restore && matchesActiveBook(selectedLibrary?.bookId, library, life);
           const next = libraries.find((item) => item.bookId !== selectedLibrary?.bookId);
           const message = restore
-            ? `Restore ${library.name} (${size}) from Trash without downloading it again?`
-            : `Remove ${library.name} (${size}) from this reader? All versions move to recoverable Trash. `
-              + (life.shared ? "The shared archive stays on disk." : "Trash still uses disk space.")
+            ? `Install ${library.name} (${size}) using the local copy? No download is needed.`
+            : `Remove ${library.name} (${size}) from this reader? `
+              + (life.shared ? "The shared archive stays on disk." : "A local copy stays on disk.")
               + (switching && next ? ` The reader will switch to ${next.title}.` : "");
           if (!window.confirm(message)) return;
           changingLibrary = true;
           renderCatalog();
-          libraryChange.textContent = `${restore ? "Restoring" : "Removing"} ${library.name}…`;
+          libraryChange.textContent = `${restore ? "Installing" : "Removing"} ${library.name}…`;
           try {
             const result = await settingsRequest(restore ? "/libraries/restore" : "/libraries/uninstall", {
               method: "POST", body: JSON.stringify({ collection_id: library.id, revision: life.revision })
@@ -2277,7 +2263,7 @@
             }
             await loadLibraries();
             await refreshProtectedLibraries();
-            libraryChange.textContent = restore ? `${library.name} restored.` : `${library.name} moved to Trash. Restore it below.`;
+            libraryChange.textContent = restore ? `${library.name} installed.` : `${library.name} removed. Choose Install to add it again.`;
           } catch (error) {
             libraryChange.textContent = error.message;
           } finally {
@@ -2329,7 +2315,7 @@
                 ? authenticatedStatus.operation.phase || "Working"
                 : authenticatedStatus?.operation.state === "running"
                   ? "Another action is running"
-                : removed ? "In Trash"
+                : removed ? "Available"
                 : privateLibrary?.update_available
                   ? "Update available"
                   : installed ? "Installed" : "Available";
@@ -2385,14 +2371,21 @@
                 const lacksHeadroom = authenticatedStatus.capacity.free_bytes < library.size_bytes * 2;
                 if (privateLibrary?.lifecycle && actionGate("remove")) {
                   const life = privateLibrary.lifecycle;
+                  if (!removed && !life.can_remove) {
+                    const note = document.createElement("p");
+                    note.className = "library-card-meta";
+                    note.textContent = "Keep one library online.";
+                    card.append(note);
+                  }
                   actions.append(actionButton(
-                    removed ? "Reinstall from Trash" : life.can_remove ? "Uninstall" : "Keep one library online",
+                    removed ? "Install" : "Remove",
                     () => changeLibrary(library, life),
                     changingLibrary || protectedLibrariesLoading || (!removed && !life.can_remove)
                   ));
                 } else if (!installed && !removed && actionGate("install")) {
+                  if (lacksHeadroom) state.textContent = "Not enough free space";
                   actions.append(actionButton(
-                    lacksHeadroom ? "Not enough free space" : "Install",
+                    "Install",
                     () => performLibraryAction(library, "install"),
                     lacksHeadroom
                   ));
@@ -2447,7 +2440,7 @@
           }
           const choices = projection.libraries.filter((library) => !authenticatedCatalog.get(library.id)?.lifecycle);
           if (!choices.length) {
-            localInstallStatus.textContent = "All reviewed libraries are installed or in Trash.";
+            localInstallStatus.textContent = "No libraries need a local file.";
             return;
           }
           localInstallLibrary.replaceChildren(...choices.map((library) => {

@@ -74,12 +74,12 @@ local Unix socket. If `zimcheck` is outside `PATH`, pass its absolute path with
 
 Choose **Libraries** beside the active library name to select, install, or remove libraries
 and check the local snapshot date. The same control in Settings opens the drawer directly.
-Use **Install**, **Uninstall**, or **Reinstall from Trash** on the library's catalog card.
-You can also choose **Remove library** beside an installed title. Check the size before confirming.
+Use **Install** or **Remove** on the library's catalog card.
+You can also choose **Remove** beside an installed title. Check the size before confirming.
 The drawer checks for newly published, approved libraries when opened, after an update
 check, and every 30 seconds while visible. Adding an option does not download it.
 The reader switches away from a removed selection. Keep one library online for Kiwix.
-**Trash → Restore** returns all versions without downloading. The displayed size is the
+After removal, **Install** returns all versions without downloading. The displayed size is the
 library size. Recoverable files and shared archives still occupy disk space.
 
 For container deployments, the manager can use a host-owned Unix socket specified by

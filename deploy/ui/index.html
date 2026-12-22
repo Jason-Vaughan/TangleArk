@@ -680,6 +680,14 @@
         color: var(--muted);
       }
 
+      #help-content strong {
+        color: var(--text);
+      }
+
+      #help-content p {
+        line-height: 1.5;
+      }
+
       .safety-disclaimer {
         border-left: 4px solid var(--brand);
         border-radius: 12px;
@@ -1258,11 +1266,10 @@
 
           <section class="help-landing help-view" id="help-home" tabindex="-1">
             <h3>Available now</h3>
-            <p id="help-library-overview">TangleArk v0.1.2 can search and read the installed English Wikipedia snapshot without internet access. The Libraries drawer switches installed content, searches the reviewed catalog, and provides direct download or local-install actions when supported. TangleArk also creates a redacted support report without sending it anywhere.</p>
-            <p>Authenticated software updates are also available. Automatic checks are <strong>On</strong> by default; an administrator can choose <strong>On</strong> or <strong>Off</strong> and use <strong>Check now</strong> in Settings.</p>
+            <p id="help-library-overview">Choose a library to search and read offline.</p>
             <nav class="help-nav" aria-label="Available Help sections">
               <a href="#help-start">Getting started</a>
-              <a href="#help-content">Using installed content</a>
+              <a href="#help-content">Manage libraries</a>
               <a href="#help-safety">Safety</a>
               <a href="#help-troubleshooting">Troubleshooting</a>
               <a href="#help-support">Support report</a>
@@ -1284,10 +1291,13 @@
           </section>
 
           <section class="help-section help-view" id="help-content" tabindex="-1" hidden>
-            <h3>Use installed content</h3>
-            <p id="help-library-selector">Use the library selector when more than one archive is already installed. Wikipedia is the selected offline library.</p>
-            <p id="help-library-manager">When local Settings are available, an administrator can check the reviewed Wikipedia catalog, install a validated snapshot, activate an installed snapshot, or restore an older installed snapshot. Those library actions are separate from TangleArk software upgrades.</p>
-            <p id="help-library-backup">Keep backups on storage separate from the TangleArk host. The installed Wikipedia snapshot remains readable without a WAN connection.</p>
+            <h3>Manage libraries</h3>
+            <p id="help-library-selector">Open <strong>Libraries</strong> at the top of the page.</p>
+            <p>To switch, choose a title under <strong>Installed libraries</strong>. Your next search will use that library.</p>
+            <p>Under <strong>Available libraries</strong>, find a title and choose <strong>Install</strong>. Downloads continue if you close the drawer.</p>
+            <p>Choose <strong>Remove</strong> beside a title to take it off the list. A copy stays on disk so you can install it again without downloading it. One library must stay installed.</p>
+            <p>Choose <strong>Check for updates</strong>, then <strong>Update</strong> beside any library you want to refresh.</p>
+            <button class="help-back" type="button" id="help-open-libraries">Open Libraries</button>
           </section>
 
           <section class="help-section safety-disclaimer help-view" id="help-safety" tabindex="-1" hidden>
@@ -1300,7 +1310,8 @@
             <ul>
               <li>If search is unavailable, confirm that an archive is installed and reload the page.</li>
               <li>If an article is missing, the installed snapshot may not include it.</li>
-              <li>If content looks old, check the snapshot month in the header.</li>
+              <li>To check for newer content, open <strong>Libraries</strong> and choose <strong>Check for updates</strong>.</li>
+              <li>Keep backups on a separate drive so you can recover your libraries if this device fails.</li>
               <li>TangleArk uses Kiwix/OpenZIM archives and keeps article content inside a restricted reader.</li>
             </ul>
           </section>
@@ -1455,8 +1466,6 @@
         const helpBack = document.querySelector("#help-back");
         const helpLibraryOverview = document.querySelector("#help-library-overview");
         const helpLibrarySelector = document.querySelector("#help-library-selector");
-        const helpLibraryManager = document.querySelector("#help-library-manager");
-        const helpLibraryBackup = document.querySelector("#help-library-backup");
         const helpViews = Array.from(helpDialog.querySelectorAll(".help-view"));
         const helpRouteIds = new Set(helpViews.map((view) => view.id));
         const supportForm = document.querySelector("#support-form");
@@ -2832,10 +2841,8 @@
             summary: isWikipedia && library.articleCount >= 1_000_000
               ? "Millions of articles, available offline."
               : `${articleCount}, available offline.`,
-            overview: `TangleArk v0.1.2 can search and read the installed ${searchName} snapshot without internet access. The Libraries drawer switches installed content, searches the reviewed catalog, and provides direct download or local-install actions when supported. TangleArk also creates a redacted support report without sending it anywhere.`,
-            selector: `Use the library selector when more than one archive is already installed. ${title} is the selected offline library.`,
-            manager: `When local Settings are available, an administrator can check the reviewed ${title} catalog, install a validated snapshot, activate an installed snapshot, or restore an older installed snapshot. Those library actions are separate from TangleArk software upgrades.`,
-            backup: `Keep backups on storage separate from the TangleArk host. The installed ${title} snapshot remains readable without a WAN connection.`
+            overview: `You can search and read ${title} offline.`,
+            selector: `Your current library is ${title}.`
           };
         }
 
@@ -2857,8 +2864,6 @@
           librarySummary.textContent = copy.summary;
           helpLibraryOverview.textContent = copy.overview;
           helpLibrarySelector.textContent = copy.selector;
-          helpLibraryManager.textContent = copy.manager;
-          helpLibraryBackup.textContent = copy.backup;
           if (library.version) {
             const snapshot = readableMonth(library.version[1], library.version[2]);
             archiveStatus.textContent = `Offline · ${library.title} · ${snapshot}`;
@@ -2879,6 +2884,8 @@
 
         function showFreshInstall() {
           selectedLibrary = null;
+          helpLibraryOverview.textContent = "Install a library to start reading offline.";
+          helpLibrarySelector.textContent = "Open Libraries to choose your first title.";
           brandLibrary.textContent = "No library installed";
           brandLibrary.hidden = false;
           document.title = "TangleArk Offline Libraries";
@@ -2950,6 +2957,8 @@
             unavailable.className = "library-empty";
             unavailable.textContent = "Installed libraries are unavailable.";
             libraryPicker.replaceChildren(unavailable);
+            helpLibraryOverview.textContent = "TangleArk couldn’t load your installed libraries.";
+            helpLibrarySelector.textContent = "Reload the page to try loading your libraries again.";
             brandLibrary.textContent = "Library unavailable";
             brandLibrary.hidden = false;
             libraryMenuLabel.textContent = "Libraries";
@@ -2970,7 +2979,13 @@
           event.preventDefault();
           closeHelp();
         });
-        helpDialog.addEventListener("close", () => helpButton.focus());
+        document.querySelector("#help-open-libraries").addEventListener("click", () => {
+          closeHelp();
+          libraryMenu.open = true;
+        });
+        helpDialog.addEventListener("close", () => {
+          if (!libraryMenu.open) helpButton.focus();
+        });
         window.addEventListener("hashchange", openHelpFromLocation);
         supportForm.addEventListener("submit", previewSupportReport);
         supportForm.addEventListener("input", () => {

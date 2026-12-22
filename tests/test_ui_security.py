@@ -120,7 +120,9 @@ def test_header_and_offline_help_keep_the_mvp_contract_local() -> None:
         "GitHub issue #18",
     ):
         assert future_capability in INDEX
-    assert "The Libraries drawer switches installed content" in INDEX
+    assert '<a href="#help-content">Manage libraries</a>' in INDEX
+    assert 'id="help-open-libraries">Open Libraries</button>' in INDEX
+    assert "WAN connection" not in INDEX
     assert "Downloadable libraries:</strong>" not in INDEX
     assert 'aria-label="Coming soon Help sections"' not in INDEX
     assert '<a href="#help-software-updates">Software updates</a>' in INDEX
@@ -181,7 +183,8 @@ def test_help_keyboard_focus_and_responsive_header_contracts() -> None:
     assert "last.focus()" in focus_trap
     assert "first.focus()" in focus_trap
     assert 'if (event.key !== "Escape") return;' in INDEX
-    assert 'helpDialog.addEventListener("close", () => helpButton.focus())' in INDEX
+    assert 'helpDialog.addEventListener("close",' in INDEX
+    assert "if (!libraryMenu.open) helpButton.focus();" in INDEX
     assert 'title="Select, install, or remove libraries"' in INDEX
     assert 'class="archive-pill"' not in INDEX
     assert INDEX.index('id="library-drawer"') < INDEX.index('id="archive-status"')
@@ -2457,9 +2460,19 @@ def test_reader_copy_tracks_selected_catalog_library_in_a_real_browser(
         document.body.dataset.copyOverview = document.querySelector(
           "#help-library-overview"
         ).textContent;
-        document.body.dataset.copyManager = document.querySelector(
-          "#help-library-manager"
+        document.body.dataset.copySelector = document.querySelector(
+          "#help-library-selector"
         ).textContent;
+        document.querySelector("#help-button").click();
+        document.querySelector('a[href="#help-content"]').click();
+        document.querySelector("#help-open-libraries").click();
+        setTimeout(() => {{
+          document.body.dataset.helpOpenedLibraries = String(
+            !document.querySelector("#help-dialog").open
+            && document.querySelector("#library-menu").open
+            && document.activeElement.id === "library-menu-close"
+          );
+        }}, 200);
       }}, 1000);
     </script>"""
     instrumented = INDEX.replace("</body>", f"{probe}</body>").encode()
@@ -2525,8 +2538,9 @@ def test_reader_copy_tracks_selected_catalog_library_in_a_real_browser(
     assert f'data-copy-summary="{expected_summary}"' in completed.stdout
     selected = "Based Cooking" if catalog_state != "wikipedia-only" else "Wikipedia"
     assert f'data-copy-status="Offline · {selected} · Nov 2026"' in completed.stdout
-    assert f"installed {expected_prompt.removeprefix('Search ')} snapshot" in completed.stdout
-    assert f"reviewed {selected} catalog" in completed.stdout
+    assert f'data-copy-overview="You can search and read {selected} offline.' in completed.stdout
+    assert f'data-copy-selector="Your current library is {selected}."' in completed.stdout
+    assert 'data-help-opened-libraries="true"' in completed.stdout
 
 
 @pytest.mark.skipif(

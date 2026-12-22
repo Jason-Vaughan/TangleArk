@@ -2261,7 +2261,7 @@
               + (switching && next ? ` The reader will switch to ${next.title}.` : "");
           if (!window.confirm(message)) return;
           changingLibrary = true;
-          renderLibraryActions();
+          renderCatalog();
           libraryChange.textContent = `${restore ? "Restoring" : "Removing"} ${library.name}…`;
           try {
             const result = await settingsRequest(restore ? "/libraries/restore" : "/libraries/uninstall", {
@@ -2282,7 +2282,7 @@
             libraryChange.textContent = error.message;
           } finally {
             changingLibrary = false;
-            renderLibraryActions();
+            renderCatalog();
             libraryMenuClose.focus({ preventScroll: true });
           }
         }
@@ -2383,7 +2383,13 @@
                 // Protected state is still loading; render direct controls after it arrives.
               } else {
                 const lacksHeadroom = authenticatedStatus.capacity.free_bytes < library.size_bytes * 2;
-                if (!installed && !removed && actionGate("install")) {
+                if (removed && actionGate("remove")) {
+                  actions.append(actionButton(
+                    "Reinstall from Trash",
+                    () => changeLibrary(library, privateLibrary.lifecycle),
+                    changingLibrary || protectedLibrariesLoading
+                  ));
+                } else if (!installed && !removed && actionGate("install")) {
                   actions.append(actionButton(
                     lacksHeadroom ? "Not enough free space" : "Download",
                     () => performLibraryAction(library, "install"),

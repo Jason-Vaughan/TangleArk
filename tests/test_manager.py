@@ -2408,7 +2408,13 @@ def test_library_drawer_uninstall_and_restore_in_chrome(tmp_path: Path, versione
         wait(() => restore() && options().length === 1, () => {
           const label = find('#brand-library').textContent;
           document.body.dataset.switched = String(label === options()[0].textContent);
-          find('#library-trash-items button').click();
+          const reinstall = Array.from(document.querySelectorAll(".library-card-actions button"))
+            .find(button => button.textContent === "Reinstall from Trash" && !button.disabled);
+          const card = reinstall.closest(".library-card");
+          document.body.dataset.reinstall = String(card.innerText.includes("In Trash")
+            && !card.innerText.includes("Download"));
+          if (document.body.dataset.selectedBook === "practical_cooking_2026-11") reinstall.click();
+          else restore().click();
           wait(() => remove() && options().length === 2,
             () => document.body.dataset.recovered = "yes");
         });
@@ -2475,6 +2481,7 @@ def test_library_drawer_uninstall_and_restore_in_chrome(tmp_path: Path, versione
     assert events == ["/settings/api/libraries/uninstall", "/settings/api/libraries/restore"]
     if versioned:
         assert 'data-selected-book="practical_cooking_2026-11"' in result.stdout
+    assert 'data-reinstall="true"' in result.stdout
     assert 'data-wiki="installed"' in result.stdout
     assert 'data-switched="true"' in result.stdout
     assert 'data-recovered="yes"' in result.stdout

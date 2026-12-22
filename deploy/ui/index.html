@@ -2134,11 +2134,11 @@
           let payload;
           if (action === "install" || action === "update") {
             path = "/libraries/install";
-            payload = {
-              collection_id: library.id,
-              target_version: library.version,
-              target_size_bytes: library.size_bytes
-            };
+            payload = { collection_id: library.id };
+            if (action === "update") {
+              payload.target_version = library.version;
+              payload.target_size_bytes = library.size_bytes;
+            }
           } else if (action === "remove" && snapshot?.removable) {
             const confirmed = window.confirm(
               `Remove ${library.name} ${snapshot.version}? This moves ${formatBytes(snapshot.size_bytes)} to recoverable local trash.`
@@ -2197,7 +2197,7 @@
             if (!Array.isArray(result?.updates)) {
               throw new Error("Settings returned an unsupported update-check response.");
             }
-            await refreshProtectedLibraries();
+            if (!await refreshProtectedLibraries()) throw new Error("Could not refresh the library catalog.");
             libraryCatalogStatus.textContent = result.updates.length
               ? `${result.updates.length} content update${result.updates.length === 1 ? "" : "s"} available.`
               : "Library content is up to date.";
@@ -2383,15 +2383,16 @@
                 // Protected state is still loading; render direct controls after it arrives.
               } else {
                 const lacksHeadroom = authenticatedStatus.capacity.free_bytes < library.size_bytes * 2;
-                if (removed && actionGate("remove")) {
+                if (privateLibrary?.lifecycle && actionGate("remove")) {
+                  const life = privateLibrary.lifecycle;
                   actions.append(actionButton(
-                    "Reinstall from Trash",
-                    () => changeLibrary(library, privateLibrary.lifecycle),
-                    changingLibrary || protectedLibrariesLoading
+                    removed ? "Reinstall from Trash" : life.can_remove ? "Uninstall" : "Keep one library online",
+                    () => changeLibrary(library, life),
+                    changingLibrary || protectedLibrariesLoading || (!removed && !life.can_remove)
                   ));
                 } else if (!installed && !removed && actionGate("install")) {
                   actions.append(actionButton(
-                    lacksHeadroom ? "Not enough free space" : "Download",
+                    lacksHeadroom ? "Not enough free space" : "Install",
                     () => performLibraryAction(library, "install"),
                     lacksHeadroom
                   ));
@@ -2577,13 +2578,23 @@
           renderLocalInstall();
           protectedLibrariesRequest = (async () => {
             try {
-              const [rawStatus, rawCatalog] = await Promise.all([
-                settingsRequest("/status"),
-                settingsRequest("/libraries")
+              const [projection, statusResult, catalogResult] = await Promise.allSettled([
+                readLibraryProjection(), settingsRequest("/status"), settingsRequest("/libraries")
               ]);
+              publicLibraryProjection = projection.status === "fulfilled" ? projection.value : null;
+              libraryCatalogSearch.hidden = !publicLibraryProjection;
+              libraryCatalogSearch.disabled = !publicLibraryProjection;
+              if (!publicLibraryProjection) throw new Error("Catalog actions are unavailable.");
+              libraryCatalogIntro.textContent = "Search and manage the reviewed catalog here.";
+              if (statusResult.status === "rejected") throw statusResult.reason;
+              if (catalogResult.status === "rejected") throw catalogResult.reason;
+              const rawStatus = statusResult.value;
+              const rawCatalog = catalogResult.value;
               const statusPayload = protectedStatus(rawStatus);
               const catalogPayload = protectedCatalog(rawCatalog);
               if (!statusPayload || !catalogPayload) throw new Error("Settings returned an unsupported library contract.");
+              const inventoryChanged = authenticatedStatus
+                && JSON.stringify([...authenticatedCatalog]) !== JSON.stringify([...catalogPayload]);
               authenticatedStatus = statusPayload;
               authenticatedCatalog = catalogPayload;
               renderLibraryOperation(statusPayload.operation, statusPayload.transfer);
@@ -2615,8 +2626,8 @@
                   : "The library operation was cancelled.");
               } else if (operation.state === "succeeded") {
                 libraryCatalogStatus.textContent = operation.detail || "Library operation completed and the catalog is ready.";
-                loadLibraries();
               }
+              if (inventoryChanged || operation.state === "succeeded") await loadLibraries();
               return true;
             } catch (error) {
               authenticatedStatus = null;
@@ -2657,27 +2668,31 @@
           }
         }
 
-        async function loadLibraryProjection() {
-          publicLibraryProjection = null;
-          libraryCatalogSearch.hidden = true;
-          libraryCatalogSearch.disabled = true;
-          libraryCatalogGroups.replaceChildren();
-          libraryCatalogStatus.textContent = "Catalog actions are unavailable.";
+        async function readLibraryProjection() {
+          const response = await fetch("/status/libraries.json", {
+            cache: "no-store",
+            headers: { Accept: "application/json" }
+          });
+          if (!response.ok) throw new Error("Catalog actions are unavailable.");
+          const text = await readBoundedText(response, maxLibraryProjectionBytes, "Library projection");
+          const projection = libraryProjection(JSON.parse(text));
+          if (!projection?.capabilities.catalog) throw new Error("Catalog actions are unavailable.");
+          return projection;
+        }
+
+        async function checkPublishedLibraries() {
+          if (!libraryMenu.open || document.hidden || changingLibrary || protectedLibrariesLoading
+              || localUploadController || authenticatedStatus?.operation.state === "running") return;
           try {
-            const response = await fetch("/status/libraries.json", {
-              cache: "no-store",
-              headers: { Accept: "application/json" }
-            });
-            if (!response.ok) return;
-            const text = await readBoundedText(response, maxLibraryProjectionBytes, "Library projection");
-            const projection = libraryProjection(JSON.parse(text));
-            if (!projection?.capabilities.catalog) return;
-            publicLibraryProjection = projection;
-            libraryCatalogIntro.textContent = "Search and manage the reviewed catalog here.";
-            libraryCatalogSearch.hidden = false;
-            libraryCatalogSearch.disabled = false;
-            renderCatalog();
-            renderLocalInstall();
+            const [next, inventory] = await Promise.all([
+              readLibraryProjection(), settingsRequest("/libraries")
+            ]);
+            const nextCatalog = protectedCatalog(inventory);
+            if (!authenticatedStatus || !nextCatalog
+                || JSON.stringify([...nextCatalog]) !== JSON.stringify([...authenticatedCatalog])
+                || JSON.stringify(next) !== JSON.stringify(publicLibraryProjection)) {
+              await refreshProtectedLibraries();
+            }
           } catch (error) {
             console.error(error);
           }
@@ -3059,8 +3074,8 @@
 
         loadLibraries();
         loadManagerStatus();
-        const libraryProjectionReady = loadLibraryProjection();
-        libraryProjectionReady.then(refreshProtectedLibraries);
+        refreshProtectedLibraries();
+        window.setInterval(checkPublishedLibraries, 30000);
 
         libraryMenuClose.addEventListener("click", () => {
           libraryMenu.open = false;
@@ -3070,7 +3085,7 @@
           libraryMenuLabel.setAttribute("aria-expanded", String(libraryMenu.open));
           if (libraryMenu.open) {
             libraryMenuClose.focus({ preventScroll: true });
-            libraryProjectionReady.then(refreshProtectedLibraries);
+            refreshProtectedLibraries();
           }
         });
         libraryMenu.addEventListener("keydown", (event) => {
@@ -3144,6 +3159,10 @@
               failed: "Library update is paused"
             };
             const state = update.state;
+            if (state === "ready" && updatePanel.dataset.state && updatePanel.dataset.state !== state) {
+              loadLibraries();
+              refreshProtectedLibraries();
+            }
             updatePanel.dataset.state = state;
             updatePanel.hidden = state === "ready";
             if (state === "ready") return;

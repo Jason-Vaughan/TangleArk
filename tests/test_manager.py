@@ -2397,13 +2397,19 @@ def test_library_drawer_uninstall_and_restore_in_chrome(tmp_path: Path, versione
       const remove = () => find('#library-picker .library-action:not(:disabled)');
       wait(() => remove() && options().length === 2, () => {
         const wiki = find('[data-library-id="wikipedia_en_all_maxi"]');
-        document.body.dataset.wiki = wiki.innerText.includes("Download")
+        document.body.dataset.wiki = Array.from(wiki.querySelectorAll("button")).some(
+          button => ["Download", "Install"].includes(button.textContent))
           ? "duplicate" : "installed";
         const active = find('#library-picker button[aria-pressed="true"]').parentElement;
         document.body.dataset.selectedBook = active.querySelector("[data-book-id]").dataset.bookId;
+        const uninstall = Array.from(document.querySelectorAll(".library-card-actions button"))
+          .find(button => button.textContent === "Uninstall" && !button.disabled
+            && button.closest(".library-card").dataset.libraryId === "practical_cooking");
+        document.body.dataset.uninstall = String(Boolean(uninstall));
         active.querySelector(".library-action").click();
         window.confirm = () => true;
-        active.querySelector(".library-action").click();
+        if (document.body.dataset.selectedBook === "practical_cooking_2026-11") uninstall.click();
+        else active.querySelector(".library-action").click();
         const restore = () => find('#library-trash-items button:not(:disabled)');
         wait(() => restore() && options().length === 1, () => {
           const label = find('#brand-library').textContent;
@@ -2481,6 +2487,7 @@ def test_library_drawer_uninstall_and_restore_in_chrome(tmp_path: Path, versione
     assert events == ["/settings/api/libraries/uninstall", "/settings/api/libraries/restore"]
     if versioned:
         assert 'data-selected-book="practical_cooking_2026-11"' in result.stdout
+    assert 'data-uninstall="true"' in result.stdout
     assert 'data-reinstall="true"' in result.stdout
     assert 'data-wiki="installed"' in result.stdout
     assert 'data-switched="true"' in result.stdout

@@ -1402,7 +1402,7 @@ def test_download_runs_directly_without_settings_credentials() -> None:
     probe = """<script>
       const startDirectFlow = () => {
         const download = Array.from(document.querySelectorAll(".library-card button"))
-          .find((button) => button.textContent === "Download");
+          .find((button) => button.textContent === "Install");
         if (!download) {
           setTimeout(startDirectFlow, 50);
           return;
@@ -1705,7 +1705,7 @@ def test_unified_libraries_drawer_runs_direct_actions_and_gates_capabilities() -
             },
         ]
     }
-    # Cooking must be absent from the reader for the Download exercise.
+    # Cooking must be absent from the reader for the Install exercise.
     catalog = b"""<?xml version='1.0'?><feed xmlns='http://www.w3.org/2005/Atom'>
       <entry><title>First Aid</title><language>eng</language><articleCount>321</articleCount>
       <link type='text/html' href='/content/first_aid_en_all_2026-11/'/></entry>
@@ -1740,7 +1740,7 @@ def test_unified_libraries_drawer_runs_direct_actions_and_gates_capabilities() -
             ".library-card-meta"
           ).textContent;
           Array.from(cooking.querySelectorAll("button"))
-            .find((button) => button.textContent === "Download").click();
+            .find((button) => button.textContent === "Install").click();
           setTimeout(() => {
             document.body.dataset.drawerCredentialUi = String(Boolean(
               document.querySelector('#library-auth, input[type="password"]')
@@ -1898,7 +1898,7 @@ def test_unified_libraries_drawer_runs_direct_actions_and_gates_capabilities() -
                     state="running",
                     action="install",
                     collection_id=payload["collection_id"],
-                    version=payload["target_version"],
+                    version=projection["libraries"][0]["version"],
                     phase="receiving",
                     expected_bytes=None,
                     received_bytes=0,
@@ -1906,6 +1906,14 @@ def test_unified_libraries_drawer_runs_direct_actions_and_gates_capabilities() -
                 )
                 self._json({"operation": operation}, status=202)
             elif path == "/settings/api/libraries/check-updates":
+                projection["libraries"].append(
+                    dict(
+                        projection["libraries"][0], id="gardening", identity="garden", name="Garden"
+                    )
+                )
+                protected_libraries["libraries"].append(
+                    dict(protected_libraries["libraries"][0], id="gardening", identity="garden")
+                )
                 self._json(
                     {
                         "updates": [
@@ -1961,6 +1969,7 @@ def test_unified_libraries_drawer_runs_direct_actions_and_gates_capabilities() -
     assert 'data-drawer-cancel="true"' in completed.stdout
     assert 'data-drawer-update="Update available"' in completed.stdout
     assert 'data-drawer-remove="true"' in completed.stdout
+    assert 'data-library-id="gardening"' in completed.stdout
     assert 'data-drawer-closed="true"' in completed.stdout
     assert 'data-drawer-focus="library-menu-label"' in completed.stdout
     install = next(
@@ -1974,6 +1983,7 @@ def test_unified_libraries_drawer_runs_direct_actions_and_gates_capabilities() -
         for request in requests
         if request["path"] == "/settings/api/libraries/check-updates"
     )
+    assert json.loads(install["body"]) == {"collection_id": "practical_cooking"}
     assert install["origin"] == expected_origin
     assert remove["origin"] == expected_origin
     assert update_check["origin"] == expected_origin

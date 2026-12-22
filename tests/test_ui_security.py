@@ -2996,8 +2996,12 @@ def test_help_deep_links_and_inline_topics_work_from_the_offline_local_shell() -
         } else finish();
       }
       if (changed) {
-        window.addEventListener("hashchange", () => verify(changed), {once: true});
-        location.hash = "#" + changed;
+        // During page load Chrome can replace the current history entry for a hash change.
+        // Start the post-load scenario in a new task after the load event has completed.
+        window.addEventListener("load", () => setTimeout(() => {
+          window.addEventListener("hashchange", () => verify(changed), {once: true});
+          location.hash = "#" + changed;
+        }, 0), {once: true});
       } else verify(location.hash.slice(1));
     </script>"""
     instrumented = INDEX.replace("</body>", f"{probe}</body>").encode()

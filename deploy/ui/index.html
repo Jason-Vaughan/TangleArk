@@ -570,7 +570,9 @@
 
       .help-dialog {
         width: min(760px, calc(100% - 32px));
-        max-height: min(820px, calc(100vh - 32px));
+        max-height: min(820px, calc(100dvh - 32px));
+        margin: max(16px, min(7dvh, (100dvh - 820px) / 2)) auto auto;
+        overflow: hidden;
         border: 1px solid var(--border);
         border-radius: 20px;
         padding: 0;
@@ -585,7 +587,10 @@
       }
 
       .help-dialog-content {
-        padding: clamp(22px, 5vw, 40px);
+        display: flex;
+        flex-direction: column;
+        max-height: inherit;
+        padding: clamp(16px, 4vw, 32px);
       }
 
       .help-dialog-header {
@@ -593,7 +598,7 @@
         align-items: flex-start;
         justify-content: space-between;
         gap: 20px;
-        margin-bottom: 24px;
+        margin-bottom: 16px;
       }
 
       .help-dialog-header h2 {
@@ -613,7 +618,7 @@
         font-size: 1.2rem;
       }
 
-      .help-back {
+      .help-action {
         min-height: 42px;
         margin: 0 0 20px;
         padding: 8px 13px;
@@ -625,34 +630,25 @@
         font-weight: 650;
       }
 
-      .help-back[hidden],
       .help-view[hidden] {
         display: none;
       }
 
-      .help-landing h3 {
-        margin: 26px 0 8px;
-        font-size: 1.3rem;
+      .help-dialog-header,
+      .help-landing {
+        flex: none;
       }
 
-      .help-landing h3:first-child {
-        margin-top: 0;
-      }
-
-      .help-landing p,
-      .help-landing li {
+      .help-landing p {
         color: var(--muted);
-      }
-
-      .help-landing strong {
-        color: var(--text);
+        margin: 0 0 16px;
       }
 
       .help-nav {
         display: flex;
         flex-wrap: wrap;
         gap: 8px;
-        margin: 0 0 28px;
+        margin: 0;
       }
 
       .help-nav a {
@@ -665,14 +661,46 @@
         text-decoration: none;
       }
 
+      .help-nav a:hover {
+        background: var(--surface-strong);
+      }
+
+      .help-nav a[aria-current] {
+        background: var(--brand-soft);
+        border-color: var(--brand);
+        color: var(--brand);
+      }
+
       .help-section {
-        margin-top: 30px;
-        scroll-margin-top: 20px;
+        margin-top: 20px;
+        overflow: auto;
+        overscroll-behavior: contain;
+        overflow-wrap: anywhere;
       }
 
       .help-section h3 {
-        margin-bottom: 8px;
+        margin: 0 0 8px;
         font-size: 1.2rem;
+      }
+
+      .help-section > :last-child {
+        margin-bottom: 0;
+      }
+
+      @media (max-width: 500px) {
+        .help-nav { gap: 6px; }
+        .help-nav a { padding: 7px 9px; font-size: 0.82rem; }
+        .help-dialog-header .eyebrow { display: none; }
+      }
+
+      @media (max-height: 600px) {
+        .help-dialog-content { padding: 12px; }
+        .help-dialog-header { margin-bottom: 8px; }
+        .help-dialog-header h2 { font-size: 1.5rem; }
+        .help-dialog-header .eyebrow, .help-landing p { display: none; }
+        .help-nav { flex-wrap: nowrap; overflow-x: auto; padding: 4px; }
+        .help-nav a { white-space: nowrap; }
+        .help-section { margin-top: 10px; }
       }
 
       .help-section p,
@@ -1094,7 +1122,7 @@
 
         .help-dialog {
           width: calc(100% - 18px);
-          max-height: calc(100vh - 18px);
+          max-height: calc(100dvh - 32px);
         }
 
         .reader-toolbar {
@@ -1262,10 +1290,7 @@
             <button class="dialog-close" id="help-close" type="button" aria-label="Close Help">×</button>
           </header>
 
-          <button class="help-back" id="help-back" type="button" hidden>← Back</button>
-
-          <section class="help-landing help-view" id="help-home" tabindex="-1">
-            <h3>Available now</h3>
+          <div class="help-landing" id="help-home">
             <p id="help-library-overview">Choose a library to search and read offline.</p>
             <nav class="help-nav" aria-label="Available Help sections">
               <a href="#help-start">Getting started</a>
@@ -1275,8 +1300,11 @@
               <a href="#help-support">Support report</a>
               <a href="#help-software-updates">Software updates</a>
               <a href="#help-about">About TangleArk</a>
+              <a href="#help-plans">Coming soon</a>
             </nav>
+          </div>
 
+          <section class="help-section help-view" id="help-plans" tabindex="-1" hidden>
             <h3>Coming soon</h3>
             <p>These are planned capabilities, not controls or features in this release.</p>
             <ul>
@@ -1297,7 +1325,7 @@
             <p>Under <strong>Available libraries</strong>, find a title and choose <strong>Install</strong>. Downloads continue if you close the drawer.</p>
             <p>Choose <strong>Remove</strong> beside a title to take it off the list. A copy stays on disk so you can install it again without downloading it. One library must stay installed.</p>
             <p>Choose <strong>Check for updates</strong>, then <strong>Update</strong> beside any library you want to refresh.</p>
-            <button class="help-back" type="button" id="help-open-libraries">Open Libraries</button>
+            <button class="help-action" type="button" id="help-open-libraries">Open Libraries</button>
           </section>
 
           <section class="help-section safety-disclaimer help-view" id="help-safety" tabindex="-1" hidden>
@@ -1463,7 +1491,7 @@
         const helpDialog = document.querySelector("#help-dialog");
         const helpTitle = document.querySelector("#help-title");
         const helpClose = document.querySelector("#help-close");
-        const helpBack = document.querySelector("#help-back");
+        const helpTopics = Array.from(helpDialog.querySelectorAll(".help-nav a"));
         const helpLibraryOverview = document.querySelector("#help-library-overview");
         const helpLibrarySelector = document.querySelector("#help-library-selector");
         const helpViews = Array.from(helpDialog.querySelectorAll(".help-view"));
@@ -1493,8 +1521,6 @@
         let localUploadRequestId = null;
         let localCancelRequested = false;
         let pendingSupportReport = "";
-        let currentHelpRoute = "";
-        let helpViewStack = [];
 
         function canonicalContentURL(candidate) {
           if (typeof candidate !== "string" || !candidate || candidate !== candidate.trim()) return null;
@@ -1773,44 +1799,29 @@
 
         function helpRouteFromLocation() {
           const route = window.location.hash.slice(1);
+          if (route === "help-home") return "help-start";
           return helpRouteIds.has(route) ? route : "";
         }
 
-        function showHelpRoute(route, { focus = true, restoreFocus = null } = {}) {
+        function showHelpRoute(route) {
           const target = helpViews.find((view) => view.id === route);
-          if (!target) return false;
-          helpViews.forEach((view) => {
-            view.hidden = view !== target;
-          });
-          currentHelpRoute = route;
-          helpBack.hidden = route === "help-home";
-          if (!focus) return true;
-          if (route === "help-home") {
-            (restoreFocus || helpTitle).focus({ preventScroll: true });
-            if (restoreFocus) {
-              setTimeout(() => {
-                if (currentHelpRoute === "help-home" && helpDialog.open) {
-                  restoreFocus.focus({ preventScroll: true });
-                }
-              }, 0);
-            }
-          } else {
-            target.focus({ preventScroll: true });
+          if (!target) return;
+          for (const view of helpViews) view.hidden = view !== target;
+          for (const topic of helpTopics) {
+            if (topic.hash === `#${route}`) topic.setAttribute("aria-current", "true");
+            else topic.removeAttribute("aria-current");
           }
-          return true;
+          target.scrollTop = 0;
         }
 
         function openHelp() {
           if (helpDialog.open) return;
-          helpViewStack = [{ route: "help-home", invoker: null }];
+          showHelpRoute("help-start");
           helpDialog.showModal();
-          showHelpRoute("help-home", { focus: false });
           helpTitle.focus();
         }
 
         function closeHelp() {
-          helpViewStack = [];
-          currentHelpRoute = "";
           if (helpDialog.open) helpDialog.close();
           helpButton.focus();
         }
@@ -1821,27 +1832,18 @@
           const route = link.hash.slice(1);
           if (!helpRouteIds.has(route)) return;
           event.preventDefault();
-          helpViewStack.push({ route, invoker: link });
           showHelpRoute(route);
-        }
-
-        function backHelp() {
-          if (helpViewStack.length <= 1) return;
-          const departed = helpViewStack.pop();
-          const previous = helpViewStack.at(-1);
-          showHelpRoute(previous.route, { restoreFocus: departed.invoker });
+          link.focus({ preventScroll: true });
         }
 
         function openHelpFromLocation() {
           const route = helpRouteFromLocation();
           if (!route) return;
-          helpViewStack = [{ route: "help-home", invoker: null }];
-          if (route !== "help-home") {
-            const invoker = helpDialog.querySelector(`.help-nav a[href="#${route}"]`);
-            helpViewStack.push({ route, invoker });
-          }
-          if (!helpDialog.open) helpDialog.showModal();
           showHelpRoute(route);
+          if (!helpDialog.open) helpDialog.showModal();
+          document.getElementById(route).focus({ preventScroll: true });
+          helpTopics.find((topic) => topic.hasAttribute("aria-current"))
+            ?.scrollIntoView({ block: "nearest", inline: "nearest" });
         }
 
         function containHelpFocus(event) {
@@ -2971,7 +2973,6 @@
 
         helpButton.addEventListener("click", openHelp);
         helpClose.addEventListener("click", closeHelp);
-        helpBack.addEventListener("click", backHelp);
         helpDialog.addEventListener("click", navigateHelp);
         helpDialog.addEventListener("keydown", (event) => {
           containHelpFocus(event);

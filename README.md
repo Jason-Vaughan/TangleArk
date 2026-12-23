@@ -2,33 +2,33 @@
 
 *Preserving human knowledge. Independent of the internet.*
 
-TangleArk is an open-source, local-first platform for keeping humanity's reference knowledge —
-Wikipedia, medical and emergency references, technical documentation, maps — readable,
-searchable and AI-queryable on your own hardware, with no internet connection.
+TangleArk is a free, open-source reader for offline reference libraries. Download a
+snapshot of English Wikipedia while you're connected, then browse articles and search
+their full text on your own hardware without an internet connection. The catalog also
+offers English Wikibooks and Wikivoyage editions without pictures.
 
-- **Archive first.** Original ZIM archives (via [Kiwix](https://kiwix.org)) are the
-  authoritative store. Browsing and full-text search need no AI and keep working if every AI
-  component is down.
-- **Retrieval before vectorization.** AI answers come from native full-text search, on-demand
-  section retrieval and local reranking, with citations to locally hosted articles.
-  Full-corpus embedding is optional and off by default.
-- **Hardware-agnostic.** Talks to any OpenAI-compatible endpoint (Ollama, LiteLLM, llama.cpp).
-  No particular inference host, accelerator, storage layout or private network is required.
+TangleArk uses [Kiwix](https://kiwix.org) to read ZIM archives. The software download
+includes a small demonstration library. You choose which full libraries to install
+separately. Check [storage requirements](#turnkey-linux-setup) before downloading.
+
+**Local AI is planned.** The goal is to let you ask questions and follow citations
+back to articles in your library. Browsing and search work today without an AI model.
 
 ## Status
 
-**v0.2.0 (in development).** Browse, install, search and remove offline libraries from
+**v0.2.0** lets you browse, install, search and remove offline libraries from
 the reader. Help includes a locally cached list of planned features. Settings and library
 controls are available to anyone who can reach the app. Use a trusted network and keep
-archive content on its separate origin. V1 has no built-in public tunnel.
+archive content on its separate origin. TangleArk has no built-in public tunnel.
 
 **Existing v0.1.2 installations.** Keep the current installation, its private configuration
 and a separate backup until migration has been verified. The v0.1.2 updater expects its
-original deployment layout. Do not use it to install this candidate. The rollback checks
-in this branch apply when the new updater restores a retained v0.1.2 slot.
+original deployment layout. Do not use it to install v0.2.0. The rollback checks
+in this version apply when the new updater restores a retained v0.1.2 slot.
 
 See the [roadmap](docs/roadmap.md) for architecture, capacity and planned work.
-The last validated release is v0.1.2. The signed-release examples below refer to it.
+See [GitHub Releases](https://github.com/Jason-Vaughan/TangleArk/releases) for signed downloads.
+The historical v0.1.2 examples below illustrate the verification process.
 
 ### Capability and support matrix
 
@@ -224,8 +224,8 @@ not a substitute for authenticated provenance.
 
 `collections.yaml` is the product registry. Its bundled JSON Schema and semantic validator
 reject unknown fields, duplicate IDs, unsupported languages, unsafe source URL templates,
-invalid sizes or priorities, and missing source or licensing metadata. The current entry describes
-the measured English Wikipedia maxi archive; validation does not download it. Spanish remains a
+invalid sizes or priorities, and missing source or licensing metadata. It includes the English Wikipedia
+maxi archive; validation does not download it. Spanish remains a
 planned, configurable collection and is not accepted by the current schema.
 
 ### Archive acquisition

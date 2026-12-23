@@ -4,6 +4,8 @@ All notable changes to this project are documented here. Format: [Keep a Changel
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-23
+
 ### Added
 - Install and remove libraries from the Libraries drawer. Removing a library keeps a
   recoverable copy on disk so Install can bring it back without another download.
@@ -21,6 +23,9 @@ All notable changes to this project are documented here. Format: [Keep a Changel
   the installed version on disk.
 - Recognize existing reader archives, including pinned shared Wikipedia files, so the
   catalog no longer offers a duplicate download.
+- Install authenticated offline updates from the manifested hash-locked requirements and local
+  wheelhouse without following registry URLs from `uv.lock`, while preserving online updates and
+  prior-slot rollback behavior.
 
 ### Changed
 - Keep the active library linked beside Libraries and move offline snapshot details into
@@ -30,11 +35,6 @@ All notable changes to this project are documented here. Format: [Keep a Changel
 - Settings no longer requires a password or access code. Anyone who can reach the trusted
   app can manage libraries and updates. Restrict access to trusted users. Archive content
   stays on a separate origin, and changes require the exact app origin.
-
-### Fixed
-- Install authenticated offline updates from the manifested hash-locked requirements and local
-  wheelhouse without following registry URLs from `uv.lock`, while preserving online updates and
-  prior-slot rollback behavior.
 
 ## [0.1.2] - 2026-12-10
 

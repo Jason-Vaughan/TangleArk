@@ -30,7 +30,9 @@ def test_offline_header_matches_horizon_artwork() -> None:
     assert '<span class="sr-only">TangleArk</span>' in READER
     for theme in ("light", "dark"):
         logo = KIT / "assets" / f"horizontal-{theme}.svg"
-        assert logo.read_text(encoding="utf-8").strip() in manager._HORIZON
+        # HTML supplies the SVG namespace for inline artwork.
+        original = logo.read_text(encoding="utf-8").strip()
+        assert original.replace(' xmlns="http://www.w3.org/2000/svg"', "") in manager._HORIZON
     icon = (KIT / "assets/favicon.svg").read_bytes().strip()
     assert "data:image/svg+xml;base64," + base64.b64encode(icon).decode("ascii") in READER
 

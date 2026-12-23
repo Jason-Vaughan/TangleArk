@@ -1,0 +1,10 @@
+{
+  "schema": "tangleark.ci-receipt/1",
+  "repository": "Jason-Vaughan/TangleArk",
+  "identity": "github-actions-ci-51451366876",
+  "commit": "53c1ce80428b7eefc79cddb097b73dc6d5bcf5da",
+  "conclusion": "success",
+  "jobs_passed": 9,
+  "run": "https://github.com/Jason-Vaughan/TangleArk/actions/runs/51451366876",
+  "pull_request_run": "https://github.com/Jason-Vaughan/TangleArk/actions/runs/51450485533"
+}

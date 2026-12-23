@@ -1,0 +1,13 @@
+{
+  "schema": "tangleark.rollback-receipt/1",
+  "repository": "Jason-Vaughan/TangleArk",
+  "run_id": "rollback-v020-20261223",
+  "target_commit": "53c1ce80428b7eefc79cddb097b73dc6d5bcf5da",
+  "restored_commit": "d9b20f528496476ad84b0c60fe62be98e5dd1ef2",
+  "forced_failure": true,
+  "status": "passed",
+  "health": "healthy",
+  "failure_boundary": "After target switch and unit installation, before deployment, with explicit legacy manager and browser origins.",
+  "automatic_previous_release_restore": true,
+  "limitation": "Separate post-activation failure with migrated default settings restored the old service but failed the manager identity probe. Journal recovery succeeded with compatible origins. Automatic migration from v0.1.2 is unsupported."
+}

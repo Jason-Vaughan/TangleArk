@@ -940,8 +940,12 @@ def test_ci_uses_the_authenticated_installer_and_a_named_runner_image() -> None:
     job = workflow.split("macos-backup-safety:", 1)[1]
     assert "brew install restic" not in job
     assert "install-restic-authenticated.sh" in job
-    assert "runs-on: macos-latest" not in job
-    assert "runs-on: macos-" in job
+    assert "macos-latest" not in job
+    assert "github.event_name == 'pull_request' &&" in job
+    assert "github.event.pull_request.head.repo.full_name == github.repository &&" in job
+    assert "github.event.pull_request.head.sha == vars.TA_MACOS_15_HEAD &&" in job
+    assert "'ta-macos-15-arm64' || 'macos-15'" in job
+    assert 'cmp "$out_dir/restic" /usr/local/bin/restic' in job
 
 
 def test_ci_unsets_ambient_override_vars_before_the_production_invocation() -> None:

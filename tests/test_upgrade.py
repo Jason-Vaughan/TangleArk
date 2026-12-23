@@ -20,6 +20,8 @@ _PREVIOUS = "a" * 40
 _TARGET = "b" * 40
 _TRUSTED = {"A1B2C3"}
 _LEGACY_COMPOSE_COMMIT = "2e6a3d02e6a6eccee27697989ae1c762647b3060"
+_V012_COMMIT = "d9b20f528496476ad84b0c60fe62be98e5dd1ef2"
+_V012_COMPOSE = Path(__file__).parent / "fixtures" / "v0.1.2-compose.yaml"
 _LEGACY_COMPOSE = Path(__file__).parent / "fixtures" / "v0.1.1-compose.yaml"
 
 
@@ -511,13 +513,20 @@ def test_post_rename_fsync_failure_removes_final_evidence_and_retry_succeeds(
     assert (artifacts / commit / "release.json").is_file()
 
 
+@pytest.mark.parametrize(
+    "prior,fixture",
+    [
+        (_LEGACY_COMPOSE_COMMIT, _LEGACY_COMPOSE),
+        (_V012_COMMIT, _V012_COMPOSE),
+    ],
+)
 def test_archive_upgrade_forced_health_failure_restores_previous_release(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, prior: str, fixture: Path
 ) -> None:
     previous = tmp_path / "previous"
     (previous / "deploy").mkdir(parents=True)
     (previous / "deploy" / ".env").write_text("TANGLEARK_PORT=8080\n", encoding="utf-8")
-    (previous / "deploy" / "compose.yaml").write_bytes(_LEGACY_COMPOSE.read_bytes())
+    (previous / "deploy" / "compose.yaml").write_bytes(fixture.read_bytes())
     source = tmp_path / "source" / "tangleark-v0.1.2"
     (source / "deploy").mkdir(parents=True)
     (source / "src" / "tangleark").mkdir(parents=True)
@@ -569,13 +578,14 @@ def test_archive_upgrade_forced_health_failure_restores_previous_release(
         "_run",
         lambda arguments, *, cwd: compose_commands.append(arguments),
     )
-    monkeypatch.setattr(
-        upgrade_impl,
-        "_health_check_release",
-        lambda *_args, **_kwargs: (_ for _ in ()).throw(
-            UpgradeError("forced manager health-check failure")
-        ),
-    )
+    checked = []
+
+    def check_health(slot, tag, commit, **kwargs):
+        if slot != previous:
+            raise UpgradeError("forced manager health-check failure")
+        checked.append((tag, commit))
+
+    monkeypatch.setattr(upgrade_impl, "_health_check_release", check_health)
     release_root = tmp_path / "status" / "software-releases"
     destination = release_root / "releases" / ("3" * 40)
     original_fsync_directory = upgrade_impl._fsync_directory
@@ -605,7 +615,7 @@ def test_archive_upgrade_forced_health_failure_restores_previous_release(
             "v0.1.2",
             "3" * 40,
             release_root=release_root,
-            previous_commit=_LEGACY_COMPOSE_COMMIT,
+            previous_commit=prior,
             previous_installed_at="2026-12-01T00:00:00+00:00",
         )
 
@@ -620,7 +630,9 @@ def test_archive_upgrade_forced_health_failure_restores_previous_release(
     assert not destination.exists()
     assert not (release_root / "current").exists()
     assert not (release_root / "transaction.json").exists()
-    assert recovered["commit"] == _LEGACY_COMPOSE_COMMIT
+    assert recovered["commit"] == prior
+    if prior == _V012_COMMIT:
+        assert checked == [("v0.1.2", prior)] * 2
     assert any("--project-name" in command for command in compose_commands)
     assert rollback_slot_order.count((False, False, True)) == 2
 
@@ -1085,11 +1097,12 @@ def test_first_migration_recovery_rejects_anchor_backed_arbitrary_previous_root(
     assert target.is_dir()
 
 
+@pytest.mark.parametrize("previous_commit", ["3" * 40, _V012_COMMIT])
 def test_explicit_rollback_reauthenticates_lkg_and_swaps_durable_selection(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, previous_commit: str
 ) -> None:
     root = tmp_path / "software"
-    current_commit, previous_commit = "4" * 40, "3" * 40
+    current_commit = "4" * 40
     current_slot = root / "releases" / current_commit
     previous_slot = root / "releases" / previous_commit
     current_slot.mkdir(parents=True)
@@ -1099,8 +1112,10 @@ def test_explicit_rollback_reauthenticates_lkg_and_swaps_durable_selection(
         f"services:\n  app:\n    image: example.invalid/app@sha256:{'8' * 64}\n",
         encoding="utf-8",
     )
+    if previous_commit == _V012_COMMIT:
+        (previous_slot / "deploy/compose.yaml").write_bytes(_V012_COMPOSE.read_bytes())
     (root / "current").symlink_to(current_slot)
-    previous_manifest_sha = ""
+    previous_manifest_sha = None
     previous_image_id = "sha256:" + "9" * 64
     for commit, tag in ((current_commit, "v0.2.0"), (previous_commit, "v0.1.2")):
         artifact = root / "artifacts" / commit
@@ -1115,7 +1130,7 @@ def test_explicit_rollback_reauthenticates_lkg_and_swaps_durable_selection(
             "archive_sha256": hashlib.sha256(archive.read_bytes()).hexdigest(),
             "installed_at": "2026-12-01T00:00:00+00:00",
         }
-        if commit == previous_commit:
+        if commit == previous_commit and previous_commit != _V012_COMMIT:
             retained = artifact / "offline/images"
             retained.mkdir(parents=True)
             image_archive = retained / "image-1.tar"
@@ -1166,18 +1181,27 @@ def test_explicit_rollback_reauthenticates_lkg_and_swaps_durable_selection(
 
     monkeypatch.setattr(upgrade_impl, "authenticate_release_archive", authenticate)
     monkeypatch.setattr(upgrade_impl, "_install_archive_unit", lambda *_args, **_kwargs: None)
-    monkeypatch.setattr(upgrade_impl, "validate_compose_files", lambda *_args, **_kwargs: ())
+    if previous_commit != _V012_COMMIT:
+        monkeypatch.setattr(upgrade_impl, "validate_compose_files", lambda *_args, **_kwargs: ())
+    monkeypatch.setattr(
+        upgrade_impl, "_assert_compose_identity_available", lambda *_args, **_kwargs: None
+    )
+    monkeypatch.setattr(upgrade_impl, "_manager_unit_installed", lambda: False)
+    monkeypatch.setattr(upgrade_impl, "_run", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(
         upgrade_impl,
         "_ensure_offline_images",
         lambda _docker, images: {"app": previous_image_id} if images else {},
     )
     deployments: list[dict[str, object]] = []
-    monkeypatch.setattr(
-        upgrade_impl,
-        "_deploy",
-        lambda *_args, **kwargs: deployments.append(kwargs),
-    )
+    real_deploy = upgrade_impl._deploy
+
+    def deploy(*args, **kwargs):
+        deployments.append(kwargs)
+        if previous_commit == _V012_COMMIT:
+            real_deploy(*args, **kwargs)
+
+    monkeypatch.setattr(upgrade_impl, "_deploy", deploy)
     monkeypatch.setattr(upgrade_impl, "_health_check_release", lambda *_args, **_kwargs: None)
 
     tag, commit, installed_at = upgrade_impl.rollback_archive_release(
@@ -1190,7 +1214,11 @@ def test_explicit_rollback_reauthenticates_lkg_and_swaps_durable_selection(
         "2026-12-01T00:00:00+00:00",
     )
     assert authenticated == [("v0.1.2", previous_manifest_sha)]
-    assert deployments[0]["offline_image_plan"] == {"app": previous_image_id}
+    if previous_commit == _V012_COMMIT:
+        assert deployments[0]["authenticated_rollback_commit"] == previous_commit
+        assert deployments[0]["offline_image_plan"] is None
+    else:
+        assert deployments[0]["offline_image_plan"] == {"app": previous_image_id}
     assert (root / "current").resolve() == previous_slot
     next_lkg = json.loads((root / "last-known-good.json").read_text(encoding="utf-8"))
     assert next_lkg["commit"] == current_commit
@@ -2431,3 +2459,92 @@ fi
         executable.write_text(script, encoding="utf-8")
         executable.chmod(0o755)
     return tool_root
+
+
+def test_v012_rollback_pins_both_compose_files(tmp_path: Path) -> None:
+    deploy = tmp_path / "deploy"
+    deploy.mkdir()
+    original = _V012_COMPOSE.read_bytes()
+    assert hashlib.sha256(original).hexdigest() == (
+        "cf64e59f7acf3c160071d57f3aa669cdde38da3dbb19a95fd1c0775aa4e47486"
+    )
+    (deploy / "compose.yaml").write_bytes(original)
+    (deploy / "compose.offline.yaml").write_bytes(
+        (Path(__file__).parents[1] / "deploy/compose.offline.yaml").read_bytes()
+    )
+    upgrade_impl.validate_compose_files(
+        tmp_path, offline_amd64=True, authenticated_rollback_commit=_V012_COMMIT
+    )
+    for commit in (None, _LEGACY_COMPOSE_COMMIT, "0" * 40):
+        with pytest.raises(upgrade_impl.SetupError):
+            upgrade_impl.validate_compose_files(
+                tmp_path, offline_amd64=False, authenticated_rollback_commit=commit
+            )
+    (deploy / "compose.yaml").write_bytes(original + b"\n")
+    with pytest.raises(upgrade_impl.SetupError):
+        upgrade_impl.validate_compose_files(
+            tmp_path, offline_amd64=False, authenticated_rollback_commit=_V012_COMMIT
+        )
+
+
+def test_v012_health_preserves_credential_boundary(tmp_path: Path, monkeypatch) -> None:
+    config = tmp_path / "deploy.env"
+    config.write_text("TANGLEARK_MANAGER_TOKEN=" + "x" * 40 + "\n")
+    identity = {"version": "v0.1.2", "commit": _V012_COMMIT}
+    status = 200
+    searches = []
+
+    class Connection:
+        def __init__(self, host, port, timeout):
+            assert (host, port, timeout) == ("127.0.0.1", 8081, 2)
+
+        def request(self, method, path, headers):
+            assert (method, path) == ("GET", "/api/status")
+            assert headers == {"Host": "127.0.0.1:8081", "Authorization": "Bearer " + "x" * 40}
+
+        def getresponse(self):
+            self.status = status
+            return self
+
+        def read(self, limit):
+            return json.dumps({"release": identity}).encode()
+
+        def close(self):
+            pass
+
+    class Search:
+        status = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            pass
+
+        def read(self, limit):
+            return b"Wikipedia"
+
+    def search(request, timeout):
+        assert request.get_header("Authorization") is None
+        searches.append(request.full_url)
+        return Search()
+
+    monkeypatch.setattr(upgrade_impl, "HTTPConnection", Connection)
+    monkeypatch.setattr(upgrade_impl, "urlopen", search)
+    monkeypatch.setattr(upgrade_impl.time, "sleep", lambda _: None)
+
+    def check():
+        upgrade_impl._health_check_release(tmp_path, "v0.1.2", _V012_COMMIT, env_path=config)
+
+    check()
+    status = 302
+    with pytest.raises(UpgradeError, match="status unavailable"):
+        check()
+    status = 200
+    identity["commit"] = "4" * 40
+    with pytest.raises(UpgradeError, match="identity does not match"):
+        check()
+    config.write_text("")
+    with pytest.raises(UpgradeError, match="credential is unavailable"):
+        check()
+    assert searches == ["http://127.0.0.1:8080/search?pattern=Wikipedia"]

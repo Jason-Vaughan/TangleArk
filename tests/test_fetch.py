@@ -1890,3 +1890,57 @@ def _zimcheck_json(
             "status": status,
         }
     )
+
+
+def test_blocked_kiwix_redirect_uses_reviewed_archive_mirror(monkeypatch, tmp_path: Path) -> None:
+    """Use the registry object on NLUUG and retain its effective URL after transfer."""
+    from io import BytesIO
+
+    source = "https://download.kiwix.org/zim/zimit/beready.campaign.gov.uk_en_all_2026-11a.zim"
+    mirror = source.replace("download.kiwix.org", "ftp.nluug.nl/pub/kiwix")
+    seen = []
+
+    def reviewed(request, *, timeout, allowed_origins):
+        seen.append(request.full_url)
+        assert allowed_origins == fetch_module.KIWIX_ARCHIVE_ORIGINS
+        if len(seen) == 1:
+            request.add_unredirected_header("Host", "download.kiwix.org")
+            raise fetch_module.NetworkPolicyError("blocked", reason="origin_not_reviewed")
+        assert not request.has_header("Host")
+        stream = BytesIO(b"test")
+        stream.headers = {"Content-Length": "4", "ETag": '"v1"'}
+        stream.getcode = lambda: 200
+        stream.geturl = lambda: mirror
+        return stream
+
+    monkeypatch.setattr(fetch_module, "open_reviewed_url", reviewed)
+    part = tmp_path / "test.zim.part"
+    assert download_with_resume(source, part, expected_size=4) == mirror
+    assert seen == [source, mirror]
+    assert part.read_bytes() == b"test"
+
+
+@pytest.mark.parametrize(
+    ("suffix", "reason", "attempts"),
+    [
+        (".zim", "origin_not_reviewed", 2),
+        (".zim.sha256", "origin_not_reviewed", 1),
+        (".zim", "invalid_destination", 1),
+        (".zim?override=1", "origin_not_reviewed", 1),
+    ],
+)
+def test_mirror_policy_fails_closed(monkeypatch, suffix, reason, attempts) -> None:
+    """Block an unreviewed second hop and never substitute checksums or unsafe URLs."""
+    source = "https://download.kiwix.org/zim/zimit/fixture" + suffix
+    requests = []
+
+    def blocked(request, **kwargs):
+        requests.append(request)
+        raise fetch_module.NetworkPolicyError("blocked", reason=reason)
+
+    monkeypatch.setattr(fetch_module, "open_reviewed_url", blocked)
+    request = fetch_module.Request(source, headers={"Range": "bytes=8-", "If-Range": '"v1"'})
+    with pytest.raises(fetch_module.AcquisitionPolicyError, match="blocked"):
+        fetch_module._open_archive_request(request, source_url=source, timeout=1)
+    assert len(requests) == attempts
+    assert requests[-1].header_items() == request.header_items()

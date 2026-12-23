@@ -14,6 +14,7 @@ import secrets
 import selectors
 import shlex
 import shutil
+import socket
 import socketserver
 import stat
 import subprocess
@@ -51,12 +52,19 @@ from tangleark.library import (
     move_to_trash,
     mutation_lease,
 )
+from tangleark.library_removal import (
+    describe_libraries,
+    recover_library_move,
+    relocate_library,
+    trash_root,
+)
 from tangleark.registry import (
     RegistryError,
     load_and_validate_registry,
     normalize_collection_identity,
     structured_version,
 )
+from tangleark.roadmap import Roadmap
 from tangleark.software_update import SoftwareUpdateControl, SoftwareUpdateError
 from tangleark.updates import UpdateCandidate, UpdateDiscoveryError, discover_updates
 
@@ -72,6 +80,10 @@ _OPERATION_ID_RE = re.compile(r"^[A-Za-z0-9_-]{43}$")
 
 class ManagerError(RuntimeError):
     """Raised for invalid manager configuration."""
+
+
+class LibraryUnavailable(ManagerError):
+    """An existing pinned or trashed library cannot be acquired again."""
 
 
 class OperationConflict(ManagerError):
@@ -125,6 +137,8 @@ class ManagerConfig:
     release_commit: str = ""
     release_installed_at: str = "Unknown"
     preview_label: str | None = None
+    reload_socket: Path | None = None
+    reference_root: Path = Path("/opt/tangleark-reference")
 
 
 def parse_reload_command(value: str) -> tuple[str, ...]:
@@ -179,6 +193,9 @@ class ManagerState:
 
     def __init__(self, config: ManagerConfig) -> None:
         self.config = config
+        self.roadmap = Roadmap(
+            config.status_path.with_name("coming-soon.json"), offline=config.offline_mode
+        )
         self.operation_path = config.status_path.with_name("operation.json")
         self.operation, recovered_interruption = self._load_operation()
         self.lock = threading.Lock()
@@ -194,6 +211,13 @@ class ManagerState:
             current_commit=config.release_commit,
             current_release_date=config.release_installed_at,
         )
+        if config.archive_root.exists() and os.path.lexists(
+            trash_root(config.archive_root) / ".pending"
+        ):
+            reviewed = load_and_validate_registry(config.registry_path)["collections"]
+            keys = {key for row in reviewed for key in (row["id"], row["identity"])}
+            recover_library_move(config.archive_root, keys, self._reload_inventory)
+            self._audit("library_move_recovered")
         if recovered_interruption:
             self._remove_stale_imports()
             self._publish_operation()
@@ -700,7 +724,10 @@ class ManagerState:
 
     def _is_strictly_newer_install(self, collection_id: str, target_version: str | None) -> bool:
         """Return whether a requested version advances the newest installed snapshot."""
-        newest = self._newest_installed_version(collection_id)
+        try:
+            newest = self._newest_installed_version(collection_id)
+        except LibraryUnavailable:
+            return False
         if newest is None:
             return True
         requested = target_version or self._registry_collection_version(collection_id)
@@ -725,6 +752,16 @@ class ManagerState:
             )
             if collection is None:
                 return None
+            root = self.config.archive_root
+            if root.exists():
+                for key in (collection["id"], collection["identity"]):
+                    if os.path.lexists(trash_root(root) / f"active-{key}.zim"):
+                        raise LibraryUnavailable(
+                            "Restore the library from Trash before installing updates."
+                        )
+                    active_path = root / f"active-{key}.zim"
+                    if active_path.exists() and not (root / key).exists():
+                        raise LibraryUnavailable("This shared library is already installed.")
             aliases = {
                 normalize_collection_identity(collection["id"]),
                 normalize_collection_identity(collection["identity"]),
@@ -860,6 +897,35 @@ class ManagerState:
         )
         return destination
 
+    def change_library(self, collection_id: str, revision: str, *, restore: bool) -> None:
+        """Apply one confirmed whole-library operation under the shared archive lease."""
+        root = self.config.archive_root
+        with self.lock, mutation_lease(root):
+            if self.operation.state == "running":
+                raise ManagerError("another library mutation is already running")
+            row = next((r for r in self.private_catalog() if r["id"] == collection_id), None)
+            info = row and row.get("lifecycle")
+            if not info or info["revision"] != revision or info["removed"] != restore:
+                raise ManagerError("Library changed. Refresh Libraries before trying again.")
+            if not restore and not info["can_remove"]:
+                raise ManagerError("Keep at least one library online. Install another first.")
+            key = info["key"]
+            self._audit("library_change_requested", collection_id=collection_id, restore=restore)
+
+            relocate_library(root, key, restore=restore, reload=self._reload_inventory)
+            self.available_updates.pop(collection_id, None)
+            self._audit(
+                "library_restored" if restore else "library_trashed", collection_id=collection_id
+            )
+
+    def _reload_inventory(self) -> None:
+        """Check every surviving active file, including the unchanged fallback."""
+        root = self.config.archive_root
+        expected = {p.stem for p in root.glob("active-*.zim")}
+        if not expected:
+            raise ManagerError("No remaining library to serve")
+        self._reload_browser("library inventory", None, expected_books=expected)
+
     def _activate(self, collection_id: str, version: str, *, lease_held: bool = False) -> None:
         def transition() -> None:
             previous = active_version(self.config.archive_root, collection_id)
@@ -888,13 +954,19 @@ class ManagerState:
             with mutation_lease(self.config.archive_root):
                 transition()
 
-    def _reload_browser(self, collection_id: str, version: str | None) -> None:
-        """Restart Kiwix and prove its catalog reflects the requested snapshot state."""
-        if self.config.reload_callback is not None:
-            catalog_body = self.config.reload_callback()
-            if not isinstance(catalog_body, bytes):
-                raise ManagerError("reload callback must return Kiwix catalog bytes")
-            _verify_catalog_snapshot(catalog_body, collection_id, version)
+    def _restart_kiwix(self) -> None:
+        """Use the fixed-target preview broker or the existing trusted Compose command."""
+        if self.config.reload_socket is not None:
+            try:
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+                    client.settimeout(60)
+                    client.connect(str(self.config.reload_socket))
+                    client.sendall(b"RELOAD\n")
+                    client.shutdown(socket.SHUT_WR)
+                    if client.recv(3, socket.MSG_WAITALL) != b"OK\n":
+                        raise ManagerError("Kiwix reload was rejected")
+            except OSError as error:
+                raise ManagerError("Kiwix reload service unavailable") from error
             return
         command = list(self.config.reload_command)
         if not command or command[0].startswith("-"):
@@ -913,6 +985,53 @@ class ManagerState:
             )
         except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
             raise ManagerError(f"cannot reload Kiwix: {error}") from error
+
+    def _reload_browser(
+        self, collection_id: str, version: str | None, *, expected_books: set[str] | None = None
+    ) -> None:
+        """Normalize filesystem and catalog proof failures for activation rollback."""
+        try:
+            self._restart_and_verify(collection_id, version, expected_books)
+        except (LibraryError, OSError) as error:
+            raise ManagerError("Cannot verify the active archive after reload") from error
+
+    def _restart_and_verify(
+        self, collection_id: str, version: str | None, expected_books: set[str] | None
+    ) -> None:
+        """Restart Kiwix and prove the browser catalog reflects the requested state."""
+
+        def verify(body: bytes) -> None:
+            """Check whole-library changes against all remaining active links."""
+            books = _catalog_book_ids(body)
+            root = self.config.archive_root
+            if expected_books is not None:
+                missing = expected_books - books
+                alternatives = set()
+                for name in missing:
+                    key = name.removeprefix("active-")
+                    installed = active_version(root, key)
+                    if installed is None:
+                        raise ManagerError("Kiwix is missing an active library")
+                    alternatives.add(f"{key}_{installed}")
+                if books != (expected_books - missing) | alternatives:
+                    raise ManagerError("Kiwix did not load the expected set of libraries")
+            elif version is not None and f"active-{collection_id}" in books:
+                # Kiwix uses the hardlink basename on appliances. It has no version
+                # suffix, so bind it to the validated snapshot inode after restart.
+                if active_version(root, collection_id) != version or any(
+                    name.startswith(f"{collection_id}_") for name in books
+                ):
+                    raise ManagerError("Kiwix active link does not prove the requested version")
+            else:
+                _verify_catalog_snapshot(body, collection_id, version)
+
+        if self.config.reload_callback is not None:
+            catalog_body = self.config.reload_callback()
+            if not isinstance(catalog_body, bytes):
+                raise ManagerError("reload callback must return Kiwix catalog bytes")
+            verify(catalog_body)
+            return
+        self._restart_kiwix()
         request = Request(
             self.config.archive_origin + "/catalog/v2/entries?count=-1",
             headers={
@@ -927,7 +1046,7 @@ class ManagerState:
                 with urlopen(request, timeout=3) as response:
                     if response.status == 200:
                         body = response.read(_MAX_KIWIX_CATALOG_BYTES + 1)
-                        _verify_catalog_snapshot(body, collection_id, version)
+                        verify(body)
                         return
             except (OSError, ManagerError) as error:
                 last_error = str(error)
@@ -994,6 +1113,8 @@ class ManagerState:
     def private_catalog(self) -> list[dict[str, Any]]:
         """Add server-authoritative removal state to the validated catalog."""
         result = catalog(self.config.registry_path, self.config.archive_root)
+        if self.config.archive_root.exists():
+            describe_libraries(self.config.archive_root, result, self.config.reference_root)
         for library in result:
             active = library.get("active_version")
             for snapshot in library["installed"]:
@@ -1314,6 +1435,9 @@ def _handler(state: ManagerState) -> type[BaseHTTPRequestHandler]:
             if path == "/manager.js":
                 self._send_asset(_manager_js(state.config), "text/javascript; charset=utf-8")
                 return
+            if path == "/api/coming-soon":
+                self._json(HTTPStatus.OK, state.roadmap.read())
+                return
             if path == "/api/onboarding":
                 try:
                     self._json(HTTPStatus.OK, _public_onboarding(state))
@@ -1398,6 +1522,13 @@ def _handler(state: ManagerState) -> type[BaseHTTPRequestHandler]:
                 elif path == "/api/libraries/cancel":
                     operation = state.cancel_operation(payload.get("operation_id"))
                     self._json(HTTPStatus.ACCEPTED, {"operation": asdict(operation)})
+                elif path in {"/api/libraries/uninstall", "/api/libraries/restore"}:
+                    state.change_library(
+                        _required(payload, "collection_id"),
+                        _required(payload, "revision"),
+                        restore=path.endswith("/restore"),
+                    )
+                    self._json(HTTPStatus.OK, {"ok": True})
                 elif path == "/api/libraries/remove":
                     destination = state.remove(
                         _required(payload, "collection_id"),
@@ -1728,8 +1859,8 @@ def _publish_browser_manager_config(config: ManagerConfig) -> None:
     os.replace(temporary, path)
 
 
-def _verify_catalog_snapshot(body: bytes, collection_id: str, version: str | None) -> None:
-    """Require one exact snapshot in a bounded local Kiwix Atom catalog."""
+def _catalog_book_ids(body: bytes) -> set[str]:
+    """Read book IDs from a bounded local Kiwix Atom catalog."""
     if len(body) > _MAX_KIWIX_CATALOG_BYTES:
         raise ManagerError("Kiwix catalog exceeds the 1 MiB verification limit")
     text = _decode_catalog_xml(body)
@@ -1755,6 +1886,14 @@ def _verify_catalog_snapshot(body: bytes, collection_id: str, version: str | Non
                 if book_id and "/" not in book_id:
                     book_ids.add(book_id)
 
+    return book_ids
+
+
+def _verify_catalog_snapshot(body: bytes, collection_id: str, version: str | None) -> None:
+    """Require one exact snapshot in a bounded local Kiwix Atom catalog."""
+    book_ids = _catalog_book_ids(body)
+    if f"active-{collection_id}" in book_ids and version is None:
+        raise ManagerError("Kiwix still exposes the active library")
     prefix = f"{collection_id}_"
     loaded_versions = sorted(
         book_id.removeprefix(prefix) for book_id in book_ids if book_id.startswith(prefix)
@@ -1839,11 +1978,13 @@ __TANGLEARK_PREVIEW_MARKER__
 <nav class="app-header" aria-label="Primary navigation">
 <a class="brand" href="__TANGLEARK_LIBRARY_URL__" aria-label="Back to TangleArk home">
 <span class="brand-mark">TangleArk</span><span class="brand-version" id="settings-brand-version" hidden></span>
-<span class="brand-library" id="settings-brand-library" hidden></span>
 </a>
+<div class="library-controls">
+<a class="brand-library" id="settings-brand-library" href="__TANGLEARK_LIBRARY_URL__" hidden></a>
+<a class="nav-pill libraries-link" href="__TANGLEARK_LIBRARY_URL__#libraries"
+   title="Select, install, or remove libraries">Libraries</a>
+</div>
 <div class="app-nav">
-<a class="nav-pill" href="__TANGLEARK_LIBRARY_URL__">Libraries</a>
-<span class="nav-pill archive-pill" aria-label="TangleArk is available offline">Offline</span>
 <span class="nav-pill is-active" aria-current="page"><span aria-hidden="true">⚙</span> Settings</span>
 <a class="nav-pill" href="__TANGLEARK_LIBRARY_URL__#help-content">Help</a>
 <button class="nav-pill theme-toggle" id="theme-toggle" type="button" aria-label="Change color theme">Theme: System</button>
@@ -1888,14 +2029,16 @@ backdrop-filter:blur(18px)}.brand{display:inline-flex;flex:0 0 auto;align-items:
 color:var(--ink);text-decoration:none;white-space:nowrap}.brand-mark{font-size:1.08rem;font-weight:800;
 letter-spacing:-.035em}.brand-version{color:var(--muted);font-size:.66rem;font-weight:650}
 .brand-library{border-radius:999px;padding:4px 8px;background:var(--accent-soft);color:var(--accent);
-font-family:Georgia,"Times New Roman",serif;font-size:1rem;letter-spacing:-.025em;white-space:nowrap}
+font-family:Georgia,"Times New Roman",serif;font-size:1rem;letter-spacing:-.025em;min-width:0;
+overflow-wrap:anywhere;text-decoration:none}
+.brand-library:hover,.brand-library:focus-visible{text-decoration:underline}
+.library-controls{display:flex;align-items:center;gap:8px;max-width:100%;margin-right:auto}
 .app-nav{display:flex;flex:0 0 auto;align-items:center;justify-content:flex-end;gap:6px;flex-wrap:nowrap}
 .nav-pill{display:inline-flex;min-height:42px;flex:0 0 auto;align-items:center;gap:6px;padding:8px 11px;
 border:1px solid var(--line);border-radius:999px;background:var(--panel);color:var(--ink);
 font-size:.86rem;font-weight:650;text-decoration:none;white-space:nowrap}.nav-pill:hover{background:var(--panel-strong)}
 .nav-pill.is-active{border-color:color-mix(in srgb,var(--accent) 48%,var(--line));
-background:var(--accent-soft);color:var(--accent)}.archive-pill::before{width:8px;height:8px;flex:0 0 auto;
-border-radius:50%;background:var(--accent);content:"";box-shadow:0 0 0 3px var(--accent-soft)}
+background:var(--accent-soft);color:var(--accent)}
 .theme-toggle{font:inherit;font-size:.86rem;cursor:pointer}.settings-intro,main{width:min(960px,100%);margin-right:auto;
 margin-left:auto}.settings-intro{margin-top:46px;margin-bottom:28px}.eyebrow{color:var(--accent);
 font-weight:800;letter-spacing:.12em;text-transform:uppercase}h1{font-size:clamp(2rem,6vw,4rem);

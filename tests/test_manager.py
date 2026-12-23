@@ -354,8 +354,8 @@ def test_public_manager_status_exposes_unavailable_without_a_configured_origin(
     }
 
 
-def _snapshot(root: Path, version: str) -> Path:
-    directory = root / "fixture" / version
+def _snapshot(root: Path, version: str, key: str = "fixture") -> Path:
+    directory = root / key / version
     directory.mkdir(parents=True, exist_ok=True)
     archive = directory / f"fixture_{version}.zim"
     archive.write_bytes(version.encode())
@@ -365,7 +365,7 @@ def _snapshot(root: Path, version: str) -> Path:
         json.dumps(
             {
                 "schema_version": 1,
-                "collection_id": "fixture",
+                "collection_id": key,
                 "version": version,
                 "filename": archive.name,
                 "size_bytes": archive.stat().st_size,
@@ -1425,6 +1425,9 @@ def test_manager_assets_use_strict_csp_and_no_html_injection_sink(manager_server
     assert "unlock" not in html.lower()
     assert "<h1>Settings</h1>" in html
     assert "Library work stays in the Libraries drawer." in html
+    assert 'title="Select, install, or remove libraries"' in html
+    assert '#libraries"' in html
+    assert "archive-pill" not in html
     assert 'id="first-library"' not in html
     assert 'id="protected-settings"' not in html
     assert "/api/onboarding" not in script
@@ -1471,6 +1474,8 @@ def test_content_check_is_password_free_and_enforces_origin(
         "/api/libraries/import",
         "/api/libraries/install",
         "/api/libraries/remove",
+        "/api/libraries/uninstall",
+        "/api/libraries/restore",
         "/api/libraries/cancel",
         "/api/libraries/check-updates",
         "/api/libraries/active",
@@ -2242,3 +2247,399 @@ def test_manager_restart_durably_records_interrupted_install(tmp_path: Path) -> 
     assert '"event": "library_install_interrupted"' in state.config.audit_path.read_text(
         encoding="utf-8"
     )
+
+
+def _removal_state(tmp_path: Path) -> ManagerState:
+    """Model the preview with managed cooking versions and a pinned Wikipedia inode."""
+    root = tmp_path / "archive"
+    pin = tmp_path / "reference"
+    pin.mkdir()
+    _snapshot(root, "2026-10", "practical_cooking")
+    cooking = _snapshot(root, "2026-11", "practical_cooking")
+    os.link(cooking, root / "active-practical_cooking.zim")
+    wiki = pin / "active-wikipedia_en_all_maxi.zim"
+    wiki.write_bytes(b"do not delete")
+    wiki.chmod(0o444)
+    os.link(wiki, root / wiki.name)
+    return ManagerState(
+        _manager_config(
+            tmp_path,
+            reference_root=pin,
+            reload_callback=lambda: _kiwix_catalog(*(p.stem for p in root.glob("active-*.zim"))),
+        )
+    )
+
+
+def _life(state: ManagerState, key: str) -> dict:
+    """Get the current server-side confirmation revision."""
+    return next(row for row in state.private_catalog() if row["id"] == key)["lifecycle"]
+
+
+@pytest.mark.parametrize("key", ["practical_cooking", "wikipedia_en_all_maxi"])
+def test_whole_library_round_trip_and_last_library_guard(tmp_path: Path, key: str) -> None:
+    """Trash and restore without copying, touching the pin, or losing an old version."""
+    state = _removal_state(tmp_path)
+    root = state.config.archive_root
+    active = root / f"active-{key}.zim"
+    pin = state.config.reference_root / "active-wikipedia_en_all_maxi.zim"
+    before = {p.relative_to(root): p.stat().st_ino for p in root.rglob("*.zim")}
+    details = _life(state, key)
+    assert details["can_remove"] and not details["removed"]
+    assert details["size_bytes"] == (pin.stat().st_size if key.startswith("wiki") else 14)
+    state.change_library(key, details["revision"], restore=False)
+    assert not active.exists() and not (root / key).exists()
+    assert pin.read_bytes() == b"do not delete"
+    other = "practical_cooking" if key.startswith("wiki") else "wikipedia_en_all_maxi"
+    last = _life(state, other)
+    assert not last["can_remove"]
+    with pytest.raises(ManagerError, match="at least one"):
+        state.change_library(other, last["revision"], restore=False)
+    with pytest.raises(ManagerError, match="Restore"):
+        state.start_fetch(key)
+    removed = _life(state, key)
+    assert removed["removed"]
+    state.change_library(key, removed["revision"], restore=True)
+    assert before == {p.relative_to(root): p.stat().st_ino for p in root.rglob("*.zim")}
+
+
+def test_removal_rejects_stale_and_untrusted_targets(tmp_path: Path) -> None:
+    """Fail closed on stale confirmation, path injection, and a lookalike archive."""
+    state = _removal_state(tmp_path)
+    key = "wikipedia_en_all_maxi"
+    revision = _life(state, key)["revision"]
+    with pytest.raises(ManagerError, match="changed"):
+        state.change_library(key, "0" * 64, restore=False)
+    with pytest.raises(ManagerError, match="changed"):
+        state.change_library("../archive", revision, restore=False)
+    with pytest.raises(ManagerError, match="already installed"):
+        state.start_fetch(key)
+    assert not state._is_strictly_newer_install(key, "2027-01")
+    active = state.config.archive_root / f"active-{key}.zim"
+    active.unlink()
+    active.write_bytes(b"lookalike")
+    active.chmod(0o444)
+    with pytest.raises(ManagerError, match="changed"):
+        state.change_library(key, revision, restore=False)
+
+
+def test_bad_catalog_rolls_back_library_move(tmp_path: Path) -> None:
+    """Removing the wrong collection or losing the remaining library restores the reader."""
+    state = _removal_state(tmp_path)
+    key = "practical_cooking"
+    revision = _life(state, key)["revision"]
+    catalogs = iter([_kiwix_catalog(), state.config.reload_callback()])
+    state.config = replace(state.config, reload_callback=lambda: next(catalogs))
+    with pytest.raises(manager_module.LibraryError, match="previous state preserved"):
+        state.change_library(key, revision, restore=False)
+    assert active_version(state.config.archive_root, key) == "2026-11"
+
+
+def test_restore_refuses_corrupt_evidence_and_symlink(tmp_path: Path) -> None:
+    """Restoring requires the same verified evidence and a real trash directory."""
+    state = _removal_state(tmp_path)
+    root = state.config.archive_root
+    key = "practical_cooking"
+    state.change_library(key, _life(state, key)["revision"], restore=False)
+    revision = _life(state, key)["revision"]
+    manifest = root / ".trash" / "libraries" / key / "2026-11" / "manifest.json"
+    manifest.write_text("{}")
+    with pytest.raises(ManagerError, match="changed"):
+        state.change_library(key, revision, restore=True)
+    assert not (root / f"active-{key}.zim").exists()
+    (root / ".trash").rename(root / ".preserved")
+    (root / ".trash").symlink_to(root / ".preserved")
+    with pytest.raises(manager_module.LibraryError, match="unsafe"):
+        state.change_library(key, revision, restore=True)
+
+
+@pytest.mark.parametrize("versioned", [False, True])
+def test_library_drawer_uninstall_and_restore_in_chrome(tmp_path: Path, versioned: bool) -> None:
+    """Exercise the real manager and reader together against two disposable archives."""
+    import shutil
+    import subprocess
+
+    chrome = next(
+        (
+            str(p)
+            for p in (
+                shutil.which("google-chrome"),
+                shutil.which("chromium"),
+                shutil.which("chromium-browser"),
+                "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            )
+            if p and Path(p).is_file()
+        ),
+        None,
+    )
+    if not chrome:
+        pytest.skip("Chrome unavailable")
+    state = _removal_state(tmp_path)
+    if versioned:
+        original_catalog = state.config.reload_callback
+        state.config = replace(
+            state.config,
+            reload_callback=lambda: original_catalog().replace(
+                b"active-practical_cooking", b"practical_cooking_2026-11"
+            ),
+        )
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _handler(state))
+    origin = f"http://127.0.0.1:{server.server_port}"
+    state.config = replace(
+        state.config, manager_origin=origin, browser_manager_url=origin + "/settings/"
+    )
+    state._publish_public_libraries()
+    events = []
+    probe = """<script>
+      window.confirm = () => false;
+      const wait = (condition, done) => condition() ? done()
+        : setTimeout(() => wait(condition,done),50);
+      const find = s => document.querySelector(s);
+      const options = () => document.querySelectorAll("#library-picker button[data-book-id]");
+      const remove = () => find('#library-picker .library-action:not(:disabled)');
+      wait(() => remove() && options().length === 2, () => {
+        const wiki = find('[data-library-id="wikipedia_en_all_maxi"]');
+        document.body.dataset.wiki = Array.from(wiki.querySelectorAll("button")).some(
+          button => ["Download", "Install"].includes(button.textContent))
+          ? "duplicate" : "installed";
+        const active = find('#library-picker button[aria-pressed="true"]').parentElement;
+        document.body.dataset.selectedBook = active.querySelector("[data-book-id]").dataset.bookId;
+        const uninstall = Array.from(document.querySelectorAll(".library-card-actions button"))
+          .find(button => button.textContent === "Remove" && !button.disabled
+            && button.closest(".library-card").dataset.libraryId === "practical_cooking");
+        document.body.dataset.uninstall = String(Boolean(uninstall));
+        active.querySelector(".library-action").click();
+        window.confirm = () => true;
+        if (document.body.dataset.selectedBook === "practical_cooking_2026-11") uninstall.click();
+        else active.querySelector(".library-action").click();
+        const restore = () => Array.from(document.querySelectorAll(".library-card-actions button"))
+          .find(button => button.textContent === "Install" && !button.disabled
+            && document.body.dataset.selectedBook.includes(
+              button.closest(".library-card").dataset.libraryId));
+        wait(() => restore() && options().length === 1, () => {
+          const label = find('#brand-library').textContent;
+          document.body.dataset.switched = String(label === options()[0].textContent);
+          const card = restore().closest(".library-card");
+          document.body.dataset.reinstall = String(card.innerText.includes("Available")
+            && !card.innerText.includes("Trash") && !card.innerText.includes("Download"));
+          restore().click();
+          wait(() => remove() && options().length === 2,
+            () => document.body.dataset.recovered = "yes");
+        });
+      });
+    </script>"""
+    reader = (ROOT / "deploy/ui/index.html").read_text().replace("</body>", probe + "</body>")
+
+    if versioned:
+        reader = reader.replace(
+            "<head>",
+            "<head><script>localStorage.setItem('tangleark-library',"
+            "'practical_cooking_2026-11')</script>",
+        )
+
+    class Reader(_handler(state)):
+        def do_GET(self) -> None:
+            if self.path == "/":
+                body, kind = reader.encode(), "text/html"
+            elif self.path == "/status/libraries.json":
+                body, kind = (
+                    (state.config.status_path.parent / "libraries.json").read_bytes(),
+                    "application/json",
+                )
+            elif self.path.startswith("/catalog/v2/entries"):
+                body, kind = state.config.reload_callback(), "application/atom+xml"
+            else:
+                super().do_GET()
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", kind)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self) -> None:
+            events.append(self.path)
+            super().do_POST()
+
+    server.RequestHandlerClass = Reader
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        result = subprocess.run(
+            [
+                chrome,
+                "--headless=new",
+                "--disable-background-networking",
+                "--disable-extensions",
+                "--no-first-run",
+                f"--user-data-dir={tmp_path / 'profile'}",
+                "--virtual-time-budget=15000",
+                "--dump-dom",
+                origin + "/#libraries",
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=35,
+        )
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+    assert result.returncode == 0, result.stderr[-2000:]
+    assert events == ["/settings/api/libraries/uninstall", "/settings/api/libraries/restore"]
+    if versioned:
+        assert 'data-selected-book="practical_cooking_2026-11"' in result.stdout
+    assert 'data-uninstall="true"' in result.stdout
+    assert 'data-reinstall="true"' in result.stdout
+    assert 'data-wiki="installed"' in result.stdout
+    assert 'data-switched="true"' in result.stdout
+    assert 'data-recovered="yes"' in result.stdout
+
+
+@pytest.mark.parametrize("response", [b"OK\n", b"", b"NO\n"])
+def test_fixed_kiwix_reload_socket(tmp_path: Path, response: bytes) -> None:
+    """Only an explicit success receipt from the fixed restart broker is accepted."""
+    import socket
+    import tempfile
+
+    with tempfile.TemporaryDirectory(dir="/tmp") as directory:
+        path = Path(directory) / "reload.sock"
+        state = ManagerState(_manager_config(tmp_path, reload_socket=path))
+        received = []
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+            listener.bind(str(path))
+            listener.listen()
+            listener.settimeout(3)
+
+            def respond() -> None:
+                """Record the entire request including the write shutdown."""
+                peer, _ = listener.accept()
+                with peer:
+                    peer.settimeout(3)
+                    with peer.makefile("rb") as stream:
+                        received.append(stream.read())
+                    peer.sendall(response)
+
+            thread = threading.Thread(target=respond, daemon=True)
+            thread.start()
+            if response == b"OK\n":
+                state._restart_kiwix()
+            else:
+                with pytest.raises(ManagerError, match="rejected"):
+                    state._restart_kiwix()
+            thread.join(timeout=4)
+            assert received == [b"RELOAD\n"]
+
+
+@pytest.mark.parametrize("restore", [True, False])
+@pytest.mark.parametrize("interrupt_after", [1, 2])
+def test_interrupted_library_move_reconciled_on_restart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, restore: bool, interrupt_after: int
+) -> None:
+    """Simulate process exit between renames or before reload in both directions."""
+    state = _removal_state(tmp_path)
+    key = "practical_cooking"
+    root = state.config.archive_root
+    if restore:
+        state.change_library(key, _life(state, key)["revision"], restore=False)
+    revision = _life(state, key)["revision"]
+    rename = os.rename
+    calls = 0
+
+    def interrupt(source: Path, target: Path) -> None:
+        """Stop after a durable namespace change without running Python compensation."""
+        nonlocal calls
+        rename(source, target)
+        calls += 1
+        if calls == interrupt_after:
+            raise SystemExit
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "rename", interrupt)
+        with pytest.raises(SystemExit):
+            state.change_library(key, revision, restore=restore)
+
+    assert (root / ".trash/libraries/.pending").exists()
+    restarted = ManagerState(state.config)
+    assert _life(restarted, key)["removed"] is restore
+    assert not (root / ".trash/libraries/.pending").exists()
+    restarted.change_library(key, _life(restarted, key)["revision"], restore=restore)
+    assert _life(restarted, key)["removed"] is not restore
+
+
+def test_active_book_ids_verify_version_through_uninstall_and_restore(tmp_path: Path) -> None:
+    """Use the same real-world Kiwix link IDs for activation, removal, and restoration."""
+    state = _removal_state(tmp_path)
+    key = "practical_cooking"
+    state.set_active(key, "2026-10", active=True)
+    assert active_version(state.config.archive_root, key) == "2026-10"
+    with pytest.raises(ManagerError, match="requested version"):
+        state._reload_browser(key, "2026-11")
+    state.change_library(key, _life(state, key)["revision"], restore=False)
+    state.change_library(key, _life(state, key)["revision"], restore=True)
+    assert active_version(state.config.archive_root, key) == "2026-10"
+
+
+def test_versioned_catalog_proof_requires_matching_active_file(tmp_path: Path) -> None:
+    """Also accept old-style Kiwix IDs only for the version still linked on disk."""
+    state = _removal_state(tmp_path)
+    books = ["active-wikipedia_en_all_maxi", "practical_cooking_2026-11"]
+    state.config = replace(state.config, reload_callback=lambda: _kiwix_catalog(*books))
+    state._reload_inventory()
+    books[1] = "practical_cooking_2026-10"
+    with pytest.raises(ManagerError, match="expected set"):
+        state._reload_inventory()
+
+
+@pytest.mark.parametrize("fault", ["inventory", "callback"])
+def test_active_proof_io_failure_restores_prior_version(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str
+) -> None:
+    """A failed post-reload proof must trigger rollback before returning an error."""
+    import tangleark.library as library
+
+    state = _removal_state(tmp_path)
+    key = "practical_cooking"
+    root = state.config.archive_root
+    original = library._validate_installed_snapshot
+    attempts = []
+
+    def fail_once(directory, collection_id, version):
+        """Simulate a validation read failure only on the newly activated inode."""
+        if fault == "inventory" and version == "2026-10" and len(attempts) == 1:
+            monkeypatch.setattr(library, "_validate_installed_snapshot", original)
+            raise OSError("read failed")
+        return original(directory, collection_id, version)
+
+    def reload() -> bytes:
+        """Report the version seen on each restart."""
+        attempts.append((root / f"active-{key}.zim").read_bytes())
+        if fault == "callback" and len(attempts) == 1:
+            raise OSError("catalog unavailable")
+        return _kiwix_catalog(f"active-{key}", "active-wikipedia_en_all_maxi")
+
+    monkeypatch.setattr(library, "_validate_installed_snapshot", fail_once)
+    state.config = replace(state.config, reload_callback=reload)
+    with pytest.raises(ManagerError, match="prior snapshot 2026-11 was restored"):
+        state.set_active(key, "2026-10", active=True)
+    assert attempts == [b"2026-10", b"2026-11"]
+    assert active_version(root, key) == "2026-11"
+
+
+def test_coming_soon_projects_only_public_summary(manager_server: str, monkeypatch) -> None:
+    monkeypatch.setattr(
+        "tangleark.roadmap._issues",
+        lambda: [
+            {
+                "number": 9,
+                "state": "open",
+                "author_association": "OWNER",
+                "title": "Maps",
+                "body": "## What\n\nDownload regional maps.\n\n## Internal\nDetails",
+            }
+        ],
+    )
+    with urlopen(f"{manager_server}/api/coming-soon") as response:
+        assert json.load(response) == {
+            "items": [{"number": 9, "title": "Maps", "summary": "Download regional maps."}]
+        }

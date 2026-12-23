@@ -2,31 +2,33 @@
 
 *Preserving human knowledge. Independent of the internet.*
 
-TangleArk is an open-source, local-first platform for keeping humanity's reference knowledge —
-Wikipedia, medical and emergency references, technical documentation, maps — readable,
-searchable and AI-queryable on your own hardware, with no internet connection.
+TangleArk is a free, open-source reader for offline reference libraries. Download a
+snapshot of English Wikipedia while you're connected, then browse articles and search
+their full text on your own hardware without an internet connection. The catalog also
+offers English Wikibooks and Wikivoyage editions without pictures.
 
-- **Archive first.** Original ZIM archives (via [Kiwix](https://kiwix.org)) are the
-  authoritative store. Browsing and full-text search need no AI and keep working if every AI
-  component is down.
-- **Retrieval before vectorization.** AI answers come from native full-text search, on-demand
-  section retrieval and local reranking, with citations to locally hosted articles.
-  Full-corpus embedding is optional and off by default.
-- **Hardware-agnostic.** Talks to any OpenAI-compatible endpoint (Ollama, LiteLLM, llama.cpp).
-  No particular inference host, accelerator, storage layout or private network is required.
+TangleArk uses [Kiwix](https://kiwix.org) to read ZIM archives. The software download
+includes a small demonstration library. You choose which full libraries to install
+separately. Check [storage requirements](#turnkey-linux-setup) before downloading.
+
+**Local AI is planned.** The goal is to let you ask questions and follow citations
+back to articles in your library. Browsing and search work today without an AI model.
 
 ## Status
 
-**v0.1.2 — Wikipedia and authenticated updater MVP.** The collection registry, safe archive
-acquisition, hardened Kiwix/Caddy serving stack, persistent offline Wikipedia browser, local Help
-and support report flow, backup tooling, isolated credential-free operator manager, and transactional
-upgrades are implemented. V1 is local/LAN-only and includes no built-in public tunnel; optional
-future remote
-sharing remains outside the v1 core in the
-[six-wave roadmap](docs/roadmap.md#6-roadmap). The stable release is validated by
-exact-head CI, independent review, extracted-package hygiene checks, a real `zim-tools` integration,
-and clean-host offline browse/search acceptance. See [`docs/roadmap.md`](docs/roadmap.md) for the
-portable architecture, capacity model, technology choices and six-wave roadmap.
+**v0.2.0** lets you browse, install, search and remove offline libraries from
+the reader. Help includes a locally cached list of planned features. Settings and library
+controls are available to anyone who can reach the app. Use a trusted network and keep
+archive content on its separate origin. TangleArk has no built-in public tunnel.
+
+**Existing v0.1.2 installations.** Keep the current installation, its private configuration
+and a separate backup until migration has been verified. The v0.1.2 updater expects its
+original deployment layout. Do not use it to install v0.2.0. The rollback checks
+in this version apply when the new updater restores a retained v0.1.2 slot.
+
+See the [roadmap](docs/roadmap.md) for architecture, capacity and planned work.
+See [GitHub Releases](https://github.com/Jason-Vaughan/TangleArk/releases) for signed downloads.
+The historical v0.1.2 examples below illustrate the verification process.
 
 ### Capability and support matrix
 
@@ -72,6 +74,24 @@ idempotent and preserves installation preferences. The browser is then at
 local Unix socket. If `zimcheck` is outside `PATH`, pass its absolute path with
 `--zimcheck`.
 
+Choose **Libraries** beside the active library name to select, install, or remove libraries
+and check the local snapshot date. The same control in Settings opens the drawer directly.
+Use **Install** or **Remove** on the library's catalog card.
+You can also choose **Remove** beside an installed title. Check the size before confirming.
+The drawer checks for newly published, approved libraries when opened, after an update
+check, and every 30 seconds while visible. Adding an option does not download it.
+The reader switches away from a removed selection. Keep one library online for Kiwix.
+After removal, **Install** returns all versions without downloading. The displayed size is the
+library size. Recoverable files and shared archives still occupy disk space.
+
+For container deployments, the manager can use a host-owned Unix socket specified by
+`TANGLEARK_KIWIX_RELOAD_SOCKET`. The service must accept only `RELOAD` followed by a
+newline and EOF, restart only the fixed Kiwix instance, and return `OK` followed by a
+newline on success. Restrict socket access to the manager. Never mount the Docker socket.
+A shared archive without a managed snapshot directory needs a read-only reference file
+at `/opt/tangleark-reference/active-<collection-id>.zim` pointing to the same inode as
+the active archive. Removing this library moves only the reader's link into Trash.
+
 To install a full library, use the manager described below or the archive command. Full English
 Wikipedia requires roughly 128 GB for the final snapshot plus safe staging headroom.
 
@@ -116,6 +136,24 @@ and import rejects every other host architecture before loading an image. Ordina
 installation continues to support both x86_64 and arm64.
 
 ### Coming soon
+
+In connected mode, opening **Help → Coming soon** checks the public TangleArk GitHub
+issues through the local manager. The open panel checks the manager every minute.
+The manager checks GitHub at most once every 15 minutes while in use. It keeps the
+last successful list on disk for disconnected use. Offline mode makes no requests
+to GitHub. No repository token or reader information is sent.
+
+Use the **Planned feature** issue template. Open issues labeled `enhancement` from
+the owner, members, or collaborators appear here. Close an issue or remove its label
+to retire it. The reader shows up to 20 entries from the newest 100 matches.
+The original Wikipedia and library management milestones are already
+in the MVP and excluded. Pull requests and malformed entries are skipped.
+
+Under `## Coming soon`, put a short heading on its own line (80 characters maximum),
+then one plain sentence (220 characters maximum). Keep links, Markdown and technical
+details outside this section. Older issues use their title and the first sentence
+under `## What` or `## Goal`.
+
 
 Authenticated arm64 offline-update bundles are tracked in
 [GitHub issue #18](https://github.com/Jason-Vaughan/TangleArk/issues?q=is%3Aissue+18). Until that issue is
@@ -186,8 +224,8 @@ not a substitute for authenticated provenance.
 
 `collections.yaml` is the product registry. Its bundled JSON Schema and semantic validator
 reject unknown fields, duplicate IDs, unsupported languages, unsafe source URL templates,
-invalid sizes or priorities, and missing source or licensing metadata. The current entry describes
-the measured English Wikipedia maxi archive; validation does not download it. Spanish remains a
+invalid sizes or priorities, and missing source or licensing metadata. It includes the English Wikipedia
+maxi archive; validation does not download it. Spanish remains a
 planned, configurable collection and is not accepted by the current schema.
 
 ### Archive acquisition
@@ -333,7 +371,14 @@ readiness clearly. Publishing these values does not create ingress routes; the t
 remains a separately approved deployment concern. Local administration uses the app origin's
 `/settings/` route, which proxies to the manager's local Unix socket.
 
-The current product registry offers the English Wikipedia pack only. **Check for updates** makes a
+The catalog includes Wikipedia, Practical Cooking, Emergency Preparedness UK and two
+English editions without pictures, [Wikivoyage](https://en.wikivoyage.org/wiki/Wikivoyage:Copyleft)
+and [Wikibooks](https://en.wikibooks.org/wiki/Wikibooks:Copyrights). Publishing a new catalog
+adds choices under **Libraries**. Each download starts only when you choose **Install**.
+For registry sizes, use the exact byte count from the archive's Kiwix Metalink file and
+verify it against the mirror response. The OPDS feed may round the size.
+
+**Check for updates** makes a
 bounded server-side request to Kiwix's public OPDS catalog, matches the exact reviewed archive
 family and flavour, and reports a newer version and byte size when one exists. The browser remains
 fully offline and never contacts Kiwix. Installing an update still downloads a complete immutable

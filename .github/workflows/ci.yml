@@ -266,19 +266,25 @@ jobs:
 
   macos-backup-safety:
     name: macOS backup safety
-    # Named image, not macos-latest: the hosted runner image is itself an
-    # unauthenticated residual trust boundary (#49) and should not float.
-    runs-on: macos-15
+    # Opt in one reviewed, same-repository PR head to a disposable Mac.
+    # Pushes, forks and subsequent commits use the pinned hosted image (#49).
+    runs-on: >-
+      ${{ github.event_name == 'pull_request' &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          github.event.pull_request.head.sha == vars.TA_MACOS_15_HEAD &&
+          'ta-macos-15-arm64' || 'macos-15' }}
     timeout-minutes: 10
 
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install uv
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
-          enable-cache: true
+          enable-cache: ${{ runner.environment == 'github-hosted' }}
           cache-dependency-glob: uv.lock
           version: "0.7.3"
 
@@ -291,7 +297,23 @@ jobs:
             RESTIC_AUTH_PINNED_FINGERPRINT RESTIC_AUTH_KEY_FILE RESTIC_AUTH_BASE_URL \
             RESTIC_AUTH_TEST_SYNC_HOOK
           out_dir=$(scripts/install-restic-authenticated.sh)
+          if [[ "${{ runner.environment }}" == "self-hosted" ]]; then
+            [[ "$(sw_vers -productVersion)" == 15.* && "$(uname -m)" == arm64 ]]
+            # The backup code only accepts tools in trusted installation paths.
+            cmp "$out_dir/restic" /usr/local/bin/restic
+          fi
           echo "$out_dir" >> "$GITHUB_PATH"
 
       - name: Test descriptor-anchored backup paths
-        run: uv run --python 3.12 pytest tests/test_backup.py
+        run: |
+          uv run --python 3.12 pytest tests/test_backup.py --junitxml="$RUNNER_TEMP/backup.xml"
+          if [[ "${{ runner.environment }}" == "self-hosted" ]]; then
+            uv run --python 3.12 python - "$RUNNER_TEMP/backup.xml" <<'PYTHON'
+          import sys
+          import xml.etree.ElementTree as ET
+
+          cases = ET.parse(sys.argv[1]).findall(".//testcase")
+          if not cases or any(case.find("skipped") is not None for case in cases):
+              sys.exit("The dedicated Mac must run every backup test")
+          PYTHON
+          fi

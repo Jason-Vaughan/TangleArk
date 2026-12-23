@@ -76,7 +76,8 @@ def test_reader_is_an_opaque_hostile_content_boundary() -> None:
 def test_header_and_offline_help_keep_the_mvp_contract_local() -> None:
     """Keep Help offline and expose only validated local status metadata."""
     assert (
-        '<span class="brand-library" id="brand-library" aria-current="page" hidden>Wikipedia</span>'
+        '<a class="brand-library" id="brand-library" href="/" '
+        'aria-current="page" hidden>Wikipedia</a>'
     ) in INDEX
     assert 'class="brand-version" id="brand-version" hidden' in INDEX
     assert 'id="about-version">Unavailable</strong>' in INDEX
@@ -110,16 +111,15 @@ def test_header_and_offline_help_keep_the_mvp_contract_local() -> None:
     assert 'aria-controls="help-dialog"' in INDEX
     assert '<dialog class="help-dialog" id="help-dialog"' in INDEX
     assert "Available without internet" in INDEX
-    assert "Available now" in INDEX
+    assert 'href="#help-plans">Coming soon' in INDEX
     assert "Coming soon" in INDEX
-    assert "These are planned capabilities, not controls or features in this release." in INDEX
-    for future_capability in (
-        "Maps and ARK mode",
-        "Authenticated arm64 offline-update bundles",
-        "GitHub issue #18",
-    ):
-        assert future_capability in INDEX
-    assert "The Libraries drawer switches installed content" in INDEX
+    assert 'settingsRequest("/coming-soon")' in INDEX
+    assert "These features are planned for future releases." in INDEX
+    assert "api.github.com" not in INDEX
+    assert "Maps and ARK mode" not in INDEX
+    assert '<a href="#help-content">Manage libraries</a>' in INDEX
+    assert 'id="help-open-libraries">Open Libraries</button>' in INDEX
+    assert "WAN connection" not in INDEX
     assert "Downloadable libraries:</strong>" not in INDEX
     assert 'aria-label="Coming soon Help sections"' not in INDEX
     assert '<a href="#help-software-updates">Software updates</a>' in INDEX
@@ -150,27 +150,23 @@ def test_header_and_offline_help_keep_the_mvp_contract_local() -> None:
 def test_help_keyboard_focus_and_responsive_header_contracts() -> None:
     """Keep dialog keyboard behavior and narrow header placement explicit."""
     opening = _function_source("openHelp")
-    assert 'helpViewStack = [{ route: "help-home", invoker: null }]' in opening
+    assert 'showHelpRoute("help-start")' in opening
     assert "helpDialog.showModal()" in opening
     assert "helpTitle.focus()" in opening
     closing = _function_source("closeHelp")
-    assert "helpViewStack = []" in closing
     assert "helpDialog.close()" in closing
     assert "helpButton.focus()" in closing
     navigation = _function_source("navigateHelp")
     assert "event.preventDefault()" in navigation
-    assert "helpViewStack.push({ route, invoker: link })" in navigation
+    assert "link.focus(" in navigation
     assert "showHelpRoute(route)" in navigation
-    back = _function_source("backHelp")
-    assert "helpViewStack.pop()" in back
-    assert "showHelpRoute(previous.route, { restoreFocus: departed.invoker })" in back
     deep_link = _function_source("openHelpFromLocation")
     assert "helpRouteFromLocation()" in deep_link
-    assert "helpViewStack.push({ route, invoker })" in deep_link
-    for source in (opening, closing, navigation, back, deep_link):
+    assert "showHelpRoute(route)" in deep_link
+    for source in (opening, closing, navigation, deep_link):
         for forbidden in ("pushState", "replaceState", "history.back", "history.go"):
             assert forbidden not in source
-    assert 'helpBack.addEventListener("click", backHelp)' in INDEX
+    assert 'id="help-back"' not in INDEX
     assert 'helpDialog.addEventListener("click", navigateHelp)' in INDEX
     assert 'window.addEventListener("hashchange", openHelpFromLocation)' in INDEX
     assert "openHelpFromLocation()" in INDEX
@@ -180,11 +176,12 @@ def test_help_keyboard_focus_and_responsive_header_contracts() -> None:
     assert "last.focus()" in focus_trap
     assert "first.focus()" in focus_trap
     assert 'if (event.key !== "Escape") return;' in INDEX
-    assert 'helpDialog.addEventListener("close", () => helpButton.focus())' in INDEX
-    assert '"library library library"' in INDEX
-    assert '"archive archive archive"' in INDEX
-    assert '"settings help theme"' in INDEX
-    assert "grid-template-columns: minmax(0, 1fr) auto auto" in INDEX
+    assert 'helpDialog.addEventListener("close",' in INDEX
+    assert "if (!libraryMenu.open) helpButton.focus();" in INDEX
+    assert 'title="Select, install, or remove libraries"' in INDEX
+    assert 'class="archive-pill"' not in INDEX
+    assert INDEX.index('id="library-drawer"') < INDEX.index('id="archive-status"')
+    assert 'window.location.hash === "#libraries"' in INDEX
     assert 'libraryMenuLabel.setAttribute("aria-expanded", String(libraryMenu.open))' in INDEX
     assert 'event.key === "Escape"' in INDEX
     assert 'event.key !== "Tab"' in INDEX
@@ -1025,6 +1022,10 @@ def test_library_control_persists_after_real_browser_catalog_hydration(
         const settings = document.querySelector("#manager-link");
         const active = document.querySelector("#brand-library");
         const brand = document.querySelector(".brand");
+        document.body.dataset.drawerLinked = String(
+          menu.open && !location.hash && menu.contains(document.querySelector('#archive-status'))
+          && document.querySelector('#library-drawer').getBoundingClientRect().left >= 0
+        );
         document.body.dataset.libraryMenuVisible = String(
           !menu.hidden && getComputedStyle(menu).display !== "none"
         );
@@ -1034,19 +1035,20 @@ def test_library_control_persists_after_real_browser_catalog_hydration(
         document.body.dataset.activeLibrary = active.textContent;
         document.body.dataset.brandAccessible = String(
           brand.getAttribute("aria-label") === null
-          && brand.textContent.includes(active.textContent)
+          && brand.textContent.includes("TangleArk") && active.nextElementSibling === menu
+          && active.matches('a[href="/"]') && active.tabIndex === 0
         );
         const libraryPill = document.querySelector("#library-menu-label").getBoundingClientRect();
         document.body.dataset.libraryControlCompact = String(
           libraryPill.width > libraryPill.height
           && libraryPill.height <= 60
           && getComputedStyle(document.querySelector("#library-menu-label")).whiteSpace === "nowrap"
-          && getComputedStyle(active).whiteSpace === "nowrap"
+          && active.scrollWidth <= active.clientWidth
           && !menu.hidden
           && document.querySelector("#installed-library-menu") === null
         );
         document.body.dataset.libraryOptions = String(
-          document.querySelectorAll('#library-picker button[role="option"]').length
+          document.querySelectorAll('#library-picker button[data-book-id]').length
         );
         document.body.dataset.settingsVisible = String(
           !settings.hidden
@@ -1119,7 +1121,7 @@ def test_library_control_persists_after_real_browser_catalog_hydration(
                 f"--user-data-dir={profile}",
                 "--virtual-time-budget=2500",
                 "--dump-dom",
-                f"http://127.0.0.1:{server.server_port}/",
+                f"http://127.0.0.1:{server.server_port}/#libraries",
             ],
             check=True,
             capture_output=True,
@@ -1127,6 +1129,7 @@ def test_library_control_persists_after_real_browser_catalog_hydration(
             timeout=30,
         )
 
+    assert 'data-drawer-linked="true"' in completed.stdout
     assert 'data-library-menu-visible="true"' in completed.stdout
     assert f'data-library-label="{expected_label}"' in completed.stdout
     assert f'data-active-library="{expected_active_library}"' in completed.stdout
@@ -1144,12 +1147,13 @@ def test_library_control_persists_after_real_browser_catalog_hydration(
     ("viewport_width", "expect_header_wrapped"),
     [
         (1530, False),
-        (1300, True),
-        (1200, True),
-        (1121, True),
+        (1300, False),
+        (1200, False),
+        (1121, False),
         (1120, True),
         (900, True),
         (700, True),
+        (390, True),
     ],
 )
 def test_application_header_preserves_complete_labels_without_overlap(
@@ -1165,7 +1169,6 @@ def test_application_header_preserves_complete_labels_without_overlap(
         const status = document.querySelector('.topbar-status');
         const controls = [
           document.querySelector('#library-menu-label'),
-          document.querySelector('#archive-status'),
           document.querySelector('#manager-link'),
           document.querySelector('#help-button'),
           document.querySelector('#theme-toggle')
@@ -1196,8 +1199,11 @@ def test_application_header_preserves_complete_labels_without_overlap(
         document.body.dataset.singleRow = String(
           rects.every((rect) => Math.abs(rect.top - firstTop) < 2)
         );
+        document.body.dataset.libraryAdjacent = String(
+          rects[0].left - selected.getBoundingClientRect().right === 8
+        );
         document.body.dataset.desktopHeadroom = String(
-          topbar.clientWidth - brandRect.width - statusRect.width >= 32
+          rects[1].left - rects[0].right >= 32
         );
         document.body.dataset.headerWrapped = String(
           statusRect.top >= brandRect.bottom + 2
@@ -1207,7 +1213,7 @@ def test_application_header_preserves_complete_labels_without_overlap(
           selected.textContent === 'Sustainable Living & Appropriate Technology'
           && selected.scrollWidth <= selected.clientWidth
           && getComputedStyle(selected).textOverflow !== 'ellipsis'
-          && getComputedStyle(selected).whiteSpace === 'nowrap'
+          && selected.getBoundingClientRect().right <= innerWidth
         );
         const theme = document.querySelector('#theme-toggle').getBoundingClientRect();
         document.body.dataset.themeCompact = String(theme.width < 150 && theme.height <= 44);
@@ -1279,6 +1285,7 @@ def test_application_header_preserves_complete_labels_without_overlap(
     assert 'data-controls-overlap="false"' in completed.stdout
     assert 'data-brand-overlap="false"' in completed.stdout
     assert 'data-whole-labels="true"' in completed.stdout
+    assert 'data-library-adjacent="true"' in completed.stdout
     if viewport_width == 1530:
         assert 'data-single-row="true"' in completed.stdout
         assert 'data-desktop-headroom="true"' in completed.stdout
@@ -1391,7 +1398,7 @@ def test_download_runs_directly_without_settings_credentials() -> None:
     probe = """<script>
       const startDirectFlow = () => {
         const download = Array.from(document.querySelectorAll(".library-card button"))
-          .find((button) => button.textContent === "Download");
+          .find((button) => button.textContent === "Install");
         if (!download) {
           setTimeout(startDirectFlow, 50);
           return;
@@ -1694,9 +1701,10 @@ def test_unified_libraries_drawer_runs_direct_actions_and_gates_capabilities() -
             },
         ]
     }
+    # Cooking must be absent from the reader for the Install exercise.
     catalog = b"""<?xml version='1.0'?><feed xmlns='http://www.w3.org/2005/Atom'>
-      <entry><title>Based Cooking</title><language>eng</language><articleCount>321</articleCount>
-      <link type='text/html' href='/content/based.cooking_en_all_2026-11/'/></entry>
+      <entry><title>First Aid</title><language>eng</language><articleCount>321</articleCount>
+      <link type='text/html' href='/content/first_aid_en_all_2026-11/'/></entry>
       <entry><title>Wikipedia</title><language>eng</language><articleCount>6900000</articleCount>
       <link type='text/html' href='/content/wikipedia_en_all_maxi_2026-11/'/></entry>
     </feed>"""
@@ -1706,13 +1714,30 @@ def test_unified_libraries_drawer_runs_direct_actions_and_gates_capabilities() -
         const menu = document.querySelector("#library-menu");
         menu.open = true;
         setTimeout(() => {
+          const drawer = document.querySelector("#library-drawer");
+          const close = document.querySelector("#library-menu-close");
+          drawer.scrollTop = drawer.scrollHeight;
+          const bounds = drawer.getBoundingClientRect();
+          const button = close.getBoundingClientRect();
+          document.body.dataset.closePinned = String(drawer.scrollTop > 0
+            && button.top >= bounds.top && button.bottom <= bounds.bottom);
+          drawer.querySelector("h2").click();
+          document.body.dataset.insideOpen = String(menu.open);
+          close.click();
+          document.body.dataset.closeButton = String(!menu.open
+            && document.activeElement.id === "library-menu-label");
+          menu.open = true;
+          document.querySelector("#search-input").click();
+          document.body.dataset.outsideClosed = String(!menu.open);
+          menu.open = true;
+          drawer.scrollTop = 0;
           document.body.dataset.drawerPill = document.querySelector(
             "#library-menu-label"
           ).textContent;
           document.body.dataset.drawerExpanded = document.querySelector(
             "#library-menu-label"
           ).getAttribute("aria-expanded");
-          document.querySelector('button[data-book-id^="based.cooking_"]').click();
+          document.querySelector('button[data-book-id^="first_aid_"]').click();
           document.body.dataset.drawerSwitched = document.querySelector(
             "#archive-status"
           ).textContent;
@@ -1728,7 +1753,7 @@ def test_unified_libraries_drawer_runs_direct_actions_and_gates_capabilities() -
             ".library-card-meta"
           ).textContent;
           Array.from(cooking.querySelectorAll("button"))
-            .find((button) => button.textContent === "Download").click();
+            .find((button) => button.textContent === "Install").click();
           setTimeout(() => {
             document.body.dataset.drawerCredentialUi = String(Boolean(
               document.querySelector('#library-auth, input[type="password"]')
@@ -1749,10 +1774,19 @@ def test_unified_libraries_drawer_runs_direct_actions_and_gates_capabilities() -
               document.querySelectorAll('[data-library-id="practical_cooking"] button')
             ).some((button) => button.textContent === "Cancel"));
           }, 1400);
-          setTimeout(() => {
+          // Wait for the install to finish before checking for new titles, then
+          // let that refresh finish before starting a second catalog mutation.
+          setTimeout(async () => {
+            const check = document.querySelector("#library-check-updates");
+            const waitFor = async (ready) => {
+              while (!ready()) await new Promise((resolve) => setTimeout(resolve, 50));
+            };
+            await waitFor(() => !check.disabled);
             search.value = "";
             search.dispatchEvent(new Event("input", {bubbles: true}));
-            document.querySelector("#library-check-updates").click();
+            check.click();
+            await waitFor(() => !check.disabled
+              && document.querySelector('[data-library-id="gardening"]'));
             const wikipedia = document.querySelector('[data-library-id="wikipedia_en_all_maxi"]');
             document.body.dataset.drawerUpdate = wikipedia.querySelector(
               ".library-state"
@@ -1886,7 +1920,7 @@ def test_unified_libraries_drawer_runs_direct_actions_and_gates_capabilities() -
                     state="running",
                     action="install",
                     collection_id=payload["collection_id"],
-                    version=payload["target_version"],
+                    version=projection["libraries"][0]["version"],
                     phase="receiving",
                     expected_bytes=None,
                     received_bytes=0,
@@ -1894,6 +1928,14 @@ def test_unified_libraries_drawer_runs_direct_actions_and_gates_capabilities() -
                 )
                 self._json({"operation": operation}, status=202)
             elif path == "/settings/api/libraries/check-updates":
+                projection["libraries"].append(
+                    dict(
+                        projection["libraries"][0], id="gardening", identity="garden", name="Garden"
+                    )
+                )
+                protected_libraries["libraries"].append(
+                    dict(protected_libraries["libraries"][0], id="gardening", identity="garden")
+                )
                 self._json(
                     {
                         "updates": [
@@ -1925,7 +1967,7 @@ def test_unified_libraries_drawer_runs_direct_actions_and_gates_capabilities() -
                 "--disable-sync",
                 "--no-first-run",
                 f"--user-data-dir={profile}",
-                "--virtual-time-budget=6500",
+                "--virtual-time-budget=12000",
                 "--dump-dom",
                 f"http://127.0.0.1:{server.server_port}/",
             ],
@@ -1936,9 +1978,13 @@ def test_unified_libraries_drawer_runs_direct_actions_and_gates_capabilities() -
         )
         expected_origin = f"http://127.0.0.1:{server.server_port}"
 
+    assert 'data-close-pinned="true"' in completed.stdout
+    assert 'data-inside-open="true"' in completed.stdout
+    assert 'data-close-button="true"' in completed.stdout
+    assert 'data-outside-closed="true"' in completed.stdout
     assert 'data-drawer-pill="Libraries"' in completed.stdout
     assert 'data-drawer-expanded="true"' in completed.stdout
-    assert 'data-drawer-switched="Offline · Based Cooking · Nov 2026"' in completed.stdout
+    assert 'data-drawer-switched="Offline · First Aid · Nov 2026"' in completed.stdout
     assert 'data-drawer-cards="1"' in completed.stdout
     assert "23 MB" in completed.stdout
     assert 'data-drawer-credential-ui="false"' in completed.stdout
@@ -1949,6 +1995,7 @@ def test_unified_libraries_drawer_runs_direct_actions_and_gates_capabilities() -
     assert 'data-drawer-cancel="true"' in completed.stdout
     assert 'data-drawer-update="Update available"' in completed.stdout
     assert 'data-drawer-remove="true"' in completed.stdout
+    assert 'data-library-id="gardening"' in completed.stdout
     assert 'data-drawer-closed="true"' in completed.stdout
     assert 'data-drawer-focus="library-menu-label"' in completed.stdout
     install = next(
@@ -1962,6 +2009,7 @@ def test_unified_libraries_drawer_runs_direct_actions_and_gates_capabilities() -
         for request in requests
         if request["path"] == "/settings/api/libraries/check-updates"
     )
+    assert json.loads(install["body"]) == {"collection_id": "practical_cooking"}
     assert install["origin"] == expected_origin
     assert remove["origin"] == expected_origin
     assert update_check["origin"] == expected_origin
@@ -2414,9 +2462,19 @@ def test_reader_copy_tracks_selected_catalog_library_in_a_real_browser(
         document.body.dataset.copyOverview = document.querySelector(
           "#help-library-overview"
         ).textContent;
-        document.body.dataset.copyManager = document.querySelector(
-          "#help-library-manager"
+        document.body.dataset.copySelector = document.querySelector(
+          "#help-library-selector"
         ).textContent;
+        document.querySelector("#help-button").click();
+        document.querySelector('a[href="#help-content"]').click();
+        document.querySelector("#help-open-libraries").click();
+        setTimeout(() => {{
+          document.body.dataset.helpOpenedLibraries = String(
+            !document.querySelector("#help-dialog").open
+            && document.querySelector("#library-menu").open
+            && document.activeElement.id === "library-menu-close"
+          );
+        }}, 200);
       }}, 1000);
     </script>"""
     instrumented = INDEX.replace("</body>", f"{probe}</body>").encode()
@@ -2482,8 +2540,9 @@ def test_reader_copy_tracks_selected_catalog_library_in_a_real_browser(
     assert f'data-copy-summary="{expected_summary}"' in completed.stdout
     selected = "Based Cooking" if catalog_state != "wikipedia-only" else "Wikipedia"
     assert f'data-copy-status="Offline · {selected} · Nov 2026"' in completed.stdout
-    assert f"installed {expected_prompt.removeprefix('Search ')} snapshot" in completed.stdout
-    assert f"reviewed {selected} catalog" in completed.stdout
+    assert f'data-copy-overview="You can search and read {selected} offline.' in completed.stdout
+    assert f'data-copy-selector="Your current library is {selected}."' in completed.stdout
+    assert 'data-help-opened-libraries="true"' in completed.stdout
 
 
 @pytest.mark.skipif(
@@ -2503,7 +2562,7 @@ def test_hydrated_main_settings_help_catalog_and_back_navigation_in_a_real_brows
           const helpReady = document.querySelector("#help-dialog").open
             && !document.querySelector("#help-content").hidden;
           const catalogReady = document.querySelectorAll(
-            '#library-picker button[role="option"]'
+            '#library-picker button[data-book-id]'
           ).length === 1;
           if (helpReady && catalogReady) {
             sessionStorage.setItem(
@@ -2514,7 +2573,7 @@ def test_hydrated_main_settings_help_catalog_and_back_navigation_in_a_real_brows
           return;
         }
         const catalogReady = document.querySelectorAll(
-          '#library-picker button[role="option"]'
+          '#library-picker button[data-book-id]'
         ).length === 1;
         const settings = document.querySelector("#manager-link");
         if (catalogReady && !settings.hidden) location.href = settings.href;
@@ -2641,7 +2700,7 @@ def test_help_and_settings_link_behavior_in_a_real_browser() -> None:
       document.body.dataset.focusOpen = document.activeElement.id;
       document.body.dataset.helpLanding = String(
         !document.querySelector("#help-home").hidden
-        && document.querySelector("#help-home h3").textContent === "Available now"
+        && !document.querySelector("#help-start").hidden
       );
       document.body.dataset.helpOpenHistory = String(
         history.length === shellHistoryLength && window.location.href === shellURL
@@ -2653,28 +2712,25 @@ def test_help_and_settings_link_behavior_in_a_real_browser() -> None:
         "help-troubleshooting",
         "help-support",
         "help-software-updates",
-        "help-about"
+        "help-about",
+        "help-plans"
       ];
       document.body.dataset.everyHelpSubmenu = String(helpRoutes.every((route) => {
         const link = document.querySelector(`.help-nav a[href="#${route}"]`);
         link.click();
-        const opened = (
-          document.activeElement.id === route
+        return document.activeElement === link
           && !document.querySelector(`#${route}`).hidden
-          && !document.querySelector("#help-back").hidden
-          && history.length === shellHistoryLength
-          && window.location.href === shellURL
-        );
-        document.querySelector("#help-back").click();
-        return opened
-          && !document.querySelector("#help-home").hidden
-          && document.activeElement === link
+          && document.querySelectorAll(".help-view:not([hidden])").length === 1
+          && document.querySelectorAll(".help-nav a[aria-current]").length === 1
+          && link.hasAttribute("aria-current")
+          && link.getClientRects().length > 0
+          && !document.querySelector("#help-back")
           && history.length === shellHistoryLength
           && window.location.href === shellURL;
       }));
       const helpDialog = document.querySelector("#help-dialog");
       const helpLastControl = document.querySelector(
-        '.help-nav a[href="#help-about"]'
+        '.help-nav a[href="#help-plans"]'
       );
       helpLastControl.focus();
       helpDialog.dispatchEvent(new KeyboardEvent("keydown", {key: "Tab", bubbles: true}));
@@ -2698,7 +2754,9 @@ def test_help_and_settings_link_behavior_in_a_real_browser() -> None:
       const supportForm = document.querySelector("#support-form");
       const supportDownload = document.querySelector("#support-download");
       const supportPreview = document.querySelector("#support-preview");
-      document.body.dataset.supportFocused = String(document.activeElement.id === "help-support");
+      document.body.dataset.supportFocused = String(
+        document.activeElement.matches('.help-nav a[href="#help-support"]')
+      );
       document.body.dataset.helpNavigateHistory = String(
         history.length === shellHistoryLength && window.location.href === shellURL
       );
@@ -2710,14 +2768,15 @@ def test_help_and_settings_link_behavior_in_a_real_browser() -> None:
       supportForm.requestSubmit();
       document.body.dataset.previewVisible = String(!supportPreview.hidden);
       document.body.dataset.downloadConfirmed = String(!supportDownload.hidden);
-      document.querySelector("#help-back").click();
+      document.querySelector('.help-nav a[href="#help-start"]').click();
+      document.querySelector('.help-nav a[href="#help-support"]').click();
       setTimeout(() => {
-        document.body.dataset.helpBackHome = String(
-          !document.querySelector("#help-home").hidden
+        document.body.dataset.helpDraftRetained = String(
+          !supportPreview.hidden && supportForm.elements.summary.value === "Search problem"
           && history.length === shellHistoryLength
           && window.location.href === shellURL
         );
-        document.body.dataset.helpBackFocus = String(
+        document.body.dataset.helpTopicFocus = String(
           document.activeElement.matches('.help-nav a[href="#help-support"]')
         );
         document.querySelector("#help-dialog").dispatchEvent(
@@ -2744,17 +2803,17 @@ def test_help_and_settings_link_behavior_in_a_real_browser() -> None:
             history.length === readerHistoryLength && window.location.href === readerURL
           );
           document.body.dataset.helpTargetFocused = String(
-            document.activeElement.id === "help-safety"
+            document.activeElement.matches('.help-nav a[href="#help-safety"]')
           );
-          document.querySelector("#help-back").click();
+          document.querySelector('.help-nav a[href="#help-start"]').click();
           setTimeout(() => {
-            document.body.dataset.helpHistoryBack = String(
-              !document.querySelector("#help-home").hidden
+            document.body.dataset.helpHistorySwitch = String(
+              !document.querySelector("#help-start").hidden
               && history.length === readerHistoryLength
               && window.location.href === readerURL
             );
             document.body.dataset.helpHistoryFocus = String(
-              document.activeElement.matches('.help-nav a[href="#help-safety"]')
+              document.activeElement.matches('.help-nav a[href="#help-start"]')
             );
             document.querySelector("#help-close").click();
             setTimeout(() => {
@@ -2879,15 +2938,15 @@ def test_help_and_settings_link_behavior_in_a_real_browser() -> None:
     assert 'data-download-gated="true"' in completed.stdout
     assert 'data-preview-visible="true"' in completed.stdout
     assert 'data-download-confirmed="true"' in completed.stdout
-    assert 'data-help-back-home="true"' in completed.stdout
-    assert 'data-help-back-focus="true"' in completed.stdout
+    assert 'data-help-draft-retained="true"' in completed.stdout
+    assert 'data-help-topic-focus="true"' in completed.stdout
     assert 'data-help-closed="true"' in completed.stdout
     assert 'data-focus-closed="help-button"' in completed.stdout
     assert 'data-help-close-history="true"' in completed.stdout
     assert 'data-reader-entered="true"' in completed.stdout
     assert 'data-help-history-stable="true"' in completed.stdout
     assert 'data-help-target-focused="true"' in completed.stdout
-    assert 'data-help-history-back="true"' in completed.stdout
+    assert 'data-help-history-switch="true"' in completed.stdout
     assert 'data-help-history-focus="true"' in completed.stdout
     assert 'data-help-close-reader="true"' in completed.stdout
     assert 'data-one-back-shell="true"' in completed.stdout
@@ -2897,115 +2956,59 @@ def test_help_and_settings_link_behavior_in_a_real_browser() -> None:
     _chrome() is None,
     reason="Chrome/Chromium unavailable for Help deep-link proof",
 )
-def test_help_deep_link_and_back_work_from_the_offline_local_shell() -> None:
-    """Open local Help deep links at load or on hashchange and return in place."""
+def test_help_deep_links_and_inline_topics_work_from_the_offline_local_shell() -> None:
+    """Keep the topic selector visible on startup and hash changes without history churn."""
     probe = """<script>
-      const initialHistoryLength = history.length;
-      const initialURL = window.location.href;
-      const postLoadRoute = new URL(window.location.href).searchParams.get("post-load");
-      const directRoute = window.location.hash.slice(1);
-      if (postLoadRoute) {
-        window.location.hash = `#${postLoadRoute}`;
-        const changedHistoryLength = history.length;
-        const changedURL = window.location.href;
-        setTimeout(() => {
-          if (postLoadRoute === "help-unknown") {
-            document.body.dataset.changedUnknownHelpSafe = String(
-              !document.querySelector("#help-dialog").open
-              && document.querySelector("#help-back").hidden
-              && history.length === changedHistoryLength
-              && window.location.href === changedURL
-            );
-            return;
-          }
-          document.body.dataset.changedHelpOpen = String(
-            document.querySelector("#help-dialog").open
+      const dialog = document.querySelector("#help-dialog");
+      const changed = new URL(location.href).searchParams.get("post-load");
+      function verify(route) {
+        const length = history.length;
+        const url = location.href;
+        if (route === "help-unknown") {
+          document.body.dataset.unknownSafe = String(
+            !dialog.open && location.hash === "#help-unknown"
           );
-          document.body.dataset.changedHelpFocused = document.activeElement.id;
-          document.body.dataset.changedHelpOnly = String(
-            !document.querySelector(`#${postLoadRoute}`).hidden
-            && document.querySelector("#help-home").hidden
-            && !document.querySelector("#help-back").hidden
-          );
-          document.body.dataset.changedHelpHistoryStable = String(
-            history.length === changedHistoryLength && window.location.href === changedURL
-          );
-          document.querySelector("#help-back").click();
-          setTimeout(() => {
-            document.body.dataset.changedHelpHome = String(
-              window.location.hash === `#${postLoadRoute}`
-              && !document.querySelector("#help-home").hidden
-              && document.querySelector(`#${postLoadRoute}`).hidden
-            );
-            document.body.dataset.changedHelpFocusRestored = String(
-              document.activeElement.matches(`.help-nav a[href="#${postLoadRoute}"]`)
-            );
-            document.body.dataset.changedHelpBackHistoryStable = String(
-              history.length === changedHistoryLength && window.location.href === changedURL
-            );
-            if (postLoadRoute !== "help-content") return;
-            window.location.hash = "#help-safety";
-            const renavigateHistoryLength = history.length;
-            const renavigateURL = window.location.href;
-            setTimeout(() => {
-              document.body.dataset.changedHelpRenavigated = String(
-                document.querySelector("#help-dialog").open
-                && !document.querySelector("#help-safety").hidden
-                && document.querySelector("#help-home").hidden
-                && document.activeElement.id === "help-safety"
-              );
-              document.body.dataset.changedHelpRenavigateHistoryStable = String(
-                history.length === renavigateHistoryLength
-                && window.location.href === renavigateURL
-              );
-              document.querySelector("#help-back").click();
-              setTimeout(() => {
-                document.body.dataset.changedHelpRenavigateBack = String(
-                  !document.querySelector("#help-home").hidden
-                  && document.activeElement.matches('.help-nav a[href="#help-safety"]')
-                  && history.length === renavigateHistoryLength
-                  && window.location.href === renavigateURL
-                );
-              }, 50);
-            }, 50);
-          }, 50);
-        }, 50);
-      } else if (directRoute === "help-unknown") {
-        document.body.dataset.unknownHelpSafe = String(
-          !document.querySelector("#help-dialog").open
-          && document.querySelector("#help-back").hidden
-          && history.length === initialHistoryLength
-          && window.location.href === initialURL
-        );
-      } else {
-      document.body.dataset.deepHelpOpen = String(document.querySelector("#help-dialog").open);
-      document.body.dataset.deepHelpFocused = document.activeElement.id;
-      document.body.dataset.deepHelpOnly = String(
-        !document.querySelector(`#${directRoute}`).hidden
-        && document.querySelector("#help-home").hidden
-        && !document.querySelector("#help-back").hidden
-      );
-      document.querySelector("#help-back").click();
-      setTimeout(() => {
-        document.body.dataset.deepHelpHome = String(
-          window.location.hash === `#${directRoute}`
-          && !document.querySelector("#help-home").hidden
-          && document.querySelector(`#${directRoute}`).hidden
-        );
-        document.body.dataset.deepHelpFocusRestored = String(
-          document.activeElement.matches(`.help-nav a[href="#${directRoute}"]`)
-        );
-        document.body.dataset.deepHelpHistoryStable = String(
-          history.length === initialHistoryLength && window.location.href === initialURL
-        );
-        document.querySelector("#help-close").click();
-        document.body.dataset.deepHelpClosed = String(
-          !document.querySelector("#help-dialog").open
-          && history.length === initialHistoryLength
-          && window.location.href === initialURL
-        );
-      }, 50);
+          return;
+        }
+        const topic = document.querySelector(`.help-nav a[href="#${route}"]`);
+        document.body.dataset.routeOpened = String(dialog.open
+          && document.activeElement.id === route
+          && topic.hasAttribute("aria-current") && topic.getClientRects().length > 0
+          && !document.getElementById(route).hidden);
+        const next = route === "help-start" ? "help-content" : "help-start";
+        const pill = document.querySelector(`.help-nav a[href="#${next}"]`);
+        pill.click();
+        document.body.dataset.inlineSwitch = String(dialog.open && document.activeElement === pill
+          && !document.getElementById(next).hidden && document.getElementById(route).hidden
+          && !topic.hasAttribute("aria-current") && pill.hasAttribute("aria-current")
+          && history.length === length && location.href === url);
+        function finish() {
+          const beforeClose = location.href;
+          const entries = history.length;
+          document.querySelector("#help-close").click();
+          document.body.dataset.closed = String(!dialog.open
+            && document.activeElement.id === "help-button"
+            && location.href === beforeClose && history.length === entries);
+        }
+        if (changed === "help-content") {
+          window.addEventListener("hashchange", () => {
+            document.body.dataset.renavigated = String(dialog.open
+              && document.activeElement.id === "help-safety"
+              && !document.querySelector("#help-safety").hidden
+              && document.querySelector("#help-start").hidden && history.length === length + 1);
+            finish();
+          }, {once: true});
+          location.hash = "#help-safety";
+        } else finish();
       }
+      if (changed) {
+        // During page load Chrome can replace the current history entry for a hash change.
+        // Start the post-load scenario in a new task after the load event has completed.
+        window.addEventListener("load", () => setTimeout(() => {
+          window.addEventListener("hashchange", () => verify(changed), {once: true});
+          location.hash = "#" + changed;
+        }, 0), {once: true});
+      } else verify(location.hash.slice(1));
     </script>"""
     instrumented = INDEX.replace("</body>", f"{probe}</body>").encode()
 
@@ -3072,34 +3075,17 @@ def test_help_deep_link_and_back_work_from_the_offline_local_shell() -> None:
         "help-support",
         "help-software-updates",
         "help-about",
+        "help-plans",
     )
-    completed = {route: run_target(f"#{route}") for route in help_routes}
-    unknown = run_target("#help-unknown")
-    changed = {route: run_target(f"?post-load={route}") for route in help_routes}
-    changed_unknown = run_target("?post-load=help-unknown")
-
-    for route, result in completed.items():
-        assert 'data-deep-help-open="true"' in result.stdout
-        assert f'data-deep-help-focused="{route}"' in result.stdout
-        assert 'data-deep-help-only="true"' in result.stdout
-        assert 'data-deep-help-home="true"' in result.stdout
-        assert 'data-deep-help-focus-restored="true"' in result.stdout
-        assert 'data-deep-help-history-stable="true"' in result.stdout
-        assert 'data-deep-help-closed="true"' in result.stdout
-    assert 'data-unknown-help-safe="true"' in unknown.stdout
-    for route, result in changed.items():
-        assert 'data-changed-help-open="true"' in result.stdout
-        assert f'data-changed-help-focused="{route}"' in result.stdout
-        assert 'data-changed-help-only="true"' in result.stdout
-        assert 'data-changed-help-history-stable="true"' in result.stdout
-        assert 'data-changed-help-home="true"' in result.stdout
-        assert 'data-changed-help-focus-restored="true"' in result.stdout
-        assert 'data-changed-help-back-history-stable="true"' in result.stdout
-    renavigated = changed["help-content"]
-    assert 'data-changed-help-renavigated="true"' in renavigated.stdout
-    assert 'data-changed-help-renavigate-history-stable="true"' in renavigated.stdout
-    assert 'data-changed-help-renavigate-back="true"' in renavigated.stdout
-    assert 'data-changed-unknown-help-safe="true"' in changed_unknown.stdout
+    for prefix in ("#", "?post-load="):
+        for route in help_routes:
+            result = run_target(prefix + route)
+            assert 'data-route-opened="true"' in result.stdout, (prefix, route)
+            assert 'data-inline-switch="true"' in result.stdout, (prefix, route)
+            assert 'data-closed="true"' in result.stdout, (prefix, route)
+            if prefix == "?post-load=" and route == "help-content":
+                assert 'data-renavigated="true"' in result.stdout
+        assert 'data-unknown-safe="true"' in run_target(prefix + "help-unknown").stdout
 
 
 @pytest.mark.skipif(

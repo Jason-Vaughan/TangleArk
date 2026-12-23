@@ -45,10 +45,17 @@ def test_catalog_categories_and_review_gates_are_metadata_driven(valid_registry:
         for collection in valid_registry["collections"]
         if collection["install_status"] == "cleared"
     }
-    assert cleared == {"wikipedia_en_all_maxi", "practical_cooking", "emergency_preparedness_uk"}
+    assert cleared == {
+        "wikipedia_en_all_maxi",
+        "practical_cooking",
+        "emergency_preparedness_uk",
+        "wikivoyage_en_all_nopic",
+        "wikibooks_en_all_nopic",
+    }
     for collection in valid_registry["collections"]:
         if collection["install_status"] != "cleared":
             continue
+        assert collection["enabled"] is True
         source = collection["source"]
         assert urlsplit(source["url_pattern"]).hostname == "download.kiwix.org"
         assert "tangleark" not in source["url_pattern"].lower()

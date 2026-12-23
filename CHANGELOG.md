@@ -4,16 +4,37 @@ All notable changes to this project are documented here. Format: [Keep a Changel
 
 ## [Unreleased]
 
-### Removed
-- Remove the Settings password/access-code/session system and all unlock gates so library lifecycle
-  and software-update preferences are immediately usable, while preserving exact-origin mutation
-  checks, keeping the trusted shell/Settings/API origin distinct from Kiwix/ZIM content, and
-  retaining all download integrity and release-signature verification.
+## [0.2.0] - 2026-12-23
+
+### Added
+- Install and remove libraries from the Libraries drawer. Removing a library keeps a
+  recoverable copy on disk so Install can bring it back without another download.
+- Browse available titles by category, check for new editions, or import a matching
+  local ZIM file. The catalog now includes English Wikibooks and Wikivoyage without pictures.
+- Switch Help topics in place. Coming soon reads open GitHub enhancements when connected
+  and keeps the last successful list for offline use.
 
 ### Fixed
+- Recognize the exact v0.1.2 deployment during rollback and verify its local manager
+  identity and search results before declaring recovery complete.
+- Keep removal available for versioned and active-link reader entries, and restore
+  the last working version if file verification fails after activation.
+- Roll back interrupted library moves on restart and verify active Kiwix links against
+  the installed version on disk.
+- Recognize existing reader archives, including pinned shared Wikipedia files, so the
+  catalog no longer offers a duplicate download.
 - Install authenticated offline updates from the manifested hash-locked requirements and local
   wheelhouse without following registry URLs from `uv.lock`, while preserving online updates and
   prior-slot rollback behavior.
+
+### Changed
+- Keep the active library linked beside Libraries and move offline snapshot details into
+  the drawer. Open that drawer directly from Settings.
+
+### Removed
+- Settings no longer requires a password or access code. Anyone who can reach the trusted
+  app can manage libraries and updates. Restrict access to trusted users. Archive content
+  stays on a separate origin, and changes require the exact app origin.
 
 ## [0.1.2] - 2026-12-10
 

@@ -149,3 +149,59 @@ collections:
     emergency_usefulness: high
     priority: 6
     enabled: false
+  - id: wikivoyage_en_all_nopic
+    identity: wikivoyage_en_all_nopic
+    category_id: knowledge_archival
+    name: Wikivoyage (English, no pictures)
+    description: Travel guides, local transport and practical advice for destinations worldwide.
+    language: en
+    version: "2026-12"
+    source:
+      url_pattern: https://download.kiwix.org/zim/wikivoyage/wikivoyage_en_all_nopic_{version}.zim
+      checksum_url_pattern: https://download.kiwix.org/zim/wikivoyage/wikivoyage_en_all_nopic_{version}.zim.sha256
+      discovery:
+        type: kiwix_opds
+        endpoint: https://opds.library.kiwix.org/catalog/v2/entries
+        name: wikivoyage_en_all
+        flavour: nopic
+    license:
+      name: Creative Commons Attribution-ShareAlike 4.0 International
+      spdx: CC-BY-SA-4.0
+      url: https://creativecommons.org/licenses/by-sa/4.0/
+    attribution: Wikivoyage contributors. Text available under CC BY-SA 4.0. See individual page credits for exceptions.
+    size_bytes: 278578172
+    update_frequency: irregular
+    update_pattern: New editions appear when Kiwix publishes them.
+    last_catalog_release: "2026-12-12"
+    install_status: cleared
+    emergency_usefulness: medium
+    priority: 7
+    enabled: true
+  - id: wikibooks_en_all_nopic
+    identity: wikibooks_en_all_nopic
+    category_id: knowledge_archival
+    name: Wikibooks (English, no pictures)
+    description: Open textbooks and how-to guides on subjects from science to cooking.
+    language: en
+    version: "2026-10"
+    source:
+      url_pattern: https://download.kiwix.org/zim/wikibooks/wikibooks_en_all_nopic_{version}.zim
+      checksum_url_pattern: https://download.kiwix.org/zim/wikibooks/wikibooks_en_all_nopic_{version}.zim.sha256
+      discovery:
+        type: kiwix_opds
+        endpoint: https://opds.library.kiwix.org/catalog/v2/entries
+        name: wikibooks_en_all
+        flavour: nopic
+    license:
+      name: Creative Commons Attribution-ShareAlike 4.0 International
+      spdx: CC-BY-SA-4.0
+      url: https://creativecommons.org/licenses/by-sa/4.0/
+    attribution: Wikibooks contributors. Text available under CC BY-SA 4.0. See individual page credits for exceptions.
+    size_bytes: 3544612812
+    update_frequency: irregular
+    update_pattern: New editions appear when Kiwix publishes them.
+    last_catalog_release: "2026-10-25"
+    install_status: cleared
+    emergency_usefulness: medium
+    priority: 8
+    enabled: true

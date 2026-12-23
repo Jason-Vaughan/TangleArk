@@ -2,11 +2,12 @@
 
 ## Supported versions
 
-Security fixes are applied to the stable v0.1.2 line and the current development line. Older
+Security fixes are applied to v0.2.0, v0.1.2 and the current development line. Older
 commits, local snapshots and unmaintained deployment forks are not supported.
 
 | Version | Security support |
 |---|---|
+| v0.2.0 | Yes |
 | v0.1.2 | Yes |
 | v0.1.1 | No |
 | v0.1.0 | No |

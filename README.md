@@ -426,4 +426,5 @@ the intentionally deferred external-SSD restore exercise.
 Original TangleArk code and documentation: [MIT](LICENSE). Third-party components and every
 knowledge collection keep their own licences; the collection registry records each collection.
 See [third-party notices](THIRD_PARTY_NOTICES.md), the [security policy](SECURITY.md), the
-[contribution guide](CONTRIBUTING.md), and the [code of conduct](CODE_OF_CONDUCT.md).
+[contribution guide](CONTRIBUTING.md), the [brand guidelines](docs/brand/README.md),
+and the [code of conduct](CODE_OF_CONDUCT.md).

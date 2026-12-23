@@ -1968,16 +1968,18 @@ _PREVIEW_MARKER = "__TANGLEARK_PREVIEW_MARKER__"
 _MANAGER_BASE_MARKER = "__TANGLEARK_MANAGER_BASE__"
 
 
+# Inline the same local artwork as the reader without opening a network asset route.
+_HORIZON = Path(__file__).with_name("horizon.html").read_text(encoding="utf-8").strip()
 _MANAGER_HTML = """<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<meta name="theme-color" content="#f6f7fb">
+<meta name="theme-color" content="#f5f7f6">
 <title>TangleArk Settings</title><link rel="stylesheet" href="__TANGLEARK_MANAGER_BASE__/manager.css">
 <script src="__TANGLEARK_MANAGER_BASE__/manager.js" defer></script></head><body>
 __TANGLEARK_PREVIEW_MARKER__
 <nav class="app-header" aria-label="Primary navigation">
 <a class="brand" href="__TANGLEARK_LIBRARY_URL__" aria-label="Back to TangleArk home">
-<span class="brand-mark">TangleArk</span><span class="brand-version" id="settings-brand-version" hidden></span>
+__TANGLEARK_HORIZON__<span class="brand-version" id="settings-brand-version" hidden></span>
 </a>
 <div class="library-controls">
 <a class="brand-library" id="settings-brand-library" href="__TANGLEARK_LIBRARY_URL__" hidden></a>
@@ -2010,26 +2012,32 @@ target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer">Visual Wo
 </body></html>"""
 
 _MANAGER_CSS = """
-:root{color-scheme:light;--bg:#f6f7fb;--panel:#fff;--panel-strong:#eef1f7;--line:#d9dee8;
---ink:#1d2433;--muted:#657083;--accent:#176b47;--accent-soft:rgba(23,107,71,.14)}
-@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){color-scheme:dark;--bg:#0f131c;
---panel:#171d29;--panel-strong:#202838;--line:#303a4d;--ink:#edf1f8;--muted:#a9b3c5;
---accent:#67d39a;--accent-soft:rgba(103,211,154,.17)}}
-:root[data-theme="dark"]{color-scheme:dark;--bg:#0f131c;--panel:#171d29;--panel-strong:#202838;
---line:#303a4d;--ink:#edf1f8;--muted:#a9b3c5;--accent:#67d39a;
---accent-soft:rgba(103,211,154,.17)}
-:root[data-theme="light"]{color-scheme:light;--bg:#f6f7fb;--panel:#fff;--panel-strong:#eef1f7;
---line:#d9dee8;--ink:#1d2433;--muted:#657083;--accent:#176b47;
---accent-soft:rgba(23,107,71,.14)}
-*{box-sizing:border-box}body{font:16px/1.45 system-ui,sans-serif;max-width:1500px;margin:0 auto;
+:root{color-scheme:light;--bg:#f5f7f6;--panel:#fff;--panel-strong:#e9efec;--line:#ccd8d2;
+--ink:#16332d;--muted:#53635d;--accent:#177b55;--action-text:#fff;--accent-soft:rgba(23,123,85,.08)}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){color-scheme:dark;--bg:#11151d;
+--panel:#181d28;--panel-strong:#222935;--line:#384253;--ink:#f2f5f8;--muted:#aab4c4;
+--accent:#69d19d;--action-text:#11151d;--accent-soft:rgba(105,209,157,.17)}}
+:root[data-theme="dark"]{color-scheme:dark;--bg:#11151d;--panel:#181d28;--panel-strong:#222935;
+--line:#384253;--ink:#f2f5f8;--muted:#aab4c4;--accent:#69d19d;--action-text:#11151d;
+--accent-soft:rgba(105,209,157,.17)}
+:root[data-theme="light"]{color-scheme:light;--bg:#f5f7f6;--panel:#fff;--panel-strong:#e9efec;
+--line:#ccd8d2;--ink:#16332d;--muted:#53635d;--accent:#177b55;--action-text:#fff;
+--accent-soft:rgba(23,123,85,.08)}
+*{box-sizing:border-box}body{font:16px/1.45 Inter,system-ui,sans-serif;max-width:1500px;margin:0 auto;
 padding:0 20px 40px;background:var(--bg);color:var(--ink)}
 .app-header{position:sticky;z-index:20;top:0;display:flex;align-items:center;flex-wrap:wrap;
 justify-content:space-between;gap:12px;padding:18px 0;background:color-mix(in srgb,var(--bg) 92%,transparent);
 backdrop-filter:blur(18px)}.brand{display:inline-flex;flex:0 0 auto;align-items:center;gap:7px;
-color:var(--ink);text-decoration:none;white-space:nowrap}.brand-mark{font-size:1.08rem;font-weight:800;
-letter-spacing:-.035em}.brand-version{color:var(--muted);font-size:.66rem;font-weight:650}
+color:var(--ink);text-decoration:none;white-space:nowrap}
+.brand-mark svg{display:block;width:192px;height:auto}
+.brand-mark svg:last-child,:root[data-theme="dark"] .brand-mark svg:first-child{display:none}
+:root[data-theme="dark"] .brand-mark svg:last-child{display:block}
+@media(prefers-color-scheme:dark){
+:root:not([data-theme="light"]) .brand-mark svg:first-child{display:none}
+:root:not([data-theme="light"]) .brand-mark svg:last-child{display:block}}
+.brand-version{color:var(--muted);font-size:.66rem;font-weight:650}
 .brand-library{border-radius:999px;padding:4px 8px;background:var(--accent-soft);color:var(--accent);
-font-family:Georgia,"Times New Roman",serif;font-size:1rem;letter-spacing:-.025em;min-width:0;
+font-family:"Linux Libertine",Georgia,"Times New Roman",serif;font-variant-caps:small-caps;font-size:1rem;letter-spacing:-.025em;min-width:0;
 overflow-wrap:anywhere;text-decoration:none}
 .brand-library:hover,.brand-library:focus-visible{text-decoration:underline}
 .library-controls{display:flex;align-items:center;gap:8px;max-width:100%;margin-right:auto}
@@ -2041,7 +2049,7 @@ font-size:.86rem;font-weight:650;text-decoration:none;white-space:nowrap}.nav-pi
 background:var(--accent-soft);color:var(--accent)}
 .theme-toggle{font:inherit;font-size:.86rem;cursor:pointer}.settings-intro,main{width:min(960px,100%);margin-right:auto;
 margin-left:auto}.settings-intro{margin-top:46px;margin-bottom:28px}.eyebrow{color:var(--accent);
-font-weight:800;letter-spacing:.12em;text-transform:uppercase}h1{font-size:clamp(2rem,6vw,4rem);
+font-weight:800;letter-spacing:.12em;text-transform:uppercase}h1,h2{font-family:Merriweather,Georgia,serif}h1{font-size:clamp(2rem,6vw,4rem);
 margin:.1em 0}h2,h3{margin-top:0}.card{background:var(--panel);border:1px solid var(--line);
 padding:20px;border-radius:14px;margin:14px 0}.row,.section-title{display:flex;gap:10px;
 align-items:center;flex-wrap:wrap}.section-title{justify-content:space-between}
@@ -2050,8 +2058,8 @@ padding:7px 12px;border:1px solid var(--accent);border-radius:999px;background:v
 color:var(--accent);font-size:.78rem;font-weight:850;letter-spacing:.08em;text-transform:uppercase}
 .creator-credit{width:min(960px,100%);margin:32px auto 8px;color:var(--muted);font-size:.82rem;text-align:center}
 .creator-credit a{color:var(--accent);font-weight:700}
-label{color:var(--muted)}button,input{font:inherit;padding:10px 12px;border-radius:8px}
-button{background:var(--accent);color:var(--bg);border:0;font-weight:750;cursor:pointer}
+input{accent-color:var(--accent)}label{color:var(--muted)}button,input{font:inherit;padding:10px 12px;border-radius:8px}
+button{background:var(--accent);color:var(--action-text);border:0;font-weight:750;cursor:pointer}
 button.secondary{background:transparent;color:var(--ink);border:1px solid var(--line)}
 button:disabled{opacity:.5;cursor:not-allowed}input{background:var(--panel);color:var(--ink);border:1px solid var(--line)}
 .meta,.notice{color:var(--muted)}
@@ -2069,6 +2077,7 @@ def _manager_html(config: ManagerConfig) -> str:
         preview = f'<div class="preview-watermark">{escape(config.preview_label)}</div>'
     return (
         _MANAGER_HTML.replace(_LIBRARY_URL_MARKER, escape(_browser_library_url(config), quote=True))
+        .replace("__TANGLEARK_HORIZON__", _HORIZON)
         .replace(_PREVIEW_MARKER, preview)
         .replace(_MANAGER_BASE_MARKER, _browser_manager_prefix(config))
     )
@@ -2154,7 +2163,7 @@ function storedTheme(){try{const value=localStorage.getItem(themeKey);
 function applyTheme(choice){if(choice==='system')document.documentElement.removeAttribute('data-theme');
   else document.documentElement.dataset.theme=choice;
   const dark=choice==='dark'||(choice==='system'&&darkMedia.matches);
-  themeColor.content=dark?'#0f131c':'#f6f7fb';
+  themeColor.content=dark?'#11151d':'#f5f7f6';
   themeButton.textContent=`Theme: ${choice[0].toUpperCase()}${choice.slice(1)}`;
   themeButton.dataset.theme=choice}
 function storedLibraryLabel(){try{const value=localStorage.getItem(libraryLabelKey);

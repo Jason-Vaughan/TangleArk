@@ -1,25 +1,48 @@
 # TangleArk
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/brand/horizon/assets/horizontal-dark.svg">
+  <img src="docs/brand/horizon/assets/horizontal-light.svg" width="320" alt="TangleArk — an open book beneath a rising sun">
+</picture>
+
 *Preserving human knowledge. Independent of the internet.*
 
-TangleArk is a free, open-source reader for offline reference libraries. Download a
-snapshot of English Wikipedia while you're connected, then browse articles and search
-their full text on your own hardware without an internet connection. The catalog also
-offers English Wikibooks and Wikivoyage editions without pictures.
+## What if the internet went away tomorrow?
 
-TangleArk uses [Kiwix](https://kiwix.org) to read ZIM archives. The software download
-includes a small demonstration library. You choose which full libraries to install
-separately. Check [storage requirements](#turnkey-linux-setup) before downloading.
+You might have food, water and a flashlight ready. What would you use to look something up?
 
-**Local AI is planned.** The goal is to let you ask questions and follow citations
-back to articles in your library. Browsing and search work today without an AI model.
+TangleArk is your offline bookshelf. Download reference libraries while you’re connected,
+then browse and search them on your own computer without internet access. It’s free and
+open source.
+
+### What can I read?
+
+- **Wikipedia** — look up a place, a person or how something works.
+- **Wikibooks** — learn a skill with textbooks and practical guides.
+- **Wikivoyage** — plan a trip with travel guides from around the world.
+
+These libraries are available in English. The Wikibooks and Wikivoyage editions omit pictures.
+Each download is a snapshot. You can see its date in **Libraries** and update it when you’re
+back online.
+
+**What’s next?** We plan to add more libraries and let you ask questions using AI running
+on your own computer. Today you can browse and search without an AI model.
+
+### Try it on Linux
+
+Start with the included demonstration library. Full libraries download separately, so check
+available storage before choosing one. TangleArk uses [Kiwix](https://kiwix.org) to read
+the downloaded archives.
+
+[Check requirements and install](#turnkey-linux-setup) · [Download a release](https://github.com/Jason-Vaughan/TangleArk/releases/latest) · [Suggest a library](https://github.com/Jason-Vaughan/TangleArk/issues/new)
+
+**Keep TangleArk on a trusted network.** Anyone who can reach Settings can manage libraries
+and updates. Keep archive content on its separate origin.
 
 ## Status
 
 **v0.2.0** lets you browse, install, search and remove offline libraries from
-the reader. Help includes a locally cached list of planned features. Settings and library
-controls are available to anyone who can reach the app. Use a trusted network and keep
-archive content on its separate origin. TangleArk has no built-in public tunnel.
+the reader. Help includes a locally cached list of planned features. TangleArk has no built-in public tunnel.
 
 **Existing v0.1.2 installations.** Keep the current installation, its private configuration
 and a separate backup until migration has been verified. The v0.1.2 updater expects its

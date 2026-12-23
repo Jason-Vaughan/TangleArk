@@ -4,6 +4,10 @@ All notable changes to this project are documented here. Format: [Keep a Changel
 
 ## [Unreleased]
 
+### Changed
+- Apply The Horizon artwork and reader colors to search, library controls and Settings.
+  The [brand kit](docs/brand/README.md) includes the original files and visual guide.
+
 ## [0.2.0] - 2026-12-23
 
 ### Added

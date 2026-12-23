@@ -5,8 +5,12 @@ All notable changes to this project are documented here. Format: [Keep a Changel
 ## [Unreleased]
 
 ### Added
-- Move an entire installed library to recoverable Trash from the Libraries drawer.
-  Confirm its size, switch to another library automatically and restore without downloading.
+- Install and remove libraries from the Libraries drawer. Removing a library keeps a
+  recoverable copy on disk so Install can bring it back without another download.
+- Browse available titles by category, check for new editions, or import a matching
+  local ZIM file. The catalog now includes English Wikibooks and Wikivoyage without pictures.
+- Switch Help topics in place. Coming soon reads open GitHub enhancements when connected
+  and keeps the last successful list for offline use.
 
 ### Fixed
 - Keep removal available for versioned and active-link reader entries, and restore
@@ -21,10 +25,9 @@ All notable changes to this project are documented here. Format: [Keep a Changel
   the drawer. Open that drawer directly from Settings.
 
 ### Removed
-- Remove the Settings password/access-code/session system and all unlock gates so library lifecycle
-  and software-update preferences are immediately usable, while preserving exact-origin mutation
-  checks, keeping the trusted shell/Settings/API origin distinct from Kiwix/ZIM content, and
-  retaining all download integrity and release-signature verification.
+- Settings no longer requires a password or access code. Anyone who can reach the trusted
+  app can manage libraries and updates. Restrict access to trusted users. Archive content
+  stays on a separate origin, and changes require the exact app origin.
 
 ### Fixed
 - Install authenticated offline updates from the manifested hash-locked requirements and local

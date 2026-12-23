@@ -17,16 +17,18 @@ searchable and AI-queryable on your own hardware, with no internet connection.
 
 ## Status
 
-**v0.1.2 — Wikipedia and authenticated updater MVP.** The collection registry, safe archive
-acquisition, hardened Kiwix/Caddy serving stack, persistent offline Wikipedia browser, local Help
-and support report flow, backup tooling, isolated credential-free operator manager, and transactional
-upgrades are implemented. V1 is local/LAN-only and includes no built-in public tunnel; optional
-future remote
-sharing remains outside the v1 core in the
-[six-wave roadmap](docs/roadmap.md#6-roadmap). The stable release is validated by
-exact-head CI, independent review, extracted-package hygiene checks, a real `zim-tools` integration,
-and clean-host offline browse/search acceptance. See [`docs/roadmap.md`](docs/roadmap.md) for the
-portable architecture, capacity model, technology choices and six-wave roadmap.
+**v0.2.0 (in development).** Browse, install, search and remove offline libraries from
+the reader. Help includes a locally cached list of planned features. Settings and library
+controls are available to anyone who can reach the app. Use a trusted network and keep
+archive content on its separate origin. V1 has no built-in public tunnel.
+
+**Existing v0.1.2 installations.** Keep the current installation, its private configuration
+and a separate backup until migration has been verified. The v0.1.2 updater expects its
+original deployment layout. Do not use it to install this candidate. The rollback checks
+in this branch apply when the new updater restores a retained v0.1.2 slot.
+
+See the [roadmap](docs/roadmap.md) for architecture, capacity and planned work.
+The last validated release is v0.1.2. The signed-release examples below refer to it.
 
 ### Capability and support matrix
 

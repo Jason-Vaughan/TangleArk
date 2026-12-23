@@ -13,6 +13,8 @@ All notable changes to this project are documented here. Format: [Keep a Changel
   and keeps the last successful list for offline use.
 
 ### Fixed
+- Recognize the exact v0.1.2 deployment during rollback and verify its local manager
+  identity and search results before declaring recovery complete.
 - Keep removal available for versioned and active-link reader entries, and restore
   the last working version if file verification fails after activation.
 - Roll back interrupted library moves on restart and verify active Kiwix links against

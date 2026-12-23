@@ -2362,8 +2362,9 @@ def test_library_drawer_uninstall_and_restore_in_chrome(tmp_path: Path, versione
         (
             str(p)
             for p in (
-                shutil.which("chromium"),
                 shutil.which("google-chrome"),
+                shutil.which("chromium"),
+                shutil.which("chromium-browser"),
                 "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
             )
             if p and Path(p).is_file()
@@ -2475,7 +2476,7 @@ def test_library_drawer_uninstall_and_restore_in_chrome(tmp_path: Path, versione
                 "--dump-dom",
                 origin + "/#libraries",
             ],
-            check=True,
+            check=False,
             capture_output=True,
             text=True,
             timeout=35,
@@ -2484,6 +2485,7 @@ def test_library_drawer_uninstall_and_restore_in_chrome(tmp_path: Path, versione
         server.shutdown()
         server.server_close()
         thread.join()
+    assert result.returncode == 0, result.stderr[-2000:]
     assert events == ["/settings/api/libraries/uninstall", "/settings/api/libraries/restore"]
     if versioned:
         assert 'data-selected-book="practical_cooking_2026-11"' in result.stdout

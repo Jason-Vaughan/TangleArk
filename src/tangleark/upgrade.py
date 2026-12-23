@@ -21,7 +21,9 @@ import tomllib
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from http.client import HTTPConnection, HTTPException
 from pathlib import Path
+from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
 import yaml
@@ -29,6 +31,7 @@ import yaml
 from tangleark.manager import ManagerError, validate_browser_manager_route
 from tangleark.setup import (
     _HOSTNAME,
+    _ROLLBACK_COMPOSE_SHA256,
     SetupError,
     SetupPlan,
     _assert_compose_identity_available,
@@ -49,7 +52,7 @@ _VERSION = re.compile(r"^v(\d+)\.(\d+)\.(\d+)(?:-rc\.(\d+))?$")
 _FULL_SHA = re.compile(r"^[0-9a-f]{40}$")
 _IMAGE_ID = re.compile(r"^sha256:[0-9a-f]{64}$")
 _SERVICE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
-_LEGACY_COMPOSE_ROLLBACK_COMMIT = "2e6a3d02e6a6eccee27697989ae1c762647b3060"
+_V012_COMMIT = "d9b20f528496476ad84b0c60fe62be98e5dd1ef2"
 _CANONICAL_REPOSITORY = "Jason-Vaughan/TangleArk"
 _CANONICAL_FETCH_URL = "https://github.com/Jason-Vaughan/TangleArk.git"
 _ORIGIN_PATTERNS = (
@@ -500,6 +503,8 @@ def upgrade_archive(
                 allowed_roots={previous, destination},
                 authenticated_rollback_commit=rollback_commit,
             )
+            if rollback_commit == _V012_COMMIT:
+                _health_check_release(previous, "v0.1.2", previous_commit, env_path=config_path)
             _restore_timer_state(
                 systemctl,
                 enabled=timer_enabled,
@@ -864,6 +869,10 @@ def _recover_archive_transaction(
         allowed_roots={previous, target},
         authenticated_rollback_commit=rollback_commit,
     )
+    if rollback_commit == _V012_COMMIT:
+        _health_check_release(
+            previous, "v0.1.2", previous_commit, env_path=journal.parent / "config" / "deploy.env"
+        )
     _restore_timer_state(
         systemctl,
         enabled=timer_enabled,
@@ -1461,6 +1470,25 @@ def rollback_archive_release(
     return tag, commit, installed_at
 
 
+def _v012_manager_status(env: dict[str, str]) -> dict:
+    """Use the signed v0.1.2 manager's fixed loopback listener without proxies or redirects."""
+    token = env.get("TANGLEARK_MANAGER_TOKEN", "")
+    if len(token) < 32 or not token.isascii() or not token.isprintable():
+        raise UpgradeError("v0.1.2 manager credential is unavailable for health checking")
+    origin = env.get("TANGLEARK_MANAGER_ORIGIN", "http://127.0.0.1:8081")
+    authority = urlsplit(origin).netloc
+    if not authority or "@" in authority or not authority.isascii() or not authority.isprintable():
+        raise UpgradeError("invalid v0.1.2 manager authority")
+    with contextlib.closing(HTTPConnection("127.0.0.1", 8081, timeout=2)) as connection:
+        connection.request(
+            "GET", "/api/status", headers={"Host": authority, "Authorization": f"Bearer {token}"}
+        )
+        response = connection.getresponse()
+        if response.status != 200:
+            raise UpgradeError("v0.1.2 manager status unavailable")
+        return json.loads(response.read(256 * 1024))
+
+
 def _health_check_release(
     root: Path, tag: str, commit: str, *, env_path: Path | None = None
 ) -> None:
@@ -1473,24 +1501,35 @@ def _health_check_release(
     archive_host = env.get("TANGLEARK_HOSTNAME", "localhost")
     if not _HOSTNAME.fullmatch(archive_host):
         raise UpgradeError("deploy/.env contains an invalid TANGLEARK_HOSTNAME")
-    manager_origin = env.get("TANGLEARK_MANAGER_ORIGIN", f"http://{archive_host}:{archive_port}")
-    manager_url = env.get(
-        "TANGLEARK_BROWSER_MANAGER_URL", f"http://{archive_host}:{archive_port}/settings/"
-    )
-    try:
-        validated_manager_url, _route_prefix = validate_browser_manager_route(
-            manager_url, manager_origin
+    if commit == _V012_COMMIT:
+        if tag != "v0.1.2":
+            raise UpgradeError("v0.1.2 rollback identity mismatch")
+    else:
+        manager_origin = env.get(
+            "TANGLEARK_MANAGER_ORIGIN", f"http://{archive_host}:{archive_port}"
         )
-    except ManagerError as error:
-        raise UpgradeError(f"deploy/.env contains an invalid manager route: {error}") from error
-    manager_status_url = f"{validated_manager_url.rstrip('/')}/api/status"
+        manager_url = env.get(
+            "TANGLEARK_BROWSER_MANAGER_URL", f"http://{archive_host}:{archive_port}/settings/"
+        )
+        try:
+            validated_manager_url, _route_prefix = validate_browser_manager_route(
+                manager_url, manager_origin
+            )
+        except ManagerError as error:
+            raise UpgradeError(f"deploy/.env contains an invalid manager route: {error}") from error
+        manager_status_url = f"{validated_manager_url.rstrip('/')}/api/status"
     last_error = "manager did not become healthy"
     for _attempt in range(30):
         try:
-            request = Request(manager_status_url)
-            with urlopen(request, timeout=2) as response:
-                status = json.loads(response.read(256 * 1024))
-            release = status.get("release", {})
+            if commit == _V012_COMMIT:
+                status = _v012_manager_status(env)
+            else:
+                request = Request(manager_status_url)
+                with urlopen(request, timeout=2) as response:
+                    status = json.loads(response.read(256 * 1024))
+            release = status.get("release") if isinstance(status, dict) else None
+            if not isinstance(release, dict):
+                raise UpgradeError("manager health identity missing")
             if release.get("version") != tag or release.get("commit") != commit:
                 raise UpgradeError("manager health identity does not match the activated release")
             archive_request = Request(
@@ -1502,7 +1541,7 @@ def _health_check_release(
                 if response.status != 200 or b"wikipedia" not in body.lower():
                     raise UpgradeError("local Wikipedia browser/search health check failed")
             return
-        except (OSError, ValueError, json.JSONDecodeError, UpgradeError) as error:
+        except (OSError, ValueError, HTTPException, UpgradeError) as error:
             last_error = str(error)
             time.sleep(1)
     raise UpgradeError(f"activated release failed health checks: {last_error}")
@@ -1704,7 +1743,15 @@ def upgrade(
             )
             if not unit_presence["tangleark-manager.service"]:
                 _run([systemctl, "--user", "daemon-reload"], cwd=root)
-            _deploy(root, docker, uv, systemctl)
+            _deploy(
+                root,
+                docker,
+                uv,
+                systemctl,
+                authenticated_rollback_commit=_legacy_compose_rollback_commit(
+                    transition.previous_commit
+                ),
+            )
         except (UpgradeError, SetupError, OSError) as rollback_error:
             raise UpgradeError(
                 f"upgrade failed ({error}); rollback also failed ({rollback_error})"
@@ -1985,7 +2032,7 @@ def _ensure_offline_images(docker: str, images: tuple[_RetainedImage, ...]) -> d
 
 
 def _legacy_compose_rollback_commit(commit: str) -> str | None:
-    return commit if commit == _LEGACY_COMPOSE_ROLLBACK_COMMIT else None
+    return commit if commit in _ROLLBACK_COMPOSE_SHA256 else None
 
 
 def _validate_offline_compose_plan(

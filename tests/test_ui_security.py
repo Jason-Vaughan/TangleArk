@@ -1774,10 +1774,19 @@ def test_unified_libraries_drawer_runs_direct_actions_and_gates_capabilities() -
               document.querySelectorAll('[data-library-id="practical_cooking"] button')
             ).some((button) => button.textContent === "Cancel"));
           }, 1400);
-          setTimeout(() => {
+          // Wait for the install to finish before checking for new titles, then
+          // let that refresh finish before starting a second catalog mutation.
+          setTimeout(async () => {
+            const check = document.querySelector("#library-check-updates");
+            const waitFor = async (ready) => {
+              while (!ready()) await new Promise((resolve) => setTimeout(resolve, 50));
+            };
+            await waitFor(() => !check.disabled);
             search.value = "";
             search.dispatchEvent(new Event("input", {bubbles: true}));
-            document.querySelector("#library-check-updates").click();
+            check.click();
+            await waitFor(() => !check.disabled
+              && document.querySelector('[data-library-id="gardening"]'));
             const wikipedia = document.querySelector('[data-library-id="wikipedia_en_all_maxi"]');
             document.body.dataset.drawerUpdate = wikipedia.querySelector(
               ".library-state"
@@ -1958,7 +1967,7 @@ def test_unified_libraries_drawer_runs_direct_actions_and_gates_capabilities() -
                 "--disable-sync",
                 "--no-first-run",
                 f"--user-data-dir={profile}",
-                "--virtual-time-budget=6500",
+                "--virtual-time-budget=12000",
                 "--dump-dom",
                 f"http://127.0.0.1:{server.server_port}/",
             ],

@@ -23,13 +23,13 @@ and text size. Use the original image as a visual reference.
 
 ## Reader colors
 
-| Use | Light theme | Dark theme |
+| Use | Light theme (hex) | Dark theme (hex) |
 | --- | --- | --- |
-| Page background | `#F6F7FB` | `#0F131C` |
-| Primary text and wordmark | `#172033` | `#F3F5FA` |
-| TangleArk green for the library name, links, actions, progress and ready state | `#176B47` | `#67D39A` |
-| Hover | `#0F5738` | `#8DE3B3` |
-| Keyboard focus ring | `#4AA779` | `#9CE8BE` |
+| Page background | `F6F7FB` | `0F131C` |
+| Primary text and wordmark | `172033` | `F3F5FA` |
+| TangleArk green for the library name, links, actions, progress and ready state | `176B47` | `67D39A` |
+| Hover | `0F5738` | `8DE3B3` |
+| Keyboard focus ring | `4AA779` | `9CE8BE` |
 
 For interface changes, reuse the color variables in the [reader stylesheet](../../deploy/ui/index.html).
 See [interface design](../design.md) for product vocabulary and navigation.

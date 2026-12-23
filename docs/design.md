@@ -1,7 +1,7 @@
 # TangleArk interface identity
 
-See the [TangleArk brand guidelines](brand/README.md) for the original wordmark
-reference, library typography and light and dark color palettes.
+See the [TangleArk brand guidelines](brand/README.md) for The Horizon logo
+reference, typography and light and dark color palettes.
 
 ## Product vocabulary
 

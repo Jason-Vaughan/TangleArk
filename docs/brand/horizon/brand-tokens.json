@@ -1,0 +1,56 @@
+{
+  "brand": {
+    "primary": "#43C78A",
+    "uiMint": "#69D19D",
+    "deepGreen": "#177B55",
+    "forestInk": "#16332D"
+  },
+  "dark": {
+    "canvas": "#11151D",
+    "surface": "#181D28",
+    "border": "#384253",
+    "text": "#F2F5F8",
+    "muted": "#AAB4C4",
+    "action": "#69D19D",
+    "actionText": "#11151D"
+  },
+  "light": {
+    "canvas": "#F5F7F6",
+    "surface": "#FFFFFF",
+    "border": "#CCD8D2",
+    "text": "#16332D",
+    "muted": "#53635D",
+    "action": "#177B55",
+    "actionText": "#FFFFFF"
+  },
+  "accent": {
+    "infoDark": "#82A9E6",
+    "cautionDark": "#E6B76D",
+    "errorDark": "#EA9292",
+    "infoLight": "#245DA4",
+    "cautionLight": "#85570C",
+    "errorLight": "#A12632"
+  },
+  "typography": {
+    "interface": "Inter, system-ui, sans-serif",
+    "editorial": "Merriweather, Georgia, serif",
+    "weights": [
+      400,
+      700
+    ]
+  },
+  "logo": {
+    "clearSpace": "0.25 \u00d7 symbol height",
+    "minWidthPx": {
+      "symbol": 24,
+      "horizontal": 160,
+      "stacked": 120
+    },
+    "faviconPx": [
+      16,
+      32,
+      48,
+      64
+    ]
+  }
+}

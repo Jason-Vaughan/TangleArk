@@ -1,35 +1,23 @@
-# TangleArk brand guidelines
+# TangleArk brand kit
 
-*Preserving human knowledge. Independent of the internet.*
+**The Horizon** pairs an open book with a rising sun. It represents the whole TangleArk
+library, so the symbol stays the same when a reader switches from Wikipedia to Wikibooks.
 
-## Wordmark
+[Download the original kit (ZIP)](TangleArk_Brand_Kit.zip) · [View the one-page guide (PDF)](horizon/TangleArk_Brand_Guidelines.pdf) · [Open the full-size image (PNG)](horizon/TangleArk_Brand_Guidelines.png)
 
-![Original mockup showing TangleArk in bold sans serif beside Wikipedia in serif small caps on a dark background](original-wordmark.png)
+[![The Horizon brand sheet with logo variations, color swatches, typography and light and dark reader examples](horizon/TangleArk_Brand_Guidelines.png)](horizon/TangleArk_Brand_Guidelines.png)
 
-The [original mockup](original-wordmark.png) shows how the two names fit together.
-Both names appear in white here. In the reader, the library name is green.
+## Using the kit
 
-Keep **TangleArk** first. When someone switches from Wikipedia to Wikibooks or
-Wikivoyage, only the library name changes. Use **TangleArk** on its own when
-referring to the whole application.
+- Choose a [logo or icon](horizon/assets/) for the background it will appear on.
+  Use the supplied artwork unchanged. The lettering is part of the vector drawing.
+- Follow the [usage guide](horizon/BRAND.md) for minimum sizes and spacing.
+- Use the [design tokens](horizon/brand-tokens.json) for exact color and typography values.
+  The proposed typefaces are Inter for controls and Merriweather for editorial headings.
+- The [vector guide](horizon/TangleArk_Brand_Guidelines.svg) and all other files in
+  [horizon](horizon/) are extracted unchanged from the ZIP.
 
-| Element | Type | Color |
-| --- | --- | --- |
-| TangleArk | Bold system sans serif, weight 800 | Primary text |
-| Library name | Linux Libertine, Georgia or Times New Roman, in small caps | TangleArk green |
+## History
 
-Keep the names as live text in the interface so they follow the reader’s theme
-and text size. Use the original image as a visual reference.
-
-## Reader colors
-
-| Use | Light theme (hex) | Dark theme (hex) |
-| --- | --- | --- |
-| Page background | `F6F7FB` | `0F131C` |
-| Primary text and wordmark | `172033` | `F3F5FA` |
-| TangleArk green for the library name, links, actions, progress and ready state | `176B47` | `67D39A` |
-| Hover | `0F5738` | `8DE3B3` |
-| Keyboard focus ring | `4AA779` | `9CE8BE` |
-
-For interface changes, reuse the color variables in the [reader stylesheet](../../deploy/ui/index.html).
-See [interface design](../design.md) for product vocabulary and navigation.
+The [earlier wordmark sketch](original-wordmark.png) shows the original idea of pairing
+the product name with the selected library. It predates The Horizon.

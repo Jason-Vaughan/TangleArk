@@ -1189,6 +1189,11 @@ def test_application_header_preserves_complete_labels_without_overlap(
           && control.scrollHeight <= control.clientHeight
         );
         const firstTop = rects[0]?.top;
+        const viewport = document.documentElement.clientWidth;
+        const bar = topbar.getBoundingClientRect();
+        document.body.dataset.headerCentered = String(
+          bar.width <= 1080 && Math.abs(bar.left + bar.right - viewport) <= 1
+        );
         document.body.dataset.headerFits = String(
           topbar.scrollWidth <= topbar.clientWidth
           && rects.every((rect) => rect.left >= 0 && rect.right <= innerWidth)
@@ -1217,6 +1222,12 @@ def test_application_header_preserves_complete_labels_without_overlap(
         );
         const theme = document.querySelector('#theme-toggle').getBoundingClientRect();
         document.body.dataset.themeCompact = String(theme.width < 150 && theme.height <= 44);
+        document.querySelector('#reader').hidden = false;
+        document.body.dataset.view = 'reader';
+        const frame = document.querySelector('#reader-frame').getBoundingClientRect();
+        document.body.dataset.articleFullWidth = String(
+          frame.left === 0 && frame.width === document.documentElement.clientWidth
+        );
       }, 1000);
     </script>"""
     instrumented = INDEX.replace("</body>", f"{probe}</body>").encode()
@@ -1281,6 +1292,8 @@ def test_application_header_preserves_complete_labels_without_overlap(
             timeout=30,
         )
 
+    assert 'data-header-centered="true"' in completed.stdout
+    assert 'data-article-full-width="true"' in completed.stdout
     assert 'data-header-fits="true"' in completed.stdout
     assert 'data-controls-overlap="false"' in completed.stdout
     assert 'data-brand-overlap="false"' in completed.stdout

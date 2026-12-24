@@ -1,8 +1,7 @@
 # TangleArk interface identity
 
-TangleArk is the product brand. The library name follows it as a contrasting serif label, so the
-same shell can identify future collections such as TangleArk Medical or TangleArk Maps without
-turning one collection into the product identity.
+See the [TangleArk brand guidelines](brand/README.md) for The Horizon logo
+reference, typography and light and dark color palettes.
 
 ## Product vocabulary
 
@@ -17,21 +16,17 @@ The interface says “library” to people and reserves “collection” for con
 and operator documentation. A future catalog may market a curated group as a “library pack,” but
 “pack” is not a storage or validation boundary.
 
-| Token | Light UI | Dark UI | Use |
-|---|---|---|---|
-| TangleArk green | `#176B47` | `#67D39A` | Library label, links, actions, progress and ready state |
-| Green hover | `#0F5738` | `#8DE3B3` | Interactive hover state |
-| Focus | `#4AA779` | `#9CE8BE` | Keyboard focus ring |
-
-The `TangleArk` mark remains in the primary interface text color. The current library label uses
-TangleArk green and a Linux Libertine/Georgia/Times serif stack with small-cap styling, echoing the
-Wikipedia wordmark without making Wikipedia the parent brand. All interface colors are defined as
-CSS custom properties in `deploy/ui/index.html`; links, buttons and progress indicators must reuse
-those tokens rather than introducing one-off colors.
+## Reader navigation
 
 The persistent header owns product navigation, installed-library selection, snapshot readiness,
 and theme. The selected library name must not be repeated in a long status sentence: the selector
 identifies the library while the compact status reports only readiness and snapshot month.
+
+Reader and Settings navigation stay centered up to 1,080 CSS pixels. The article frame
+uses the full available width. On wide screens, the content server adds responsive styles
+to Vector 2022 and Be Ready UK pages, leaving 24 pixels on each side. It imports the
+archive's own stylesheet on the same isolated origin. Other layouts retain their internal
+formatting. Resizing never requires reloading an article or rewriting a library.
 
 ## Operator and network boundary
 

@@ -58,7 +58,30 @@ http://{$TANGLEARK_CONTENT_HOSTNAME:content.localhost}:8080 {
 		-Server
 		X-Content-Type-Options "nosniff"
 	}
-	reverse_proxy kiwix:8080
+
+	# Keep each archive's own stylesheet and assets on the content origin.
+	# The import goes straight to Kiwix so it cannot recursively wrap itself.
+	@reader_layout {
+		path /content/*/_res_/vector-2022.css /content/active-emergency_preparedness_uk/_zim_static/custom.css
+		not query ta-original=1
+	}
+	handle @reader_layout {
+		header Content-Type "text/css; charset=utf-8"
+		header Cache-Control "no-cache"
+		respond * <<CSS
+			@import url("?ta-original=1");
+			@media screen and (min-width: 1024px) {
+			  .mw-page-container { max-width: none !important; padding-inline: 24px !important; }
+			  .govuk-width-container { max-width: none !important; margin-inline: 24px !important; }
+			}
+			@media screen and (min-width: 1120px) {
+			  .mw-page-container .mw-body { grid-template-columns: minmax(0, 1fr) min-content !important; }
+			}
+			CSS
+	}
+	handle {
+		reverse_proxy kiwix:8080
+	}
 
 	log {
 		output stdout

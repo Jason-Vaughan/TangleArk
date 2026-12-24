@@ -2025,7 +2025,7 @@ _MANAGER_CSS = """
 --accent-soft:rgba(23,123,85,.08)}
 *{box-sizing:border-box}body{font:16px/1.45 Inter,system-ui,sans-serif;max-width:1500px;margin:0 auto;
 padding:0 20px 40px;background:var(--bg);color:var(--ink)}
-.app-header{position:sticky;z-index:20;top:0;display:flex;align-items:center;flex-wrap:wrap;
+.app-header{max-width:1080px;margin-inline:auto;position:sticky;z-index:20;top:0;display:flex;align-items:center;flex-wrap:wrap;
 justify-content:space-between;gap:12px;padding:18px 0;background:color-mix(in srgb,var(--bg) 92%,transparent);
 backdrop-filter:blur(18px)}.brand{display:inline-flex;flex:0 0 auto;align-items:center;gap:7px;
 color:var(--ink);text-decoration:none;white-space:nowrap}

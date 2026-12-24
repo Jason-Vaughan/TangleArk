@@ -222,6 +222,11 @@ def test_settings_keeps_the_responsive_application_header_and_active_state(
               brandRect.left < control.right && brandRect.right > control.left
               && brandRect.top < control.bottom && brandRect.bottom > control.top
             );
+            const bar = header.getBoundingClientRect();
+            document.body.dataset.headerCentered = String(
+              bar.width <= 1080
+              && Math.abs(bar.left + bar.right - document.documentElement.clientWidth) <= 1
+            );
             document.body.dataset.headerFits = String(
               header.scrollWidth <= header.clientWidth
               && rects.every((rect) => rect.left >= 0 && rect.right <= innerWidth)
@@ -328,6 +333,7 @@ def test_settings_keeps_the_responsive_application_header_and_active_state(
             timeout=30,
         )
 
+    assert 'data-header-centered="true"' in completed.stdout
     assert 'data-header-fits="true"' in completed.stdout
     assert f'data-header-wrapped="{str(expect_header_wrapped).lower()}"' in completed.stdout
     assert 'data-controls-overlap="false"' in completed.stdout

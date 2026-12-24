@@ -126,6 +126,18 @@ curl --fail --silent --show-error --header "Host: localhost" \
     | grep -F "TangleArk Offline Fixture" >/dev/null
 echo "browse and full-text search passed"
 
+# The fixture has no Vector stylesheet. Only the wrapper should return CSS.
+layout_url="$base_url/content/tangleark_fixture/_res_/vector-2022.css"
+curl --fail --silent --show-error --header "Host: $content_hostname:$host_port" \
+    "$layout_url" >"$smoke_root/layout.css"
+grep -F '@import url("?ta-original=1")' "$smoke_root/layout.css" >/dev/null
+curl --silent --show-error --header "Host: $content_hostname:$host_port" \
+    "$layout_url?ta-original=1" >"$smoke_root/archive-response"
+if grep -F '@import url("?ta-original=1")' "$smoke_root/archive-response" >/dev/null; then
+    echo "Reader stylesheet recursively imports itself" >&2
+    exit 1
+fi
+
 for path in /ask /ask/example /api /api/example /admin /admin/example; do
     status=$(curl --silent --output "$smoke_root/reserved.txt" --write-out '%{http_code}' \
         --header "Host: localhost" "$base_url$path")

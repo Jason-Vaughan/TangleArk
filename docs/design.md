@@ -22,6 +22,12 @@ The persistent header owns product navigation, installed-library selection, snap
 and theme. The selected library name must not be repeated in a long status sentence: the selector
 identifies the library while the compact status reports only readiness and snapshot month.
 
+Reader and Settings navigation stay centered up to 1,080 CSS pixels. The article frame
+uses the full available width. On wide screens, the content server adds responsive styles
+to Vector 2022 and Be Ready UK pages, leaving 24 pixels on each side. It imports the
+archive's own stylesheet on the same isolated origin. Other layouts retain their internal
+formatting. Resizing never requires reloading an article or rewriting a library.
+
 ## Operator and network boundary
 
 Archive pages are active, untrusted content. They remain on a read-only content origin and have no

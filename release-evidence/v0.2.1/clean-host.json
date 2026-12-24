@@ -1,0 +1,23 @@
+{
+  "schema": "tangleark.clean-host-receipt/1",
+  "repository": "Jason-Vaughan/TangleArk",
+  "host_id": "ubuntu-24.04-arm64-disposable-v021",
+  "run_id": "clean-host-v021-20261224",
+  "commit": "8c90ae40ac2e9601b644bfaca177c6732589fe84",
+  "status": "passed",
+  "install_source": "release-artifact",
+  "wan_disconnected": true,
+  "rebooted": true,
+  "second_lan_client": {
+    "browse": true,
+    "search": true
+  },
+  "artifact_sha256": "6a911448a9b3296f0a2eca88f3f83e2449fcb2d5df2c83b2aeaccbe74c2268ee",
+  "attestation": "https://github.com/Jason-Vaughan/TangleArk/attestations/86232824",
+  "checks": {
+    "containers_healthy": true,
+    "manager_active": true,
+    "exact_release_identity": true
+  },
+  "scope": "Installed extracted source with matching signed Git metadata. Removed the default route after reboot. A separate client on the hypervisor browsed and searched the included fixture over SSH forwarding. No physical LAN exposure or full Wikipedia download."
+}

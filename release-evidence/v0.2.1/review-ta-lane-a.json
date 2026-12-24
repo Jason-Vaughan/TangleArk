@@ -1,0 +1,10 @@
+{
+  "schema": "tangleark.review-receipt/1",
+  "repository": "Jason-Vaughan/TangleArk",
+  "identity": "ta-lane-a",
+  "commit": "8c90ae40ac2e9601b644bfaca177c6732589fe84",
+  "decision": "approved",
+  "scope": "Reader, Settings and brand artwork. 31 targeted tests and Chrome checks.",
+  "reviewed_tree": "b13dde7129bf07b978498dce5fe0798eca7bf237",
+  "review_type": "Independent project agent review of merged commit"
+}

@@ -41,12 +41,12 @@ and updates. Keep archive content on its separate origin.
 
 ## Status
 
-**v0.2.0** lets you browse, install, search and remove offline libraries from
-the reader. Help includes a locally cached list of planned features. TangleArk has no built-in public tunnel.
+**v0.2.1** introduces The Horizon artwork and a reader that expands with your window.
+You can browse, install, search and remove offline libraries from the reader. Help includes a locally cached list of planned features. TangleArk has no built-in public tunnel.
 
 **Existing v0.1.2 installations.** Keep the current installation, its private configuration
 and a separate backup until migration has been verified. The v0.1.2 updater expects its
-original deployment layout. Do not use it to install v0.2.0. The rollback checks
+original deployment layout. Do not use it to install v0.2.x. The rollback checks
 in this version apply when the new updater restores a retained v0.1.2 slot.
 
 See the [roadmap](docs/roadmap.md) for architecture, capacity and planned work.

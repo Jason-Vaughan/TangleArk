@@ -4,9 +4,13 @@ All notable changes to this project are documented here. Format: [Keep a Changel
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-24
+
 ### Changed
 - Apply The Horizon artwork and reader colors to search, library controls and Settings.
   The [brand kit](docs/brand/README.md) includes the original files and visual guide.
+- Center the navigation while letting the reader expand with the window. Wikipedia
+  and Be Ready UK use the extra space on larger screens.
 
 ## [0.2.0] - 2026-12-23
 

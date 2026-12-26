@@ -28,17 +28,17 @@ The original waves below describe design goals. Use the [release history](../CHA
 and [Linux setup instructions](../README.md#turnkey-linux-setup) for the released product.
 Start from the exact release tag on Linux with a working systemd user manager. Setup installs
 a demonstration library. Full Wikipedia requires a separate download. The v0.1.2 updater
-cannot install v0.2.x safely. See #89 for migration and rollback evidence.
+cannot install v0.2.x safely. Migration and rollback still need independent verification.
 
 | Goal | Available today | Evidence still required |
 |---|---|---|
-| Wikipedia offline (#2) | Reader, local browse and search, snapshot date, Settings and Help | Verify the prior article and search from another device after disconnection and reboot (#92). Track network modes in #4 and the walkthrough in #6. |
-| Offline Library (#8) | Switch libraries, browse categories, check editions, import matching files and undo removal | Measure storage with staging and rollback space, and verify a small real install and removal without changing Wikipedia (#66, #97, #99). |
-| Local controls (#90) | Caddy reaches the manager over a Unix socket. Anyone who reaches Settings can manage libraries. | Prove a second device can read only after opt-in and cannot use management controls. Verify revocation before relying on this separation. |
+| Wikipedia offline | Reader, local browse and search, snapshot date, Settings and Help | Verify the prior article and search from another device after disconnection and reboot. Document network modes and the offline walkthrough. |
+| Offline Library | Switch libraries, browse categories, check editions, import matching files and undo removal | Measure storage with staging and rollback space, and verify a small real install and removal without changing Wikipedia. |
+| Local controls | Caddy reaches the manager over a Unix socket. Anyone who reaches Settings can manage libraries. | Prove a second device can read only after opt-in and cannot use management controls. Verify revocation before relying on this separation. |
 
-Keep the current installation on a trusted network. The historical password requirement in
-#2 does not describe the shipped Settings flow. The onboarding work in #63 depends on both
-installer checks (#88) and the access boundary (#90). Release acceptance remains open until
+Keep the current installation on a trusted network. The historical password requirement
+does not describe the shipped Settings flow. Onboarding depends on both
+installer checks and the access boundary. Release acceptance remains open until
 those checks and independent offline recovery runs are recorded.
 
 ## 1. Portable deployment requirements

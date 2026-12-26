@@ -41,6 +41,8 @@ dependencies. GitHub Actions still verifies the Python matrix, native macOS back
 systemd confinement and release checks. Testament runs both `requires_checkout` tests on the submitting
 machine so they validate its actual Git origin. Use a clone with the canonical origin.
 
+Run the backup tests on a macOS host with `testament run --suite macos --skip-secrets --no-fallback`.
+
 ## Pull requests
 
 - Branch from the current reviewed `origin/main`; do not rewrite shared history.
@@ -77,5 +79,3 @@ pass pinned `zimcheck`, and receive review; arbitrary `.zim` files must not be c
 
 Do not open a public issue for a vulnerability. Follow [`SECURITY.md`](SECURITY.md) and use a private
 GitHub security advisory.
-
-Run the backup tests on a macOS host with `testament run --suite macos --skip-secrets --no-fallback`.

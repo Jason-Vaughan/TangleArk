@@ -115,18 +115,17 @@ def test_activate_snapshot_swap_is_atomic_and_leaves_prior_inode_untouched(tmp_p
 
     prior_descriptor = os.open(first, os.O_RDONLY)
     try:
-        prior_inode = os.fstat(prior_descriptor).st_ino
         prior_bytes = first.read_bytes()
 
         activate_snapshot(tmp_path, "fixture", "2026-02")
         assert active_version(tmp_path, "fixture") == "2026-02"
         assert os.path.samefile(second, active)
-        assert os.fstat(prior_descriptor).st_ino == prior_inode
+        assert os.path.samefile(first, prior_descriptor)
         assert first.read_bytes() == prior_bytes
 
         activate_snapshot(tmp_path, "fixture", "2026-01")
         assert active_version(tmp_path, "fixture") == "2026-01"
-        assert os.path.samefile(first, active)
+        assert os.path.samefile(active, prior_descriptor)
         assert first.read_bytes() == prior_bytes
     finally:
         os.close(prior_descriptor)

@@ -8,8 +8,10 @@ next call rather than needing any cache to be invalidated.
 
 Default is deny. A request is allowed only when the operator has opted in,
 nothing has blocked sharing, no operation is mid-interruption, and the
-injected mode is a known, explicitly safe one. A missing, unknown, offline,
-or recovery mode all deny.
+injected mode is explicitly ``connected``. A missing, unknown, offline,
+recovery, or ARK mode all deny -- ARK is this product's offline mode by
+another name (README, "offline (ARK mode)"), so it is never safe to share
+in, the same as ``offline`` and ``recovery``.
 
 Every signal is validated before it is trusted: ``opted_in`` must be the
 boolean ``True`` itself, not merely truthy; ``sharing_blocked`` and
@@ -25,14 +27,20 @@ from enum import StrEnum
 
 
 class SharingMode(StrEnum):
-    """Modes under which a LAN read-only sharing request may be allowed."""
+    """Modes a caller may report to the sharing policy.
+
+    Only ``CONNECTED`` is ever allowed. ``ARK`` is recognized so it can be
+    denied with a clear, dedicated reason rather than falling through to
+    "unknown" -- it is this product's offline mode (README, "offline (ARK
+    mode)"), not a second safe mode.
+    """
 
     CONNECTED = "connected"
     ARK = "ark"
 
 
-_ALLOWED_MODES = frozenset({SharingMode.CONNECTED, SharingMode.ARK})
-_EXPLICIT_DENY_MODE_VALUES = frozenset({"offline", "recovery"})
+_ALLOWED_MODES = frozenset({SharingMode.CONNECTED})
+_EXPLICIT_DENY_MODE_VALUES = frozenset({"offline", "recovery", "ark"})
 
 
 class SharingDenialReason(StrEnum):
@@ -47,6 +55,7 @@ class SharingDenialReason(StrEnum):
     MODE_INVALID_TYPE = "mode_invalid_type"
     MODE_OFFLINE = "mode_offline"
     MODE_RECOVERY = "mode_recovery"
+    MODE_ARK = "mode_ark"
     MODE_UNKNOWN = "mode_unknown"
 
 
@@ -71,6 +80,9 @@ def evaluate_sharing_policy(
     responsible for re-evaluating this on each request rather than caching
     a prior decision. ``mode`` may be a :class:`SharingMode`, its string
     value, or any other string the caller observed (denied as unknown).
+    Only ``connected`` is ever allowed; ``ark`` is this product's offline
+    mode by another name and always denies, the same as ``offline`` and
+    ``recovery``.
 
     Signals are validated, not just truth-tested: ``opted_in`` must be
     ``True`` itself, ``sharing_blocked`` and ``operation_interrupted`` must
@@ -102,11 +114,11 @@ def evaluate_sharing_policy(
 
     mode_value = mode.value if isinstance(mode, SharingMode) else mode
     if mode_value in _EXPLICIT_DENY_MODE_VALUES:
-        reason = (
-            SharingDenialReason.MODE_OFFLINE
-            if mode_value == "offline"
-            else SharingDenialReason.MODE_RECOVERY
-        )
+        reason = {
+            "offline": SharingDenialReason.MODE_OFFLINE,
+            "recovery": SharingDenialReason.MODE_RECOVERY,
+            "ark": SharingDenialReason.MODE_ARK,
+        }[mode_value]
         return SharingDecision(False, reason)
 
     try:

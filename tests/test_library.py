@@ -102,6 +102,36 @@ def test_inventory_and_atomic_active_snapshot_toggle(tmp_path: Path) -> None:
     assert archive.exists()
 
 
+def test_activate_snapshot_swap_is_atomic_and_leaves_prior_inode_untouched(tmp_path: Path) -> None:
+    """The active link's inode moves atomically to the target snapshot; the prior
+    snapshot's own inode and bytes -- the only thing an explicit rollback can fall back
+    on -- survive the swap completely untouched, and are reconstructible from disk alone
+    with no reload involved."""
+    first = _snapshot(tmp_path, version="2026-01")
+    second = _snapshot(tmp_path, version="2026-02")
+    activate_snapshot(tmp_path, "fixture", "2026-01")
+    active = tmp_path / "active-fixture.zim"
+    assert active_version(tmp_path, "fixture") == "2026-01"
+
+    prior_descriptor = os.open(first, os.O_RDONLY)
+    try:
+        prior_inode = os.fstat(prior_descriptor).st_ino
+        prior_bytes = first.read_bytes()
+
+        activate_snapshot(tmp_path, "fixture", "2026-02")
+        assert active_version(tmp_path, "fixture") == "2026-02"
+        assert os.path.samefile(second, active)
+        assert os.fstat(prior_descriptor).st_ino == prior_inode
+        assert first.read_bytes() == prior_bytes
+
+        activate_snapshot(tmp_path, "fixture", "2026-01")
+        assert active_version(tmp_path, "fixture") == "2026-01"
+        assert os.path.samefile(first, active)
+        assert first.read_bytes() == prior_bytes
+    finally:
+        os.close(prior_descriptor)
+
+
 def test_catalog_matches_normalized_manifest_identity_and_compares_versions_structurally(
     tmp_path: Path,
 ) -> None:

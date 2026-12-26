@@ -20,6 +20,7 @@ from urllib.request import Request, urlopen
 import pytest
 import yaml
 
+import tangleark.library as library_module
 import tangleark.manager as manager_module
 from tangleark.fetch import AcquisitionError, AcquisitionPolicyError, AcquisitionResult
 from tangleark.library import active_version
@@ -1633,6 +1634,136 @@ def test_activation_reports_when_restored_version_is_not_loaded_by_kiwix(tmp_pat
 
     assert active_version(state.config.archive_root, "fixture") == "2026-01"
     assert os.path.samefile(first, state.config.archive_root / "active-fixture.zim")
+
+
+def test_restart_after_interrupted_activation_reconstructs_target_then_proves_explicit_rollback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A crash right after os.replace renames the active link, but before
+    activate_snapshot's own directory fsync runs -- an earlier, distinct point than the
+    reviewed design's 'after activate_snapshot returns' (see the test below for that
+    one). Even here, a fresh process must reconstruct a completed activation from disk
+    alone and find the TARGET inode already active, before ever considering the prior
+    version. A later rollback is a distinct, deliberate operator action, proven
+    separately against an untouched private-settings file and an independent backup
+    copy. The fixed catalog callback below proves only that the manager's reload step
+    binds the requested version's book id -- it is not a real article fetch or search;
+    that remains pending as separate evidence."""
+    state = _state(tmp_path, lambda: _kiwix_catalog("fixture_2026-01"))
+    archive = state.config.archive_root
+    first = _snapshot(archive, "2026-01")
+    _snapshot(archive, "2026-02")
+    state.set_active("fixture", "2026-01", active=True)
+    assert active_version(archive, "fixture") == "2026-01"
+
+    settings = tmp_path / "private-settings.json"
+    settings.write_text('{"reader_theme": "dark"}', encoding="utf-8")
+    settings_bytes = settings.read_bytes()
+    backup = tmp_path / "backup" / "fixture_2026-01.zim"
+    backup.parent.mkdir()
+    backup.write_bytes(first.read_bytes())
+    backup_bytes = backup.read_bytes()
+
+    real_replace = os.replace
+
+    def crash_after_hardlink_swap(source, destination) -> None:
+        """Commit the real atomic swap, then die before any reload runs."""
+        real_replace(source, destination)
+        raise SystemExit("process killed right after the hardlink swap committed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(library_module.os, "replace", crash_after_hardlink_swap)
+        with pytest.raises(SystemExit):
+            state.set_active("fixture", "2026-02", active=True)
+
+    active = archive / "active-fixture.zim"
+    # The swap is durably on disk although the in-process call never returned.
+    assert active_version(archive, "fixture") == "2026-02"
+
+    # Restart: a fresh process, no memory of the call above. Reconstructing from disk
+    # alone must already show the target active -- completed activation, not rollback.
+    restarted = ManagerState(state.config)
+    assert active_version(archive, "fixture") == "2026-02"
+
+    # Now a distinct, deliberate rollback: the operator explicitly re-selects the prior
+    # version under its own lease. This proves the prior inode is restored and that the
+    # manager's reload step binds the requested version's book id -- not a real article
+    # fetch or search, which remains pending as separate evidence.
+    restarted.set_active("fixture", "2026-01", active=True)
+    assert active_version(archive, "fixture") == "2026-01"
+    assert os.path.samefile(first, active)
+
+    assert settings.read_bytes() == settings_bytes
+    assert backup.read_bytes() == backup_bytes
+
+
+def test_restart_after_activate_snapshot_return_reconstructs_target_then_proves_explicit_rollback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The reviewed design's exact interruption point: activate_snapshot's hardlink swap
+    AND its directory fsync both complete and the call RETURNS -- durably on disk -- but
+    the process dies there, before _activate goes on to call _reload_browser. This
+    exercises the real set_active/_activate workflow (not a direct library call that
+    bypasses manager state): activate_snapshot, as seen from manager.py's own namespace,
+    is wrapped to call the real implementation through to its normal return and only
+    then raise, so the interruption lands exactly at that call site inside _activate.
+    (The test above instead interrupts os.replace itself, before that fsync runs -- a
+    distinct, earlier point, kept separately.) A fresh restart must reconstruct the
+    TARGET as already active from disk alone, distinct from rollback; a later explicit
+    rollback is proven separately against untouched settings and backup fixtures. The
+    fixed catalog callback proves only that the manager's reload step binds the
+    requested version's book id -- it is not a real article fetch or search; that
+    remains pending as separate evidence."""
+    state = _state(tmp_path, lambda: _kiwix_catalog("fixture_2026-01"))
+    archive = state.config.archive_root
+    first = _snapshot(archive, "2026-01")
+    second = _snapshot(archive, "2026-02")
+    state.set_active("fixture", "2026-01", active=True)
+    assert active_version(archive, "fixture") == "2026-01"
+
+    settings = tmp_path / "private-settings.json"
+    settings.write_text('{"reader_theme": "dark"}', encoding="utf-8")
+    settings_bytes = settings.read_bytes()
+    backup = tmp_path / "backup" / "fixture_2026-01.zim"
+    backup.parent.mkdir()
+    backup.write_bytes(first.read_bytes())
+    backup_bytes = backup.read_bytes()
+
+    real_activate_snapshot = manager_module.activate_snapshot
+
+    def activate_then_crash(root, collection_id, version) -> str | None:
+        """Run the real hardlink swap and fsync to completion, then die before reload."""
+        result = real_activate_snapshot(root, collection_id, version)
+        raise SystemExit("process killed right after activate_snapshot returned")
+        return result  # pragma: no cover - unreachable, kept for signature clarity
+
+    with monkeypatch.context() as patch:
+        patch.setattr(manager_module, "activate_snapshot", activate_then_crash)
+        with pytest.raises(SystemExit):
+            state.set_active("fixture", "2026-02", active=True)
+
+    active = archive / "active-fixture.zim"
+    # The swap and its fsync are durably on disk although the in-process call that
+    # triggered them never returned to its caller.
+    assert active_version(archive, "fixture") == "2026-02"
+    assert os.path.samefile(second, active)
+
+    # Restart: a fresh process, no memory of the call above. Reconstructing from disk
+    # alone must already show the target active -- completed activation, not rollback.
+    restarted = ManagerState(state.config)
+    assert active_version(archive, "fixture") == "2026-02"
+    assert os.path.samefile(second, active)
+
+    # Now a distinct, deliberate rollback: the operator explicitly re-selects the prior
+    # version under its own lease. This proves the prior inode is restored and that the
+    # manager's reload step binds the requested version's book id -- not a real article
+    # fetch or search, which remains pending as separate evidence.
+    restarted.set_active("fixture", "2026-01", active=True)
+    assert active_version(archive, "fixture") == "2026-01"
+    assert os.path.samefile(first, active)
+
+    assert settings.read_bytes() == settings_bytes
+    assert backup.read_bytes() == backup_bytes
 
 
 def test_activation_catalog_parser_rejects_oversized_input() -> None:

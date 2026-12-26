@@ -29,6 +29,18 @@ Run focused tests while developing, then the complete suite before requesting re
 release content must also run the release-hygiene scanner and inspect an extracted source package.
 Tests must not download production archives or contact private services.
 
+### Shared test pool
+
+Contributors enrolled in Testament can use a clean public checkout to run
+`testament onboard --check --json`, then `testament run --suite container --json -- tests/test_registry.py`
+or `testament run --suite container --json` for the full suite. Check untracked files before submitting
+because the pool receives the working tree. Use synthetic fixtures only.
+
+The pool runs Python 3.12 in a non-root Linux container with the locked development
+dependencies. GitHub Actions still verifies the Python matrix, native macOS backups,
+systemd confinement and release checks. Testament runs both `requires_checkout` tests on the submitting
+machine so they validate its actual Git origin. Use a clone with the canonical origin.
+
 ## Pull requests
 
 - Branch from the current reviewed `origin/main`; do not rewrite shared history.
@@ -65,3 +77,5 @@ pass pinned `zimcheck`, and receive review; arbitrary `.zim` files must not be c
 
 Do not open a public issue for a vulnerability. Follow [`SECURITY.md`](SECURITY.md) and use a private
 GitHub security advisory.
+
+Run the backup tests on a macOS host with `testament run --suite macos --skip-secrets --no-fallback`.

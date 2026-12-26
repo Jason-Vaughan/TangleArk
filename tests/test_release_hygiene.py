@@ -233,6 +233,7 @@ def test_origin_accepts_only_the_canonical_repository_forms() -> None:
         assert hygiene.canonical_origin(url) is None
 
 
+@pytest.mark.requires_checkout
 def test_origin_check_accepts_the_repo_flag_after_the_subcommand() -> None:
     """CI invokes origin-check with --repo following the subcommand."""
     completed = _run("origin-check", "--repo", str(ROOT))
@@ -240,6 +241,7 @@ def test_origin_check_accepts_the_repo_flag_after_the_subcommand() -> None:
     assert completed.stdout.strip() == "Jason-Vaughan/TangleArk"
 
 
+@pytest.mark.requires_checkout
 def test_local_origin_matches_the_canonical_ssh_form() -> None:
     """The fleet checkout's origin is one of the accepted forms."""
     completed = subprocess.run(

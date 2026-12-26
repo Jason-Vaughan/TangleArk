@@ -4,6 +4,9 @@ All notable changes to this project are documented here. Format: [Keep a Changel
 
 ## [Unreleased]
 
+### Development
+- Configure Testament for Linux container tests and macOS backup tests. Keep checkout identity checks local.
+
 ## [0.2.1] - 2026-12-24
 
 ### Changed

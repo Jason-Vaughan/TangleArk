@@ -1,0 +1,30 @@
+manifest_version = 3
+name = "tangleark"
+executor = "container"
+# The pool replaces origin with a local object store. Verify the real remote on the client.
+secrets_marker = "requires_checkout"
+env_inputs = ["uv.lock", "pyproject.toml"]
+env = { UV_CACHE_DIR = "/tr/cache/uv" }
+
+[image]
+dockerfile = ".devcontainer/Dockerfile"
+inputs = [".devcontainer/Dockerfile"]
+
+[setup]
+steps = [["uv", "sync", "--locked", "--extra", "dev"]]
+
+[suites.container]
+adapter = "pytest"
+command = ["uv", "run", "--frozen", "--extra", "dev", "pytest"]
+default_selection = ["tests"]
+
+[suites.macos]
+adapter = "pytest"
+executor = "host"
+requires = ["os:darwin"]
+env = {}
+command = ["uv", "run", "--frozen", "--extra", "dev", "--python", "3.12", "pytest"]
+default_selection = ["tests/test_backup.py"]
+
+[suites.macos.setup]
+steps = [["uv", "sync", "--locked", "--extra", "dev", "--python", "3.12"]]

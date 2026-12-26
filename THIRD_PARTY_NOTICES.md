@@ -25,6 +25,10 @@ TangleArk source tree.
 Development-only packages are recorded in `uv.lock` and installed through the optional `dev`
 dependency group; they are not runtime requirements or bundled release content.
 
+The optional Testament test pool uses the Astral uv 0.7.3 Python 3.12 Bookworm slim
+image pinned in `.devcontainer/Dockerfile`. The pool client and test image are
+development tools installed separately from TangleArk.
+
 ## External tools and images
 
 These components are installed, executed or pulled separately. TangleArk does not relicense them.

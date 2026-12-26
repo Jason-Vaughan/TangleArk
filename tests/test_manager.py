@@ -1692,14 +1692,15 @@ def test_restart_after_interrupted_activation_reconstructs_target_then_proves_ex
                 state.set_active("fixture", "2026-02", active=True)
 
         active = archive / "active-fixture.zim"
-        # Durably on disk although the in-process call never returned to its caller.
+        # The recreated state can see the renamed link. Durability after power loss is
+        # unproven.
         assert active_version(archive, "fixture") == "2026-02"
         assert os.path.samefile(first, prior_descriptor)
         assert reload_calls == []
 
         # "Restart": a recreated ManagerState in the same process, with no memory of
-        # the call above. Reconstructing from disk alone must already show the target
-        # active -- completed activation, not rollback.
+        # the call above. Reconstructing from the link alone must already show the
+        # target active -- link visibility, not rollback.
         restarted = ManagerState(state.config)
         assert active_version(archive, "fixture") == "2026-02"
         assert reload_calls == []

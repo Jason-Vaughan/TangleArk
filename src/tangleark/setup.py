@@ -13,6 +13,7 @@ import re
 import secrets
 import shlex
 import shutil
+import socket
 import stat
 import subprocess
 import sys
@@ -70,6 +71,47 @@ class SetupPlan:
     compose_command_explicit: bool = False
 
 
+def _setup_probe(argv: list[str], root: Path) -> None:
+    """Run a bounded prerequisite check without echoing host configuration."""
+    try:
+        subprocess.run(
+            argv,
+            cwd=root,
+            check=True,
+            timeout=10,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.SubprocessError) as error:
+        raise SetupError(f"prerequisite check failed for {argv[0]}") from error
+
+
+def _storage_parent(path: Path) -> Path:
+    """Find the filesystem for a planned directory without creating it."""
+    for candidate in (path, *path.parents):
+        try:
+            mode = candidate.stat().st_mode
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISDIR(mode):
+            raise SetupError(f"expected a directory at {candidate}")
+        if not os.access(candidate, os.W_OK | os.X_OK):
+            raise SetupError(f"directory is not writable: {candidate}")
+        return candidate
+    raise SetupError(f"cannot locate storage for {path}")
+
+
+def _check_listener(address: str, port: int) -> None:
+    """Check the browser endpoint without listening or connecting."""
+    family = socket.AF_INET6 if ":" in address else socket.AF_INET
+    try:
+        with socket.socket(family, socket.SOCK_STREAM) as probe:
+            probe.bind((address, port))
+    except OSError as error:
+        raise SetupError(f"browser listener unavailable at {address} port {port}") from error
+
+
 def preflight(
     project_root: Path,
     archive_root: Path,
@@ -89,6 +131,11 @@ def preflight(
     architecture = platform.machine().lower()
     if architecture not in {"x86_64", "amd64", "aarch64", "arm64"}:
         raise SetupError(f"unsupported host architecture: {architecture}")
+    if sys.version_info < (3, 11):  # noqa: UP036 - explicit installer prerequisite
+        raise SetupError("Python 3.11 or later is required")
+    uv = shutil.which("uv")
+    if not uv:
+        raise SetupError("uv is required for turnkey setup")
     docker = shutil.which("docker")
     if not docker:
         raise SetupError("Docker with the Compose plugin is required")
@@ -119,18 +166,29 @@ def preflight(
         raise SetupError("port must be between 1 and 65535")
     validated_bind = _validated_bind(bind_address, dangerous_bind_override=dangerous_bind_override)
 
-    archive.mkdir(parents=True, exist_ok=True)
-    free_bytes = shutil.disk_usage(archive).free
+    _setup_probe([systemctl, "--user", "show", "--property=Version"], root)
+    _setup_probe([uv, "--version"], root)
+    _setup_probe([*compose, "version"], root)
+    _check_listener(validated_bind, port)
+    staging = archive.parent / "staging"
+    try:
+        if staging.is_symlink() or staging == archive:
+            raise SetupError("staging must be a separate, non-symlink directory")
+        storage = _storage_parent(archive)
+        stage_storage = _storage_parent(staging)
+        if storage.stat().st_dev != stage_storage.stat().st_dev:
+            raise SetupError("archive and staging must share a filesystem")
+        free_bytes = shutil.disk_usage(storage).free
+    except OSError as error:
+        raise SetupError(f"cannot inspect archive or staging storage: {error}") from error
     if free_bytes < minimum_free_bytes:
         raise SetupError(
             f"insufficient free space: {free_bytes} bytes available, {minimum_free_bytes} required"
         )
-    _run([*compose, "version"], cwd=root)
-    _run([systemctl, "--user", "show-environment"], cwd=root)
     return SetupPlan(
         project_root=root,
         archive_root=archive,
-        staging_root=archive.parent / "staging",
+        staging_root=staging,
         status_root=root / "deploy" / "status",
         bind_address=validated_bind,
         port=port,
@@ -151,6 +209,7 @@ def configure(plan: SetupPlan, *, hostname: str = "localhost") -> Path:
     deploy_root = plan.project_root / "deploy"
     if not (deploy_root / "compose.yaml").is_file():
         raise SetupError(f"missing deployment definition: {deploy_root / 'compose.yaml'}")
+    plan.archive_root.mkdir(parents=True, exist_ok=True)
     plan.staging_root.mkdir(parents=True, exist_ok=True)
     plan.status_root.mkdir(parents=True, exist_ok=True)
     env_path = deploy_root / ".env"

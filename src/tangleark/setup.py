@@ -102,13 +102,131 @@ def _storage_parent(path: Path) -> Path:
     raise SetupError(f"cannot locate storage for {path}")
 
 
-def _check_listener(address: str, port: int) -> None:
-    """Check the browser endpoint without listening or connecting."""
+def _docker_query(plan: SetupPlan, *args: str) -> str:
+    """Read local Docker metadata without running a command from the saved environment."""
+    prefix = plan.compose_command[:-1]
+    if args[0] != "context":
+        prefix = (*prefix, "--host", "unix:///var/run/docker.sock")
+    try:
+        return subprocess.run(
+            [*prefix, *args],
+            cwd=plan.project_root,
+            check=True,
+            timeout=10,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+        ).stdout.strip()
+    except (OSError, subprocess.SubprocessError, UnicodeError) as error:
+        raise SetupError("cannot verify existing browser listener") from error
+
+
+def _owns_listener(plan: SetupPlan) -> bool:
+    """Require a unique local Compose pair with this config, archive and TCP publication."""
+    deploy = plan.project_root / "deploy"
+    if deploy.is_symlink() or not plan.archive_root.is_dir():
+        return False
+    env_path = deploy / ".env"
+    _require_regular_file(env_path, "deploy/.env")
+    env = _read_env(env_path, unique=True)
+    project = env.get("TANGLEARK_COMPOSE_PROJECT", "")
+    expected = {
+        "TANGLEARK_ARCHIVE_PATH": str(plan.archive_root),
+        "TANGLEARK_STAGING_PATH": str(plan.staging_root),
+        "TANGLEARK_STATUS_PATH": str(plan.status_root),
+        "TANGLEARK_DANGEROUS_BIND_ADDRESS_OVERRIDE": plan.bind_address,
+        "TANGLEARK_PORT": str(plan.port),
+        "TANGLEARK_COMPOSE_COMMAND": shlex.join(plan.compose_command),
+    }
+    if not _COMPOSE_PROJECT.fullmatch(project) or not expected.items() <= env.items():
+        return False
+    config = deploy / "compose.yaml"
+    _require_regular_file(config, "deploy/compose.yaml")
+    if hashlib.sha256(_read_regular_bytes(config)).hexdigest() != _RELEASE_COMPOSE_SHA256:
+        return False
+
+    # Remote daemons and arbitrary wrappers cannot establish local port ownership.
+    command = plan.compose_command
+    if command != (plan.docker, "compose") and not (
+        len(command) == 4
+        and Path(command[0]).name == "sudo"
+        and command[1:] == ("-n", plan.docker, "compose")
+    ):
+        return False
+    if os.environ.get("DOCKER_HOST") or os.environ.get("DOCKER_CONTEXT"):
+        return False
+    endpoint = _docker_query(plan, "context", "inspect", "--format", "{{.Endpoints.docker.Host}}")
+    if endpoint != "unix:///var/run/docker.sock":
+        return False
+    ids = _docker_query(
+        plan,
+        "ps",
+        "--all",
+        "--quiet",
+        "--no-trunc",
+        "--filter",
+        f"label=com.docker.compose.project={project}",
+    ).splitlines()
+    if len(set(ids)) != 2 or len(ids) != 2 or not all(re.fullmatch("[0-9a-f]{64}", x) for x in ids):
+        return False
+    return _matches_running_pair(plan, project, config, ids)
+
+
+def _matches_running_pair(plan: SetupPlan, project: str, config: Path, ids: list[str]) -> bool:
+    """Inspect only ownership fields, never the containers' environment."""
+    fields = (
+        ".State.Status",
+        'index .Config.Labels "com.docker.compose.project"',
+        'index .Config.Labels "com.docker.compose.project.config_files"',
+        'index .Config.Labels "com.docker.compose.service"',
+        ".NetworkSettings.Ports",
+        ".Mounts",
+    )
+    template = "[" + ",".join("{{json (" + field + ")}}" for field in fields) + "]"
+    rows = _docker_query(plan, "container", "inspect", "--format", template, *ids).splitlines()
+    if len(rows) != 2:
+        return False
+    seen = set()
+    for row in rows:
+        try:
+            values = json.loads(row)
+        except ValueError:
+            return False
+        if not isinstance(values, list) or len(values) != 6:
+            return False
+        status, owner, path, service, ports, mounts = values
+        if (status, owner, path) != ("running", project, str(config)):
+            return False
+        if service not in ("caddy", "kiwix") or not isinstance(mounts, list):
+            return False
+        if service == "caddy":
+            source, destination = config.parent / "Caddyfile", "/etc/caddy/Caddyfile"
+            if not isinstance(ports, dict) or ports.get("8080/tcp") != [
+                {"HostIp": plan.bind_address, "HostPort": str(plan.port)}
+            ]:
+                return False
+        else:
+            source, destination = plan.archive_root, "/data"
+        data = [m for m in mounts if isinstance(m, dict) and m.get("Destination") == destination]
+        if len(data) != 1 or data[0].get("Type") != "bind" or data[0].get("RW") is not False:
+            return False
+        if data[0].get("Source") != str(source):
+            return False
+        seen.add(service)
+    return seen == {"caddy", "kiwix"}
+
+
+def _check_listener(plan: SetupPlan) -> None:
+    """Check availability without listening, connecting or taking over another service."""
+    address, port = plan.bind_address, plan.port
     family = socket.AF_INET6 if ":" in address else socket.AF_INET
     try:
         with socket.socket(family, socket.SOCK_STREAM) as probe:
             probe.bind((address, port))
     except OSError as error:
+        if error.errno == errno.EADDRINUSE and _owns_listener(plan):
+            return
         raise SetupError(f"browser listener unavailable at {address} port {port}") from error
 
 
@@ -169,7 +287,6 @@ def preflight(
     _setup_probe([systemctl, "--user", "show", "--property=Version"], root)
     _setup_probe([uv, "--version"], root)
     _setup_probe([*compose, "version"], root)
-    _check_listener(validated_bind, port)
     staging = archive.parent / "staging"
     try:
         if staging.is_symlink() or staging == archive:
@@ -185,7 +302,7 @@ def preflight(
         raise SetupError(
             f"insufficient free space: {free_bytes} bytes available, {minimum_free_bytes} required"
         )
-    return SetupPlan(
+    plan = SetupPlan(
         project_root=root,
         archive_root=archive,
         staging_root=staging,
@@ -200,6 +317,8 @@ def preflight(
         compose_command=compose,
         compose_command_explicit=compose_command is not None,
     )
+    _check_listener(plan)
+    return plan
 
 
 def configure(plan: SetupPlan, *, hostname: str = "localhost") -> Path:
@@ -1227,7 +1346,7 @@ def _compose_token_injects(token: str) -> bool:
     return any(token.startswith(f"--{name}=") for name in long_names)
 
 
-def _read_env(path: Path) -> dict[str, str]:
+def _read_env(path: Path, *, unique: bool = False) -> dict[str, str]:
     try:
         text = _read_regular_bytes(path).decode("utf-8")
     except SetupError as error:
@@ -1238,6 +1357,8 @@ def _read_env(path: Path) -> dict[str, str]:
     for line in text.splitlines():
         if line and not line.startswith("#") and "=" in line:
             key, value = line.split("=", 1)
+            if unique and (key in values or key != key.strip() or key.startswith("export ")):
+                raise SetupError("ambiguous deployment settings")
             raw = value.strip()
             if raw.startswith('"') and raw.endswith('"'):
                 try:

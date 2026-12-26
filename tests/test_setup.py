@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
@@ -129,6 +130,120 @@ def test_preflight_busy_listener(tmp_path, linux_host):
         preflight(tmp_path, tmp_path / "archive", bind_address="::1", port=9000)
     linux_host.probe.bind.assert_called_once_with(("::1", 9000))
     assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "owned",
+        "foreign",
+        "wrong-config",
+        "wrong-port",
+        "wrong-address",
+        "wrong-archive",
+        "wrong-caddy",
+        "stopped",
+        "duplicate",
+        "extra",
+        "missing",
+        "invalid",
+        "timeout",
+        "remote",
+        "denied",
+        "changed-env",
+        "duplicate-env",
+        "changed-compose",
+        "no-env",
+    ],
+)
+def test_preflight_occupied_rerun(tmp_path, linux_host, monkeypatch, case):
+    """Only the exact running installation may reuse a busy endpoint without writes."""
+    monkeypatch.delenv("DOCKER_HOST", raising=False)
+    monkeypatch.delenv("DOCKER_CONTEXT", raising=False)
+    root, deploy = _extracted_release_tree(tmp_path)
+    archive = root / "archive"
+    archive.mkdir()
+    (archive / "existing.zim").write_bytes(b"preserve")
+    env = deploy / ".env"
+    env.unlink()
+    fixture = root / "tests" / "fixtures" / "tangleark_fixture.zim"
+    fixture.parent.mkdir(parents=True)
+    fixture.write_bytes(b"demo")
+    monkeypatch.setattr(setup_impl, "_FIXTURE_SHA256", hashlib.sha256(b"demo").hexdigest())
+    configure(preflight(root, archive))
+    project = setup_impl._read_env(env)["TANGLEARK_COMPOSE_PROJECT"]
+    config = str(deploy / "compose.yaml")
+    binding = {"HostIp": "127.0.0.1", "HostPort": "8080"}
+    mount = {"Type": "bind", "Source": str(archive), "Destination": "/data", "RW": False}
+    caddyfile = {
+        "Type": "bind",
+        "Source": str(deploy / "Caddyfile"),
+        "Destination": "/etc/caddy/Caddyfile",
+        "RW": False,
+    }
+    caddy = ["running", project, config, "caddy", {"8080/tcp": [binding]}, [caddyfile]]
+    kiwix = ["running", project, config, "kiwix", {}, [mount]]
+    if case == "foreign":
+        caddy[1] = "foreign"
+    elif case == "wrong-config":
+        kiwix[2] = "/other/compose.yaml"
+    elif case == "wrong-port":
+        binding["HostPort"] = "8081"
+    elif case == "wrong-address":
+        binding["HostIp"] = "0.0.0.0"
+    elif case == "wrong-caddy":
+        caddyfile["Source"] = "/other/Caddyfile"
+    elif case == "wrong-archive":
+        mount["Source"] = "/elsewhere"
+    elif case == "stopped":
+        caddy[0] = "exited"
+    elif case == "duplicate":
+        kiwix = caddy
+    elif case == "changed-env":
+        env.write_text(env.read_text().replace("TANGLEARK_PORT=8080", "TANGLEARK_PORT=9000"))
+    elif case == "duplicate-env":
+        env.write_text("TANGLEARK_PORT=9000\n" + env.read_text())
+    elif case == "changed-compose":
+        Path(config).write_text("services: {}")
+    elif case == "no-env":
+        env.unlink()
+
+    def inspect(argv, **kwargs):
+        if argv[-1] in {"version", "--version", "--property=Version"}:
+            return SimpleNamespace(stdout="zim-tools 3.8.0", stderr="")
+        assert case != "denied"
+        assert argv[0] == "/usr/bin/docker" and kwargs["timeout"] == 10
+        if argv[1:3] == ["context", "inspect"]:
+            output = "tcp://remote" if case == "remote" else "unix:///var/run/docker.sock"
+        elif argv[3] == "ps":
+            assert argv[1:3] == ["--host", "unix:///var/run/docker.sock"]
+            assert argv[-1] == f"label=com.docker.compose.project={project}"
+            output = "\n".join(c * 64 for c in {"extra": "abc", "missing": "a"}.get(case, "ab"))
+        else:
+            assert argv[1:4] == ["--host", "unix:///var/run/docker.sock", "container"]
+            assert argv[4:6] == ["inspect", "--format"]
+            assert argv[-2:] == ["a" * 64, "b" * 64]
+            if case == "timeout":
+                raise subprocess.TimeoutExpired(argv, 10)
+            output = "?" if case == "invalid" else json.dumps(caddy) + "\n" + json.dumps(kiwix)
+        return SimpleNamespace(stdout=output)
+
+    def snapshot():
+        return {
+            p: (p.stat().st_mtime_ns, p.read_bytes() if p.is_file() else None)
+            for p in root.rglob("*")
+        }
+
+    before = snapshot()
+    linux_host.run.side_effect = inspect
+    code = errno.EACCES if case == "denied" else errno.EADDRINUSE
+    linux_host.probe.bind.side_effect = OSError(code, "bind failed")
+    if case == "owned":
+        assert preflight(root, archive).archive_root == archive
+    else:
+        with pytest.raises(SetupError):
+            preflight(root, archive)
+    assert snapshot() == before
 
 
 def test_preflight_storage_blockers(tmp_path, linux_host):

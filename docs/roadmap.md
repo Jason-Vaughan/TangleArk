@@ -22,6 +22,25 @@ rules, hardware identities, and runbooks belong in deployment operations outside
 
 ---
 
+## What ships in v0.2.1
+
+The original waves below describe design goals. Use the [release history](../CHANGELOG.md)
+and [Linux setup instructions](../README.md#turnkey-linux-setup) for the released product.
+Start from the exact release tag on Linux with a working systemd user manager. Setup installs
+a demonstration library. Full Wikipedia requires a separate download. The v0.1.2 updater
+cannot install v0.2.x safely. See #89 for migration and rollback evidence.
+
+| Goal | Available today | Evidence still required |
+|---|---|---|
+| Wikipedia offline (#2) | Reader, local browse and search, snapshot date, Settings and Help | Verify the prior article and search from another device after disconnection and reboot (#92). Track network modes in #4 and the walkthrough in #6. |
+| Offline Library (#8) | Switch libraries, browse categories, check editions, import matching files and undo removal | Measure storage with staging and rollback space, and verify a small real install and removal without changing Wikipedia (#66, #97, #99). |
+| Local controls (#90) | Caddy reaches the manager over a Unix socket. Anyone who reaches Settings can manage libraries. | Prove a second device can read only after opt-in and cannot use management controls. Verify revocation before relying on this separation. |
+
+Keep the current installation on a trusted network. The historical password requirement in
+#2 does not describe the shipped Settings flow. The onboarding work in #63 depends on both
+installer checks (#88) and the access boundary (#90). Release acceptance remains open until
+those checks and independent offline recovery runs are recorded.
+
 ## 1. Portable deployment requirements
 
 - The archive/browser path must work without an inference service or external network.
@@ -31,7 +50,10 @@ rules, hardware identities, and runbooks belong in deployment operations outside
   deployment-provided resilience concerns and are reported honestly when absent.
 - Host monitoring and alert delivery are integration points, not product-global assumptions.
 
-## 2. Architecture
+## 2. Target architecture
+
+The chat, retrieval and authenticated admin routes in this diagram are proposals. The
+current reader works without them. See the release table above for current access limits.
 
 Eight layers from the spec, collapsed into **five deployable components**. The archive path
 (1–2) has **zero dependency** on anything AI: if every AI component is down, browsing and
@@ -130,8 +152,9 @@ retriever read it; adding a collection is a data change, not a code change.
 
 ## 6. Roadmap
 
-This is a **program**, not one build plan. Each wave gets its own build plan, drawn when the
-wave starts, in the TangleArk repo.
+The release sequence starts with first use and recovery (v0.3), then catalog and import
+(v0.4), offline readiness (v0.5), optional local answers (v0.6) and launch verification
+(v1.0). The original engineering waves below span multiple releases.
 
 | Wave | Delivers | Exit test |
 |---|---|---|

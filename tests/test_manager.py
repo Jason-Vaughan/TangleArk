@@ -1650,10 +1650,11 @@ def test_restart_after_interrupted_activation_reconstructs_target_then_proves_ex
     (not just its path), with a reload-call spy proving no reload at interruption and
     exactly one at rollback, and against a standalone settings sentinel and a standalone
     backup sentinel outside archive_root -- neither is a real settings store or backup
-    mechanism, only proof that nothing outside archive_root is touched. The fixed catalog
-    callback proves only that the manager's reload step binds the requested version's
-    book id -- it is not a real article fetch or search; that remains pending as separate
-    evidence."""
+    mechanism, only proof that these two specific sentinel files survive unchanged --
+    not a general proof that nothing else outside archive_root was touched. The fixed
+    catalog callback proves only that the manager's reload step binds the requested
+    version's book id -- it is not a real article fetch or search; that remains pending
+    as separate evidence."""
     reload_calls: list[None] = []
 
     def reload_callback() -> bytes:
@@ -1735,10 +1736,11 @@ def test_restart_after_activate_snapshot_return_reconstructs_target_then_proves_
     (not just its path), with a reload-call spy proving no reload at interruption and
     exactly one at rollback, and against a standalone settings sentinel and a standalone
     backup sentinel outside archive_root -- neither is a real settings store or backup
-    mechanism, only proof that nothing outside archive_root is touched. The fixed catalog
-    callback proves only that the manager's reload step binds the requested version's
-    book id -- it is not a real article fetch or search; that remains pending as separate
-    evidence."""
+    mechanism, only proof that these two specific sentinel files survive unchanged --
+    not a general proof that nothing else outside archive_root was touched. The fixed
+    catalog callback proves only that the manager's reload step binds the requested
+    version's book id -- it is not a real article fetch or search; that remains pending
+    as separate evidence."""
     reload_calls: list[None] = []
 
     def reload_callback() -> bytes:

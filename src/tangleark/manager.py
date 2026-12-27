@@ -1978,9 +1978,13 @@ _MANAGER_HTML = """<!doctype html>
 <script src="__TANGLEARK_MANAGER_BASE__/manager.js" defer></script></head><body>
 __TANGLEARK_PREVIEW_MARKER__
 <nav class="app-header" aria-label="Primary navigation">
+<div class="brand-block">
 <a class="brand" href="__TANGLEARK_LIBRARY_URL__" aria-label="Back to TangleArk home">
 __TANGLEARK_HORIZON__<span class="brand-version" id="settings-brand-version" hidden></span>
 </a>
+<span class="creator-credit">Brought to you by <a href="https://visualworksllc.com/"
+target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer">Visual Works, LLC</a></span>
+</div>
 <div class="library-controls">
 <a class="brand-library" id="settings-brand-library" href="__TANGLEARK_LIBRARY_URL__" hidden></a>
 <a class="nav-pill libraries-link" href="__TANGLEARK_LIBRARY_URL__#libraries"
@@ -2007,8 +2011,6 @@ continues to support amd64 and arm64; authenticated arm64 offline bundles are co
 separately published signed-tag evidence.</p>
 </section>
 </main>
-<footer class="creator-credit">Brought to you by <a href="https://visualworksllc.com/"
-target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer">Visual Works, LLC</a></footer>
 </body></html>"""
 
 _MANAGER_CSS = """
@@ -2026,7 +2028,7 @@ _MANAGER_CSS = """
 *{box-sizing:border-box}body{font:16px/1.45 Inter,system-ui,sans-serif;max-width:1500px;margin:0 auto;
 padding:0 20px 40px;background:var(--bg);color:var(--ink)}
 .app-header{max-width:1080px;margin-inline:auto;position:sticky;z-index:20;top:0;display:flex;align-items:center;flex-wrap:wrap;
-justify-content:space-between;gap:12px;padding:18px 0;background:color-mix(in srgb,var(--bg) 92%,transparent);
+justify-content:space-between;gap:12px;padding:10px 0;background:color-mix(in srgb,var(--bg) 92%,transparent);
 backdrop-filter:blur(18px)}.brand{display:inline-flex;flex:0 0 auto;align-items:center;gap:7px;
 color:var(--ink);text-decoration:none;white-space:nowrap}
 .brand-mark svg{display:block;width:192px;height:auto}
@@ -2056,7 +2058,8 @@ align-items:center;flex-wrap:wrap}.section-title{justify-content:space-between}
 [hidden]{display:none!important}.preview-watermark{position:fixed;z-index:10;top:18px;right:18px;
 padding:7px 12px;border:1px solid var(--accent);border-radius:999px;background:var(--panel);
 color:var(--accent);font-size:.78rem;font-weight:850;letter-spacing:.08em;text-transform:uppercase}
-.creator-credit{width:min(960px,100%);margin:32px auto 8px;color:var(--muted);font-size:.82rem;text-align:center}
+.brand-block{display:grid;justify-items:start}
+.creator-credit{width:192px;color:var(--muted);font-size:.65625rem;line-height:1.4;text-align:center}
 .creator-credit a{color:var(--accent);font-weight:700}
 input{accent-color:var(--accent)}label{color:var(--muted)}button,input{font:inherit;padding:10px 12px;border-radius:8px}
 button{background:var(--accent);color:var(--action-text);border:0;font-weight:750;cursor:pointer}
@@ -2065,7 +2068,7 @@ button:disabled{opacity:.5;cursor:not-allowed}input{background:var(--panel);colo
 .meta,.notice{color:var(--muted)}
 @media(max-width:1120px){.app-nav{width:100%;justify-content:flex-start;
 flex-wrap:wrap}.settings-intro{margin-top:28px}}
-@media(max-width:560px){body{padding-right:11px;padding-left:11px}.app-header{padding:12px 0}
+@media(max-width:560px){body{padding-right:11px;padding-left:11px}.app-header{padding:6px 0}
 .app-nav{gap:6px}.nav-pill{min-height:38px;padding:7px 10px}.settings-intro{margin-top:22px}}
 """
 

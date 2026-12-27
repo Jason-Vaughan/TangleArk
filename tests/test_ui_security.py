@@ -124,7 +124,10 @@ def test_header_and_offline_help_keep_the_mvp_contract_local() -> None:
     assert 'aria-label="Coming soon Help sections"' not in INDEX
     assert '<a href="#help-software-updates">Software updates</a>' in INDEX
     assert '<a href="#help-about">About TangleArk</a>' in INDEX
-    assert "Brought to you by" in INDEX
+    header = INDEX.split("<nav ", 1)[1].split("</nav>", 1)[0]
+    assert INDEX.count("Brought to you by") == 1
+    assert header.index('class="brand"') < header.index("Brought to you by")
+    assert 'href="https://visualworksllc.com/"' in header
     assert INDEX.count('href="https://visualworksllc.com/"') == 2
     assert INDEX.count('rel="noopener noreferrer"') >= 3
     assert INDEX.count('referrerpolicy="no-referrer"') >= 3

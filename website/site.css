@@ -283,6 +283,5 @@ nav a{display:block;padding:12px 4px;font-size:16px;border-top:1px solid var(--l
 #film{background:var(--panel);border-top:1px solid var(--line);padding-block:clamp(44px,6vw,80px)}
 .film-layout{display:grid;grid-template-columns:2fr 3fr;gap:clamp(24px,6vw,88px);align-items:center}
 .film-layout p:last-child{color:var(--gray);margin:0;max-width:40ch}
-.film-poster{aspect-ratio:16/9;display:grid;place-content:center;justify-items:center;gap:14px;border-radius:14px;border:1px solid #43545c;background:radial-gradient(ellipse,#203e40,transparent 70%),#0e161f}
-.film-poster span{color:#b7c6cd;font-size:13px;letter-spacing:.12em;text-transform:uppercase}
+.film-layout video{width:100%;min-width:0;height:auto;aspect-ratio:16/9;display:block;border-radius:14px;background:#000}
 @media(max-width:760px){.film-layout{grid-template-columns:1fr}}

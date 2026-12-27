@@ -96,6 +96,11 @@ class Container:
     configured: tuple[tuple[str, str, int], ...]
     effective: tuple[tuple[str, str, int], ...]
 
+    def __post_init__(self) -> None:
+        # Network membership is unordered. Keep duplicates so they fail validation.
+        if type(self.networks) is tuple and all(type(n) is str for n in self.networks):
+            object.__setattr__(self, "networks", tuple(sorted(self.networks)))
+
 
 @dataclass(frozen=True)
 class Unit:

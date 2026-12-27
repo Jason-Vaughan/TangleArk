@@ -110,7 +110,7 @@ def inventory(*, overlay=False, mode="online", running=True):
             False,
             ((DEPLOY + "/Caddyfile", "/etc/caddy/Caddyfile", True), (STATUS, "/srv/status", True)),
             True,
-            ("ark_archive", "ark_edge"),
+            ("ark_edge", "ark_archive"),
             PORTS,
             PORTS if running else (),
         ),
@@ -173,6 +173,17 @@ def test_complete_repeatable_inventory(mode, overlay, monkeypatch):
     assert any("restart" in w for w in result.warnings)
     for preserved in ("rollback", "trash", "hard links", "partial downloads", "settings"):
         assert preserved in " ".join(result.retained)
+
+
+def test_caddy_network_order_can_change_between_reads():
+    # Compose declares edge first. A collector can enumerate archive first.
+    first = inventory()
+    kiwix, caddy = first.containers
+    other = replace(caddy, networks=("ark_archive", "ark_edge"))
+    last = replace(first, containers=(kiwix, other))
+    for before, after in ((first, last), (last, first)):
+        preview = classify_preview(TARGET, before, after)
+        assert preview.exit_code == 0 and caddy.identifier in preview.candidates
 
 
 def test_inactive_and_partial_stop_do_not_infer_removal():
@@ -262,6 +273,8 @@ def test_invalid_authorities(changes, reason):
         ({"configured": ()}, "port"),
         ({"effective": (("8080/tcp", "0.0.0.0", 9123),)}, "port"),
         ({"networks": ("foreign",)}, "networks"),
+        ({"networks": ("ark_edge", "ark_archive", "ark_edge")}, "networks"),
+        ({"networks": ("ark_edge",)}, "networks"),
         ({"state": "restarting"}, "unstable"),
         ({"other_mounts_verified": False}, "mounts"),
         ({"binds": ()}, "mounts"),

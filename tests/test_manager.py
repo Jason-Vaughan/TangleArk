@@ -20,6 +20,7 @@ from urllib.request import Request, urlopen
 import pytest
 import yaml
 
+import tangleark.library as library_module
 import tangleark.manager as manager_module
 from tangleark.fetch import AcquisitionError, AcquisitionPolicyError, AcquisitionResult
 from tangleark.library import active_version
@@ -1633,6 +1634,179 @@ def test_activation_reports_when_restored_version_is_not_loaded_by_kiwix(tmp_pat
 
     assert active_version(state.config.archive_root, "fixture") == "2026-01"
     assert os.path.samefile(first, state.config.archive_root / "active-fixture.zim")
+
+
+def test_restart_after_interrupted_activation_reconstructs_target_then_proves_explicit_rollback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Models an in-process SystemExit raised right after os.replace renames the active
+    link, but before activate_snapshot's own directory fsync runs -- an earlier, distinct
+    point than the reviewed design's 'after activate_snapshot returns' (see the test
+    below for that one). 'Restart' here is a recreated ManagerState in the same process,
+    not a real OS-level restart. Even from this earlier point, the recreated state must
+    reconstruct a completed activation from disk alone and find the TARGET inode already
+    active, before ever considering the prior version. A later rollback is a distinct,
+    deliberate operator action, proven against the prior snapshot's open file descriptor
+    (not just its path), with a reload-call spy proving no reload at interruption and
+    exactly one at rollback, and against a standalone settings sentinel and a standalone
+    backup sentinel outside archive_root -- neither is a real settings store or backup
+    mechanism, only proof that these two specific sentinel files survive unchanged --
+    not a general proof that nothing else outside archive_root was touched. The fixed
+    catalog callback proves only that the manager's reload step binds the requested
+    version's book id -- it is not a real article fetch or search; that remains pending
+    as separate evidence."""
+    reload_calls: list[None] = []
+
+    def reload_callback() -> bytes:
+        reload_calls.append(None)
+        return _kiwix_catalog("fixture_2026-01")
+
+    state = _state(tmp_path, reload_callback)
+    archive = state.config.archive_root
+    first = _snapshot(archive, "2026-01")
+    _snapshot(archive, "2026-02")
+    state.set_active("fixture", "2026-01", active=True)
+    assert active_version(archive, "fixture") == "2026-01"
+    reload_calls.clear()
+
+    settings = tmp_path / "private-settings.json"
+    settings.write_text('{"reader_theme": "dark"}', encoding="utf-8")
+    settings_bytes = settings.read_bytes()
+    backup = tmp_path / "backup" / "fixture_2026-01.zim"
+    backup.parent.mkdir()
+    backup.write_bytes(first.read_bytes())
+    backup_bytes = backup.read_bytes()
+
+    prior_descriptor = os.open(first, os.O_RDONLY)
+    try:
+        real_replace = os.replace
+
+        def crash_after_hardlink_swap(source, destination) -> None:
+            """In-process SystemExit right after the real rename, before fsync."""
+            real_replace(source, destination)
+            raise SystemExit("in-process SystemExit right after the hardlink rename")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(library_module.os, "replace", crash_after_hardlink_swap)
+            with pytest.raises(SystemExit):
+                state.set_active("fixture", "2026-02", active=True)
+
+        active = archive / "active-fixture.zim"
+        # The recreated state can see the renamed link. Durability after power loss is
+        # unproven.
+        assert active_version(archive, "fixture") == "2026-02"
+        assert os.path.samefile(first, prior_descriptor)
+        assert reload_calls == []
+
+        # "Restart": a recreated ManagerState in the same process, with no memory of
+        # the call above. Reconstructing from the link alone must already show the
+        # target active -- link visibility, not rollback.
+        restarted = ManagerState(state.config)
+        assert active_version(archive, "fixture") == "2026-02"
+        assert reload_calls == []
+
+        # Now a distinct, deliberate rollback: the operator explicitly re-selects the
+        # prior version under its own lease -- exactly one reload, naming the prior
+        # version's catalog entry.
+        restarted.set_active("fixture", "2026-01", active=True)
+        assert active_version(archive, "fixture") == "2026-01"
+        assert os.path.samefile(active, prior_descriptor)
+        assert len(reload_calls) == 1
+    finally:
+        os.close(prior_descriptor)
+
+    assert settings.read_bytes() == settings_bytes
+    assert backup.read_bytes() == backup_bytes
+
+
+def test_restart_after_activate_snapshot_return_reconstructs_target_then_proves_explicit_rollback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The reviewed design's exact interruption point: activate_snapshot's hardlink swap
+    AND its directory fsync both complete and the call RETURNS -- durably on disk -- but
+    an in-process SystemExit is raised there, before _activate goes on to call
+    _reload_browser. This exercises the real set_active/_activate workflow (not a direct
+    library call that bypasses manager state): activate_snapshot, as seen from
+    manager.py's own namespace, is wrapped to call the real implementation through to its
+    normal return and only then raise, so the interruption lands exactly at that call
+    site inside _activate. (The test above instead interrupts os.replace itself, before
+    that fsync runs -- a distinct, earlier point, kept separately.) 'Restart' here is a
+    recreated ManagerState in the same process, not a real OS-level restart; it must
+    reconstruct the TARGET as already active from disk alone, distinct from rollback. A
+    later explicit rollback is proven against the prior snapshot's open file descriptor
+    (not just its path), with a reload-call spy proving no reload at interruption and
+    exactly one at rollback, and against a standalone settings sentinel and a standalone
+    backup sentinel outside archive_root -- neither is a real settings store or backup
+    mechanism, only proof that these two specific sentinel files survive unchanged --
+    not a general proof that nothing else outside archive_root was touched. The fixed
+    catalog callback proves only that the manager's reload step binds the requested
+    version's book id -- it is not a real article fetch or search; that remains pending
+    as separate evidence."""
+    reload_calls: list[None] = []
+
+    def reload_callback() -> bytes:
+        reload_calls.append(None)
+        return _kiwix_catalog("fixture_2026-01")
+
+    state = _state(tmp_path, reload_callback)
+    archive = state.config.archive_root
+    first = _snapshot(archive, "2026-01")
+    second = _snapshot(archive, "2026-02")
+    state.set_active("fixture", "2026-01", active=True)
+    assert active_version(archive, "fixture") == "2026-01"
+    reload_calls.clear()
+
+    settings = tmp_path / "private-settings.json"
+    settings.write_text('{"reader_theme": "dark"}', encoding="utf-8")
+    settings_bytes = settings.read_bytes()
+    backup = tmp_path / "backup" / "fixture_2026-01.zim"
+    backup.parent.mkdir()
+    backup.write_bytes(first.read_bytes())
+    backup_bytes = backup.read_bytes()
+
+    prior_descriptor = os.open(first, os.O_RDONLY)
+    try:
+        real_activate_snapshot = manager_module.activate_snapshot
+
+        def activate_then_crash(root, collection_id, version) -> str | None:
+            """Run the real hardlink swap and fsync to completion, then raise in-process."""
+            result = real_activate_snapshot(root, collection_id, version)
+            raise SystemExit("in-process SystemExit right after activate_snapshot returned")
+            return result  # pragma: no cover - unreachable, kept for signature clarity
+
+        with monkeypatch.context() as patch:
+            patch.setattr(manager_module, "activate_snapshot", activate_then_crash)
+            with pytest.raises(SystemExit):
+                state.set_active("fixture", "2026-02", active=True)
+
+        active = archive / "active-fixture.zim"
+        # Durably on disk although the in-process call that triggered them never
+        # returned to its caller.
+        assert active_version(archive, "fixture") == "2026-02"
+        assert os.path.samefile(second, active)
+        assert os.path.samefile(first, prior_descriptor)
+        assert reload_calls == []
+
+        # "Restart": a recreated ManagerState in the same process, with no memory of
+        # the call above. Reconstructing from disk alone must already show the target
+        # active -- completed activation, not rollback.
+        restarted = ManagerState(state.config)
+        assert active_version(archive, "fixture") == "2026-02"
+        assert os.path.samefile(second, active)
+        assert reload_calls == []
+
+        # Now a distinct, deliberate rollback: the operator explicitly re-selects the
+        # prior version under its own lease -- exactly one reload, naming the prior
+        # version's catalog entry.
+        restarted.set_active("fixture", "2026-01", active=True)
+        assert active_version(archive, "fixture") == "2026-01"
+        assert os.path.samefile(active, prior_descriptor)
+        assert len(reload_calls) == 1
+    finally:
+        os.close(prior_descriptor)
+
+    assert settings.read_bytes() == settings_bytes
+    assert backup.read_bytes() == backup_bytes
 
 
 def test_activation_catalog_parser_rejects_oversized_input() -> None:

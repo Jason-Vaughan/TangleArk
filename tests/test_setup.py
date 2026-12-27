@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
@@ -11,6 +12,7 @@ import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -38,44 +40,239 @@ def test_preflight_rejects_non_linux(tmp_path: Path, monkeypatch) -> None:
         preflight(tmp_path, tmp_path / "archive")
 
 
-def test_preflight_validates_docker_architecture_and_space(tmp_path: Path, monkeypatch) -> None:
-    observed = []
-    monkeypatch.setattr(setup_impl.platform, "system", lambda: "Linux")
-    monkeypatch.setattr(setup_impl.platform, "machine", lambda: "x86_64")
-    monkeypatch.setattr(setup_impl.shutil, "which", lambda name: f"/usr/bin/{name}")
-    monkeypatch.setattr(
-        setup_impl.subprocess,
-        "run",
-        lambda argv, **kwargs: SimpleNamespace(stdout="zim-tools 3.8.0", stderr=""),
-    )
-    monkeypatch.setattr(
-        setup_impl.shutil,
-        "disk_usage",
-        lambda path: SimpleNamespace(free=10_000_000_000),
-    )
-    monkeypatch.setattr(setup_impl, "_run", lambda argv, cwd: observed.append((argv, cwd)))
+@pytest.mark.parametrize("machine", ["x86_64", "aarch64"])
+def test_preflight_missing_user_service_leaves_host_untouched(tmp_path, monkeypatch, machine):
+    """An installed systemctl does not guarantee a reachable user manager."""
+    monkeypatch.setattr(platform, "system", lambda: "Linux")
+    monkeypatch.setattr(platform, "machine", lambda: machine)
+    monkeypatch.setattr(shutil, "which", lambda name: f"/usr/bin/{name}")
 
-    plan = preflight(tmp_path, tmp_path / "archive")
+    def inspect(argv, **kwargs):
+        if argv[:2] == ["/usr/bin/systemctl", "--user"]:
+            raise subprocess.CalledProcessError(1, argv)
+        return SimpleNamespace(stdout="zim-tools 3.8.0", stderr="")
 
+    monkeypatch.setattr(subprocess, "run", inspect)
+    with pytest.raises(SetupError, match="systemctl"):
+        preflight(tmp_path, tmp_path / "new" / "archive", minimum_free_bytes=0)
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.fixture
+def linux_host(monkeypatch):
+    """Isolate command execution, disk capacity and TCP checks from the host."""
+    monkeypatch.setattr(platform, "system", lambda: "Linux")
+    monkeypatch.setattr(platform, "machine", lambda: "x86_64")
+    monkeypatch.setattr(shutil, "which", lambda name: f"/usr/bin/{name}")
+    run = MagicMock(return_value=SimpleNamespace(stdout="zim-tools 3.8.0", stderr=""))
+    usage = MagicMock(return_value=SimpleNamespace(free=10_000_000_000))
+    sock = MagicMock()
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(shutil, "disk_usage", usage)
+    monkeypatch.setattr(setup_impl.socket, "socket", sock)
+    return SimpleNamespace(run=run, usage=usage, probe=sock.return_value.__enter__.return_value)
+
+
+def test_preflight_validates_docker_architecture_and_space(tmp_path: Path, linux_host) -> None:
+    """Successful inspection leaves even nested destinations absent."""
+    plan = preflight(tmp_path, tmp_path / "new" / "archive")
     assert plan.architecture == "x86_64"
     assert plan.free_bytes == 10_000_000_000
     assert plan.zimcheck == "/usr/bin/zimcheck"
-    assert observed == [
-        (["/usr/bin/docker", "compose", "version"], tmp_path.resolve()),
-        (["/usr/bin/systemctl", "--user", "show-environment"], tmp_path.resolve()),
+    linux_host.usage.assert_called_once_with(tmp_path.resolve())
+    linux_host.probe.bind.assert_called_once_with(("127.0.0.1", 8080))
+    linux_host.probe.listen.assert_not_called()
+    assert [call.args[0] for call in linux_host.run.call_args_list] == [
+        ["/usr/bin/zimcheck", "--version"],
+        ["/usr/bin/systemctl", "--user", "show", "--property=Version"],
+        ["/usr/bin/uv", "--version"],
+        ["/usr/bin/docker", "compose", "version"],
     ]
-
-    observed.clear()
     privileged = preflight(
         tmp_path,
         tmp_path / "archive",
         compose_command="sudo -n /usr/bin/docker compose",
     )
     assert privileged.compose_command_explicit is True
-    assert observed[0] == (
+    linux_host.run.assert_any_call(
         ["/usr/bin/sudo", "-n", "/usr/bin/docker", "compose", "version"],
-        tmp_path.resolve(),
+        cwd=tmp_path.resolve(),
+        check=True,
+        timeout=10,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
     )
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("tool", ["uv", "systemctl", "docker", "zimcheck"])
+def test_preflight_missing_tool(tmp_path, linux_host, monkeypatch, tool):
+    """Missing prerequisites prevent directory creation."""
+    monkeypatch.setattr(shutil, "which", lambda name: None if name == tool else name)
+    with pytest.raises(SetupError, match=f"(?i){tool}"):
+        preflight(tmp_path, tmp_path / "archive")
+    assert not list(tmp_path.iterdir())
+
+
+def test_preflight_old_python(tmp_path, linux_host, monkeypatch):
+    """Reject an unsupported interpreter before running external tools."""
+    monkeypatch.setattr(sys, "version_info", (3, 10))
+    with pytest.raises(SetupError, match="Python"):
+        preflight(tmp_path, tmp_path / "archive")
+    linux_host.run.assert_not_called()
+
+
+def test_preflight_busy_listener(tmp_path, linux_host):
+    """An occupied IPv6 browser endpoint prevents setup."""
+    linux_host.probe.bind.side_effect = OSError("busy")
+    with pytest.raises(SetupError, match="listener"):
+        preflight(tmp_path, tmp_path / "archive", bind_address="::1", port=9000)
+    linux_host.probe.bind.assert_called_once_with(("::1", 9000))
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "owned",
+        "foreign",
+        "wrong-config",
+        "wrong-port",
+        "wrong-address",
+        "wrong-archive",
+        "wrong-caddy",
+        "stopped",
+        "duplicate",
+        "extra",
+        "missing",
+        "invalid",
+        "timeout",
+        "remote",
+        "denied",
+        "changed-env",
+        "duplicate-env",
+        "changed-compose",
+        "no-env",
+    ],
+)
+def test_preflight_occupied_rerun(tmp_path, linux_host, monkeypatch, case):
+    """Only the exact running installation may reuse a busy endpoint without writes."""
+    monkeypatch.delenv("DOCKER_HOST", raising=False)
+    monkeypatch.delenv("DOCKER_CONTEXT", raising=False)
+    root, deploy = _extracted_release_tree(tmp_path)
+    archive = root / "archive"
+    archive.mkdir()
+    (archive / "existing.zim").write_bytes(b"preserve")
+    env = deploy / ".env"
+    env.unlink()
+    fixture = root / "tests" / "fixtures" / "tangleark_fixture.zim"
+    fixture.parent.mkdir(parents=True)
+    fixture.write_bytes(b"demo")
+    monkeypatch.setattr(setup_impl, "_FIXTURE_SHA256", hashlib.sha256(b"demo").hexdigest())
+    configure(preflight(root, archive))
+    project = setup_impl._read_env(env)["TANGLEARK_COMPOSE_PROJECT"]
+    config = str(deploy / "compose.yaml")
+    binding = {"HostIp": "127.0.0.1", "HostPort": "8080"}
+    mount = {"Type": "bind", "Source": str(archive), "Destination": "/data", "RW": False}
+    caddyfile = {
+        "Type": "bind",
+        "Source": str(deploy / "Caddyfile"),
+        "Destination": "/etc/caddy/Caddyfile",
+        "RW": False,
+    }
+    caddy = ["running", project, config, "caddy", {"8080/tcp": [binding]}, [caddyfile]]
+    kiwix = ["running", project, config, "kiwix", {}, [mount]]
+    if case == "foreign":
+        caddy[1] = "foreign"
+    elif case == "wrong-config":
+        kiwix[2] = "/other/compose.yaml"
+    elif case == "wrong-port":
+        binding["HostPort"] = "8081"
+    elif case == "wrong-address":
+        binding["HostIp"] = "0.0.0.0"
+    elif case == "wrong-caddy":
+        caddyfile["Source"] = "/other/Caddyfile"
+    elif case == "wrong-archive":
+        mount["Source"] = "/elsewhere"
+    elif case == "stopped":
+        caddy[0] = "exited"
+    elif case == "duplicate":
+        kiwix = caddy
+    elif case == "changed-env":
+        env.write_text(env.read_text().replace("TANGLEARK_PORT=8080", "TANGLEARK_PORT=9000"))
+    elif case == "duplicate-env":
+        env.write_text("TANGLEARK_PORT=9000\n" + env.read_text())
+    elif case == "changed-compose":
+        Path(config).write_text("services: {}")
+    elif case == "no-env":
+        env.unlink()
+
+    def inspect(argv, **kwargs):
+        if argv[-1] in {"version", "--version", "--property=Version"}:
+            return SimpleNamespace(stdout="zim-tools 3.8.0", stderr="")
+        assert case != "denied"
+        assert argv[0] == "/usr/bin/docker" and kwargs["timeout"] == 10
+        if argv[1:3] == ["context", "inspect"]:
+            output = "tcp://remote" if case == "remote" else "unix:///var/run/docker.sock"
+        elif argv[3] == "ps":
+            assert argv[1:3] == ["--host", "unix:///var/run/docker.sock"]
+            assert argv[-1] == f"label=com.docker.compose.project={project}"
+            output = "\n".join(c * 64 for c in {"extra": "abc", "missing": "a"}.get(case, "ab"))
+        else:
+            assert argv[1:4] == ["--host", "unix:///var/run/docker.sock", "container"]
+            assert argv[4:6] == ["inspect", "--format"]
+            assert argv[-2:] == ["a" * 64, "b" * 64]
+            if case == "timeout":
+                raise subprocess.TimeoutExpired(argv, 10)
+            output = "?" if case == "invalid" else json.dumps(caddy) + "\n" + json.dumps(kiwix)
+        return SimpleNamespace(stdout=output)
+
+    def snapshot():
+        return {
+            p: (p.stat().st_mtime_ns, p.read_bytes() if p.is_file() else None)
+            for p in root.rglob("*")
+        }
+
+    before = snapshot()
+    linux_host.run.side_effect = inspect
+    code = errno.EACCES if case == "denied" else errno.EADDRINUSE
+    linux_host.probe.bind.side_effect = OSError(code, "bind failed")
+    if case == "owned":
+        assert preflight(root, archive).archive_root == archive
+    else:
+        with pytest.raises(SetupError):
+            preflight(root, archive)
+    assert snapshot() == before
+
+
+def test_preflight_storage_blockers(tmp_path, linux_host):
+    """Reject insufficient space and preserve obstructing staging files."""
+    linux_host.usage.return_value.free = 1
+    with pytest.raises(SetupError, match="insufficient"):
+        preflight(tmp_path, tmp_path / "archive")
+    assert not list(tmp_path.iterdir())
+    staging = tmp_path / "staging"
+    staging.write_bytes(b"keep")
+    with pytest.raises(SetupError, match="directory"):
+        preflight(tmp_path, tmp_path / "archive")
+    assert staging.read_bytes() == b"keep"
+    assert not (tmp_path / "archive").exists()
+
+
+@pytest.mark.parametrize("tool", ["uv", "docker"])
+def test_preflight_broken_tool(tmp_path, linux_host, tool):
+    """Bounded command probes fail closed on timeout."""
+
+    def inspect(argv, **kwargs):
+        if argv[0] == f"/usr/bin/{tool}":
+            raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+        return SimpleNamespace(stdout="zim-tools 3.8.0", stderr="")
+
+    linux_host.run.side_effect = inspect
+    with pytest.raises(SetupError, match=tool):
+        preflight(tmp_path, tmp_path / "archive")
+    assert not list(tmp_path.iterdir())
 
 
 def test_preflight_rejects_unpinned_zimcheck(tmp_path: Path, monkeypatch) -> None:
@@ -103,7 +300,6 @@ def test_configure_is_idempotent_without_generating_settings_credentials(
     fixture.write_bytes(b"fixture")
     monkeypatch.setattr(setup_impl, "_FIXTURE_SHA256", hashlib.sha256(b"fixture").hexdigest())
     archive = tmp_path / "archive"
-    archive.mkdir()
     plan = setup_impl.SetupPlan(
         project_root=tmp_path,
         archive_root=archive,

@@ -129,7 +129,10 @@ def test_settings_keeps_only_immediately_usable_software_update_controls() -> No
 def test_settings_credits_visual_works_with_a_safe_external_link() -> None:
     html = manager_module._MANAGER_HTML
 
-    assert "Brought to you by" in html
+    header = html.split("<nav ", 1)[1].split("</nav>", 1)[0]
+    assert html.count("Brought to you by") == 1
+    assert header.index('class="brand"') < header.index("Brought to you by")
+    assert 'href="https://visualworksllc.com/"' in header
     assert 'href="https://visualworksllc.com/"' in html
     assert 'target="_blank"' in html
     assert 'rel="noopener noreferrer"' in html

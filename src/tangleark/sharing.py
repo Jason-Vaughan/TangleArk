@@ -79,6 +79,18 @@ class SharingStatus:
     allowed: bool = field(default=True, init=False)
 
 
+STATUS_RESPONSE_CACHE_CONTROL: str = "private, no-store"
+"""Cache-Control value for the display-only reader status response."""
+
+
+@dataclass(frozen=True)
+class SharingStatusResponse:
+    """Pair the fixed reader status payload with its cache policy."""
+
+    status: SharingStatus = field(default=SharingStatus(), init=False)
+    cache_control: str = field(default=STATUS_RESPONSE_CACHE_CONTROL, init=False)
+
+
 def derive_sharing_mode(
     *,
     runtime_mode: Literal["online", "offline"],
@@ -633,3 +645,114 @@ class SharingSession:
         if decision.allowed is not True:
             return None
         return SharingStatus()
+
+    def _admit_gated_on_open_listener(
+        self,
+        *,
+        sharing_blocked: bool,
+        operation_interrupted: bool,
+        runtime_mode: Literal["online", "offline"],
+        setup_complete: bool,
+        local_ready: bool,
+        recovery_in_progress: bool,
+    ) -> bool:
+        """Shared gate for the transport-independent reader entry points.
+
+        Unlike :meth:`evaluate` alone, admission here also requires the
+        listener to currently be open -- a policy-allowed decision with no
+        open listener is still a denial, because there is, by construction,
+        no LAN-reachable endpoint for a reader to have reached. On any
+        denial (policy or listener), tears down the listener and every
+        active stream immediately, the same as :meth:`revoke` -- this gate
+        is used by content admission and the status response alike, so
+        neither one can deny this one caller while quietly leaving the
+        listener or other streams running for the next.
+        """
+        decision = self.evaluate(
+            sharing_blocked=sharing_blocked,
+            operation_interrupted=operation_interrupted,
+            runtime_mode=runtime_mode,
+            setup_complete=setup_complete,
+            local_ready=local_ready,
+            recovery_in_progress=recovery_in_progress,
+        )
+        admitted = decision.allowed is True and self._listener_open
+        if not admitted:
+            self._invalidate_pending_opens()
+            if self._active_streams or self._listener_open:
+                self._cancel_all_streams()
+        return admitted
+
+    def admit_reader_request(
+        self,
+        *,
+        sharing_blocked: bool,
+        operation_interrupted: bool,
+        runtime_mode: Literal["online", "offline"],
+        setup_complete: bool,
+        local_ready: bool,
+        recovery_in_progress: bool,
+    ) -> bool:
+        """Check permission for one content request, including keep-alive requests.
+
+        Require an open listener and fresh local signals. Denial closes the
+        listener and cancels active streams. Opening and cleanup callbacks
+        cannot admit new requests.
+        """
+        if self._cancellation_depth > 0:
+            raise RuntimeError(
+                "cannot admit a reader request while a cancellation sweep "
+                "(revoke or recheck_streams) is in progress on this session"
+            )
+        if self._opening_depth > 0:
+            raise RuntimeError(
+                "cannot admit a reader request while an open_listener call's "
+                "open callback is in progress on this session"
+            )
+        return self._admit_gated_on_open_listener(
+            sharing_blocked=sharing_blocked,
+            operation_interrupted=operation_interrupted,
+            runtime_mode=runtime_mode,
+            setup_complete=setup_complete,
+            local_ready=local_ready,
+            recovery_in_progress=recovery_in_progress,
+        )
+
+    def reader_status_response(
+        self,
+        *,
+        sharing_blocked: bool,
+        operation_interrupted: bool,
+        runtime_mode: Literal["online", "offline"],
+        setup_complete: bool,
+        local_ready: bool,
+        recovery_in_progress: bool,
+    ) -> SharingStatusResponse | None:
+        """Return display-only status and cache metadata when reading is allowed.
+
+        A denial tears down active resources and returns None. Check subsequent
+        content requests independently with admit_reader_request.
+        """
+        if self._cancellation_depth > 0:
+            raise RuntimeError(
+                "cannot read the reader status response while a cancellation "
+                "sweep (revoke or recheck_streams) is in progress on this "
+                "session"
+            )
+        if self._opening_depth > 0:
+            raise RuntimeError(
+                "cannot read the reader status response while an "
+                "open_listener call's open callback is in progress on this "
+                "session"
+            )
+        admitted = self._admit_gated_on_open_listener(
+            sharing_blocked=sharing_blocked,
+            operation_interrupted=operation_interrupted,
+            runtime_mode=runtime_mode,
+            setup_complete=setup_complete,
+            local_ready=local_ready,
+            recovery_in_progress=recovery_in_progress,
+        )
+        if not admitted:
+            return None
+        return SharingStatusResponse()

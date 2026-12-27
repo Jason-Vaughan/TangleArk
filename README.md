@@ -87,6 +87,13 @@ uv sync --locked
 uv run tangleark setup --archive-root "$HOME/.local/share/tangleark/archive" --execute
 ```
 
+In the development version, setup shows the planned destinations, free space, permissions
+and service changes before writing files. Type `yes` to proceed or press Enter to cancel.
+Use `--preview` to inspect the plan without applying it. Include `--execute` in the preview
+to see service changes. Without `--execute`, approval still writes configuration and can
+install the demo. For unattended setup, review the same arguments first, then replace
+`--preview` with `--yes`. Older releases may write configuration without a prompt.
+
 The command checks Linux architecture, Docker Compose, systemd, the listener, available storage,
 and the exact `zim-tools 3.8.0` validator; generates a mode-0600 `deploy/.env`; installs the tiny
 offline fixture on an empty host; pulls the digest-pinned images; waits for the stack to become

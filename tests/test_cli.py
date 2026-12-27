@@ -135,6 +135,7 @@ def test_setup_cli_forwards_dangerous_bind_opt_in(tmp_path: Path, monkeypatch, c
         observed.update(kwargs)
         return SimpleNamespace(architecture="x86_64", port=8080)
 
+    monkeypatch.setattr(cli_module, "preview_setup", lambda *_args, **_kwargs: "Preview")
     monkeypatch.setattr(cli_module, "preflight", fake_preflight)
     monkeypatch.setattr(cli_module, "configure", lambda *_args, **_kwargs: tmp_path / ".env")
     assert (
@@ -148,6 +149,7 @@ def test_setup_cli_forwards_dangerous_bind_opt_in(tmp_path: Path, monkeypatch, c
                 "--bind-address",
                 "0.0.0.0",
                 "--dangerous-bind-override",
+                "--yes",
             ]
         )
         == 0
@@ -156,3 +158,63 @@ def test_setup_cli_forwards_dangerous_bind_opt_in(tmp_path: Path, monkeypatch, c
     assert observed["dangerous_bind_override"] is True
     assert "settings: http://localhost:8080/settings/" in caplog.text
     assert "127.0.0.1:8081" not in caplog.text
+
+
+@pytest.mark.parametrize("execute", [False, True])
+@pytest.mark.parametrize(
+    ("flags", "answer", "code"),
+    [
+        (["--preview"], None, 0),
+        ([], None, 2),
+        ([], "", 1),
+        ([], "no", 1),
+        ([], EOFError, 1),
+        ([], KeyboardInterrupt, 1),
+        ([], " YES ", 0),
+        (["--yes"], None, 0),
+    ],
+)
+def test_setup_consent(monkeypatch, tmp_path, capsys, execute, flags, answer, code):
+    """Only affirmative approval permits writes after the selected mode is shown."""
+    plan = SimpleNamespace(architecture="x86_64", port=8080)
+    actions = []
+    monkeypatch.setattr(cli_module, "preflight", lambda *a, **kw: plan)
+    monkeypatch.setattr(cli_module.sys.stdin, "isatty", lambda: answer is not None)
+    monkeypatch.setattr(cli_module.sys.stdout, "isatty", lambda: answer is not None)
+
+    def preview(value, **kw):
+        assert value is plan
+        assert kw == {"execute": execute, "hostname": "localhost"}
+        actions.append("preview")
+        return "Plan ready"
+
+    def confirm(prompt):
+        assert answer is not None
+        assert "Plan ready" in capsys.readouterr().out
+        if isinstance(answer, type):
+            raise answer()
+        return answer
+
+    monkeypatch.setattr(cli_module, "preview_setup", preview)
+    monkeypatch.setattr("builtins.input", confirm)
+    monkeypatch.setattr(cli_module, "configure", lambda *a, **kw: actions.append("configure"))
+    monkeypatch.setattr(cli_module, "start", lambda value: actions.append("start"))
+    args = ["setup", "--archive-root", str(tmp_path), *flags]
+    if execute:
+        args.append("--execute")
+    assert main(args) == code
+    if answer is None:
+        assert "Plan ready" in capsys.readouterr().out
+    expected = ["preview"]
+    if code == 0 and "--preview" not in flags:
+        expected.append("configure")
+        if execute:
+            expected.append("start")
+    assert actions == expected
+
+
+@pytest.mark.parametrize("flags", [["--preview", "--yes"], ["--y"]])
+def test_setup_rejects_ambiguous_consent(tmp_path, flags):
+    """An abbreviated approval or a conflicting preview must never apply changes."""
+    with pytest.raises(SystemExit):
+        main(["setup", "--archive-root", str(tmp_path), *flags])

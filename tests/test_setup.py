@@ -289,6 +289,121 @@ def test_preflight_rejects_unpinned_zimcheck(tmp_path: Path, monkeypatch) -> Non
         preflight(tmp_path, tmp_path / "archive")
 
 
+@pytest.mark.parametrize("execute", [False, True])
+def test_setup_preview_before_configuration(tmp_path, linux_host, monkeypatch, execute):
+    root = tmp_path.resolve()
+    config = root / "config"
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(config))
+    deploy = root / "deploy"
+    deploy.mkdir()
+    env = deploy / ".env"
+    env.write_text("PRIVATE=existing-secret\n", encoding="utf-8")
+    env.chmod(0o600)
+    plan = preflight(
+        root,
+        root / "data" / "archive",
+        minimum_free_bytes=1234567,
+        bind_address="192.0.2.1",
+        port=8123,
+        compose_command="sudo -n /usr/bin/docker --context private-context compose",
+    )
+    linux_host.run.reset_mock()
+    linux_host.usage.reset_mock()
+    linux_host.probe.reset_mock()
+    monkeypatch.setattr(setup_impl, "_read_env", MagicMock(side_effect=AssertionError))
+    monkeypatch.setattr(setup_impl, "atomic_write", MagicMock(side_effect=AssertionError))
+    monkeypatch.setattr(setup_impl.secrets, "token_hex", MagicMock(side_effect=AssertionError))
+    before = env.stat()
+    text = setup_impl.preview_setup(plan, execute=execute, hostname="ark.example.test")
+
+    assert "ark.example.test" in text and "192.0.2.1" in text and "8123" in text
+    assert "share one filesystem" in text
+    assert text.count("1234567 bytes") == text.count("10000000000 bytes") == 1
+    assert "sizes are unknown" in text
+    for path in (plan.archive_root, plan.staging_root, plan.status_root, env):
+        assert str(path) in text
+    assert "umask" in text and "0600" in text
+    assert "tangleark_fixture.zim" in text and "0644" in text and "only if no *.zim" in text
+    assert "existing-secret" not in text and "private-context" not in text
+    if execute:
+        assert "configure and start" in text
+        assert "beyond this host" in text and "through sudo" in text
+        assert "pull pinned images" in text and "Kiwix and Caddy" in text
+        assert str(deploy / "trust" / "release-signing-key.asc") in text
+        assert str(config / "tangleark-managed") in text
+        assert str(config / "systemd" / "user") in text
+        assert "0700" in text and "Enable and start" in text
+        for name in setup_impl._MANAGED_USER_UNIT_NAMES:
+            assert name in text
+    else:
+        assert "configure only" in text and "No image pulls" in text
+        assert "sudo" not in text and "pull pinned images" not in text
+        assert "release-signing-key" not in text and str(config) not in text
+        assert all(name not in text for name in setup_impl._MANAGED_USER_UNIT_NAMES)
+
+    linux_host.run.assert_not_called()
+    linux_host.usage.assert_not_called()
+    linux_host.probe.bind.assert_not_called()
+    assert set(root.rglob("*")) == {deploy, env}
+    assert env.stat() == before
+    assert env.read_text(encoding="utf-8") == "PRIVATE=existing-secret\n"
+
+
+def test_preview_independent_reload_permissions(tmp_path, linux_host, monkeypatch):
+    root = tmp_path.resolve()
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(root / "config"))
+    plan = preflight(root, root / "archive")
+    assert plan.compose_command == ("/usr/bin/docker", "compose")
+    env = root / "deploy" / ".env"
+    env.parent.mkdir()
+    contents = (
+        'TANGLEARK_MANAGER_RELOAD_COMMAND="sudo -n /usr/bin/docker compose restart '
+        '--no-deps kiwix"\nPRIVATE=hidden-value\n'
+    )
+    env.write_text(contents, encoding="utf-8")
+    before = env.stat()
+    with monkeypatch.context() as guard:
+        for target in ("builtins.open", "io.open", "os.open"):
+            guard.setattr(target, MagicMock(side_effect=AssertionError))
+        guard.setattr(setup_impl, "_read_env", MagicMock(side_effect=AssertionError))
+        guard.setattr(setup_impl, "atomic_write", MagicMock(side_effect=AssertionError))
+        configure_only = setup_impl.preview_setup(plan)
+        execute = setup_impl.preview_setup(plan, execute=True)
+
+    assert "Compose will run through sudo" not in execute
+    assert "If the existing manager reload command uses sudo" in execute
+    for detail in (
+        "/run/sudo",
+        "NoNewPrivileges=false",
+        "RestrictSUIDSGID=false",
+        "CAP_DAC_OVERRIDE",
+        "CAP_SETGID",
+        "CAP_SETUID",
+    ):
+        assert detail in execute and detail not in configure_only
+    assert "manager reload command" not in configure_only
+    for text in (configure_only, execute):
+        assert "hidden-value" not in text and "/usr/bin/docker" not in text
+        assert "--no-deps" not in text and "TANGLEARK_MANAGER_RELOAD_COMMAND" not in text
+    assert set(root.rglob("*")) == {env.parent, env}
+    assert env.stat() == before
+    assert env.read_text(encoding="utf-8") == contents
+
+
+def test_preview_uses_plan_snapshot_and_escapes_paths(tmp_path, linux_host, monkeypatch):
+    monkeypatch.setenv("XDG_CONFIG_HOME", "invalid-relative-path")
+    plan = preflight(tmp_path, tmp_path / "new\nline" / "archive", minimum_free_bytes=0)
+    text = setup_impl.preview_setup(plan)
+    assert "required: 0 bytes" in text
+    assert r"new\nline" in text
+    assert "new\nline" not in text
+    with pytest.raises(SetupError, match="XDG_CONFIG_HOME"):
+        setup_impl.preview_setup(plan, execute=True)
+    with pytest.raises(SetupError, match="hostname"):
+        setup_impl.preview_setup(plan, hostname="bad\nhost")
+    assert not list(tmp_path.iterdir())
+
+
 def test_configure_is_idempotent_without_generating_settings_credentials(
     tmp_path: Path, monkeypatch
 ) -> None:

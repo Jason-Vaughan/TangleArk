@@ -243,7 +243,12 @@ def test_setup_cancel_preserves_disk_state(tmp_path, monkeypatch, capsys, existi
     monkeypatch.setattr(cli_module.sys.stdout, "isatty", lambda: True)
     monkeypatch.setattr(cli_module, "start", lambda plan: pytest.fail("unexpected startup"))
 
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    prompted = False
+
     def cancel(prompt):
+        nonlocal prompted
+        prompted = True
         assert "Setup preview - configure and start" in capsys.readouterr().out
         raise KeyboardInterrupt
 
@@ -260,6 +265,7 @@ def test_setup_cancel_preserves_disk_state(tmp_path, monkeypatch, capsys, existi
     monkeypatch.setattr("builtins.input", cancel)
     before = snapshot()
     assert main(["setup", "--archive-root", str(archive), "--execute"]) == 1
+    assert prompted
     assert snapshot() == before
 
 

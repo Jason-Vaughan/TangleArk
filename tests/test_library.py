@@ -155,6 +155,36 @@ def test_catalog_matches_normalized_manifest_identity_and_compares_versions_stru
     assert newer["update_available"] is False
 
 
+def test_catalog_listing_reflects_activation_then_explicit_rollback_from_disk_alone(
+    tmp_path: Path,
+) -> None:
+    """Read the active version from disk after activation and explicit rollback.
+
+    Manager tests simulate interruptions by recreating state in the same process.
+    """
+    _snapshot(tmp_path, "wikipedia-en-all-maxi", "2026-01")
+    _snapshot(tmp_path, "wikipedia-en-all-maxi", "2026-02")
+    activate_snapshot(tmp_path, "wikipedia-en-all-maxi", "2026-01")
+
+    def listing() -> dict[str, bool]:
+        entry = next(
+            item
+            for item in catalog(ROOT / "collections.yaml", tmp_path)
+            if item["id"] == "wikipedia_en_all_maxi"
+        )
+        return {row["version"]: row["active"] for row in entry["installed"]}
+
+    assert listing() == {"2026-01": True, "2026-02": False}
+
+    activate_snapshot(tmp_path, "wikipedia-en-all-maxi", "2026-02")
+    assert listing() == {"2026-01": False, "2026-02": True}
+
+    # Explicit rollback: a distinct, deliberate re-selection of the prior version,
+    # not anything activate_snapshot or catalog() does automatically.
+    activate_snapshot(tmp_path, "wikipedia-en-all-maxi", "2026-01")
+    assert listing() == {"2026-01": True, "2026-02": False}
+
+
 def test_remove_moves_snapshot_to_recoverable_trash(tmp_path: Path) -> None:
     archive = _snapshot(tmp_path)
     destination = move_to_trash(tmp_path, "fixture", "2026-01")

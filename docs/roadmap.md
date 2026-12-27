@@ -156,6 +156,11 @@ The release sequence starts with first use and recovery (v0.3), then catalog and
 (v0.4), offline readiness (v0.5), optional local answers (v0.6) and launch verification
 (v1.0). The original engineering waves below span multiple releases.
 
+The v0.3 work in progress checks saved download origins and the installed demo before
+reuse. Recovery tests check active versions after simulated interruptions and rollback. The reader
+policy now models opt-in and revocation in memory. Enabling LAN reading still requires
+a separate read-only listener, local-only management and verification on a second device.
+
 | Wave | Delivers | Exit test |
 |---|---|---|
 | **W0** (this doc) | Assessment, architecture, storage, tech, roadmap | Operator approval |

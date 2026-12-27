@@ -1,29 +1,17 @@
-"""Local, pure sharing policy.
+"""Decide whether a read-only LAN request can proceed.
 
-Decides whether a LAN-visible read-only request may proceed. This module
-owns no socket, server, or credential and performs no I/O: it is evaluated
-fresh on every call from signals the caller (PM-owned wiring) injects, so a
-revoked opt-in, a blocked signal, or a mode change takes effect on the very
-next call rather than needing any cache to be invalidated.
-
-Default is deny. A request is allowed only when the operator has opted in,
-nothing has blocked sharing, no operation is mid-interruption, and the
-injected mode is explicitly ``connected``. A missing, unknown, offline,
-recovery, or ARK mode all deny -- ARK is this product's offline mode by
-another name (README, "offline (ARK mode)"), so it is never safe to share
-in, the same as ``offline`` and ``recovery``.
-
-Every signal is validated before it is trusted: ``opted_in`` must be the
-boolean ``True`` itself, not merely truthy; ``sharing_blocked`` and
-``operation_interrupted`` must be actual booleans; ``mode`` must be a
-string or :class:`SharingMode`. Anything missing, malformed, or of an
-unrecognized type fails closed rather than falling through to a default.
+The caller supplies fresh local signals and owns all transport and timing.
+Each session starts opted out. Check every request independently, including
+requests on an existing connection. A status response conveys no authority.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import math
+from collections.abc import Callable, Hashable
+from dataclasses import dataclass, field
 from enum import StrEnum
+from typing import Literal
 
 
 class SharingMode(StrEnum):
@@ -65,6 +53,132 @@ class SharingDecision:
 
     allowed: bool
     reason: SharingDenialReason | None = None
+
+
+@dataclass(frozen=True)
+class SharingStatus:
+    """Display-only reader capability signal.
+
+    Exists only while sharing is currently allowed -- there is no instance
+    carrying a denial reason or any other value; a denial is represented by
+    ``None`` itself, never an instance with ``allowed=False``, mirroring
+    the fixed response schema. Not a credential: nothing here is presented
+    back to gain access, so there is nothing to leak or replay, and a
+    content request still goes through its own fresh policy check
+    regardless of what this signal last said.
+
+    Both fields are ``init=False`` constants: there is deliberately no
+    constructor argument for either, so ``SharingStatus(version=2,
+    allowed=False)`` is rejected at the signature level rather than merely
+    "the wrong values" -- the fixed shape is the only shape this class can
+    ever hold. The only place that ever builds one is
+    :meth:`SharingSession.status`, and only by calling ``SharingStatus()``.
+    """
+
+    version: int = field(default=1, init=False)
+    allowed: bool = field(default=True, init=False)
+
+
+def derive_sharing_mode(
+    *,
+    runtime_mode: Literal["online", "offline"],
+    setup_complete: bool,
+    local_ready: bool,
+    recovery_in_progress: bool,
+) -> str | None:
+    """Pure derivation of evaluate_sharing_policy's `mode` argument from
+    already-resolved local signals. No WAN probe and no dependency on live
+    internet reachability -- every input here must already be a trusted
+    local fact when this is called. Recovery overrides online. Returns
+    None (not an omitted keyword) when the state cannot be positively
+    classified -- including a malformed or unrecognized signal -- so the
+    caller still passes mode=None explicitly rather than falling through
+    to a guessed "connected"."""
+    if not isinstance(recovery_in_progress, bool):
+        return None
+    if recovery_in_progress:
+        return "recovery"
+    if not isinstance(setup_complete, bool) or not isinstance(local_ready, bool):
+        return None
+    if setup_complete is not True or local_ready is not True:
+        return None
+    if type(runtime_mode) is not str:
+        # Exact built-in str only -- a str subclass or str-alike (e.g.
+        # collections.UserString) could satisfy == "online" without being
+        # the trusted local value this helper is contracted to receive.
+        return None
+    if runtime_mode == "offline":
+        return SharingMode.ARK
+    if runtime_mode == "online":
+        return SharingMode.CONNECTED
+    return None
+
+
+STREAM_RECHECK_BOUND_SECONDS: float = 1.0
+"""Target interval for caller-driven checks, in seconds."""
+
+
+def stream_recheck_is_due(elapsed_seconds: float) -> bool:
+    """Pure helper: has at least :data:`STREAM_RECHECK_BOUND_SECONDS`
+    elapsed since the wiring layer's last :meth:`SharingSession.
+    recheck_streams` call?
+
+    Takes the elapsed time as an explicit argument rather than reading any
+    clock itself, so the 1-second bound is covered
+    by a deterministic, clock-free test -- never a real sleep -- and the
+    wiring layer remains the sole owner of actual timing.
+
+    Rejects ``NaN`` and either infinity, not just a negative value: a
+    comparison against ``NaN`` is always ``False`` in Python, so without
+    this check ``stream_recheck_is_due(float("nan"))`` would silently
+    return "not due" -- indistinguishable from a legitimate, small elapsed
+    time -- instead of surfacing the caller's malformed timing value.
+    """
+    if isinstance(elapsed_seconds, bool) or not isinstance(elapsed_seconds, (int, float)):
+        raise TypeError("elapsed_seconds must be an int or float, not bool")
+    if not math.isfinite(elapsed_seconds):
+        raise ValueError("elapsed_seconds must be finite, not NaN or infinite")
+    if elapsed_seconds < 0:
+        raise ValueError("elapsed_seconds must not be negative")
+    return elapsed_seconds >= STREAM_RECHECK_BOUND_SECONDS
+
+
+_MAX_EXACT_FLOAT_INT = 1 << 53
+"""2**53: the boundary up to which *every* consecutive integer is exactly
+representable as an IEEE-754 double. Beyond it, not every integer survives
+conversion to float (though some larger ones, such as exact powers of two,
+still do) -- see :func:`_checked_elapsed`, which treats this boundary as a
+conservative cutoff for a type-mismatched pair, not a precise one."""
+
+
+def _checked_elapsed(now: int | float, last: int | float) -> int | float:
+    """Subtract finite clock readings with ordinary float rounding.
+
+    Accept only built-in integers and floats. Integer subtraction stays exact.
+    For mixed types, conservatively reject integer magnitudes above 2**53,
+    where conversion can round distinct values to the same float. Reject
+    nonfinite float inputs and overflow to infinity.
+    """
+    for value, name in ((now, "now"), (last, "last")):
+        if type(value) is not int and type(value) is not float:
+            raise TypeError(f"{name} must be exactly int or float")
+        if type(value) is float and not math.isfinite(value):
+            raise ValueError(f"{name} must be finite, not NaN or infinite")
+
+    if type(now) is not type(last):
+        unsafe_operand = now if type(now) is int else last
+        if abs(unsafe_operand) > _MAX_EXACT_FLOAT_INT:
+            raise ValueError(
+                "elapsed time cannot be computed exactly: mixing an int and a "
+                "float reading where the int's magnitude exceeds 2**53 risks "
+                "silently losing precision in the implicit float conversion "
+                "Python's subtraction would otherwise perform"
+            )
+
+    result = now - last
+    if type(result) is float and not math.isfinite(result):
+        raise ValueError("elapsed time overflowed to a non-finite value")
+    return result
 
 
 def evaluate_sharing_policy(
@@ -130,3 +244,392 @@ def evaluate_sharing_policy(
         return SharingDecision(False, SharingDenialReason.MODE_UNKNOWN)
 
     return SharingDecision(True, None)
+
+
+class SharingSession:
+    """Track consent, stream callbacks, listener state and poll times in memory.
+
+    New sessions start opted out. Only explicit opt-in grants consent.
+    Each request still requires a fresh decision using current local signals.
+    The caller owns transport resources and supplies callbacks for cleanup.
+    """
+
+    def __init__(self) -> None:
+        """Start opted out, with no active streams and the listener closed.
+        No parameter here can restore a prior grant, a prior stream, or a
+        prior open listener -- a freshly constructed session (restart,
+        upgrade, rollback alike) always begins from this same closed
+        state."""
+        self._opted_in = False
+        self._active_streams: dict[Hashable, Callable[[], None]] = {}
+        self._cancellation_depth = 0
+        self._last_recheck_at: float | None = None
+        self._last_polled_at: float | None = None
+        self._listener_open = False
+        self._listener_close: Callable[[], None] | None = None
+        self._opening_depth = 0
+        self._open_generation = 0
+
+    @property
+    def opted_in(self) -> bool:
+        """The current opt-in state, set only by :meth:`opt_in`/:meth:`revoke`."""
+        return self._opted_in
+
+    @property
+    def active_stream_ids(self) -> frozenset[Hashable]:
+        """A snapshot of currently-registered stream ids. Always a fresh,
+        independent ``frozenset`` -- mutating or holding onto the result can
+        never affect this session's actual registry."""
+        return frozenset(self._active_streams)
+
+    @property
+    def listener_open(self) -> bool:
+        """Whether this session currently believes the LAN-reader listener
+        is open, set only by a successful :meth:`open_listener` call and
+        cleared only by the same teardown sweep that cancels streams
+        (:meth:`revoke`, or a :meth:`recheck_streams`/
+        :meth:`recheck_streams_if_due` call that finds sharing no longer
+        allowed)."""
+        return self._listener_open
+
+    def opt_in(self) -> None:
+        """Record explicit operator consent for this session without opening a listener.
+
+        Reject calls during opening and teardown so callbacks cannot undo revocation.
+        """
+        if self._cancellation_depth > 0:
+            raise RuntimeError(
+                "cannot opt in while a cancellation sweep (revoke or recheck_streams) "
+                "is in progress on this session"
+            )
+        if self._opening_depth > 0:
+            raise RuntimeError(
+                "cannot opt in while an open_listener call's open callback "
+                "is in progress on this session"
+            )
+        self._opted_in = True
+
+    def revoke(self) -> None:
+        """Withdraw consent immediately and tear down the listener and all streams."""
+        self._opted_in = False
+        self._cancel_all_streams()
+
+    def _invalidate_pending_opens(self) -> None:
+        """Invalidate any pending open, even when no resources are registered."""
+        self._open_generation += 1
+
+    def _cancel_all_streams(self) -> None:
+        """Detach all streams and the listener before running their cleanup callbacks.
+
+        Prevent new admissions until the last callback finishes. Attempt every
+        callback, then report failures together, including cancellation exceptions.
+        """
+        self._invalidate_pending_opens()
+        self._cancellation_depth += 1
+        try:
+            streams = list(self._active_streams.items())
+            self._active_streams.clear()
+            listener_was_open = self._listener_open
+            listener_close = self._listener_close
+            self._listener_open = False
+            self._listener_close = None
+
+            errors: list[BaseException] = []
+            for _stream_id, cancel in streams:
+                try:
+                    cancel()
+                except BaseException as error:  # collected, not swallowed -- see below
+                    errors.append(error)
+            if listener_was_open:
+                assert listener_close is not None
+                try:
+                    listener_close()
+                except BaseException as error:  # collected, not swallowed -- see above
+                    errors.append(error)
+            if errors:
+                raise BaseExceptionGroup(
+                    "one or more stream cancel or listener close callbacks failed", errors
+                )
+        finally:
+            self._cancellation_depth -= 1
+
+    def evaluate(
+        self,
+        *,
+        sharing_blocked: bool,
+        operation_interrupted: bool,
+        runtime_mode: Literal["online", "offline"],
+        setup_complete: bool,
+        local_ready: bool,
+        recovery_in_progress: bool,
+    ) -> SharingDecision:
+        """Decide whether a request may proceed right now.
+
+        Derives ``mode`` fresh from the four local runtime signals via
+        :func:`derive_sharing_mode`, then checks it and every other signal,
+        plus this session's current :attr:`opted_in`, via
+        :func:`evaluate_sharing_policy`. Every argument must reflect the
+        caller's current, live reading of that signal -- this method holds
+        no cache of its own and re-runs both steps in full on every call.
+        """
+        mode = derive_sharing_mode(
+            runtime_mode=runtime_mode,
+            setup_complete=setup_complete,
+            local_ready=local_ready,
+            recovery_in_progress=recovery_in_progress,
+        )
+        return evaluate_sharing_policy(
+            opted_in=self._opted_in,
+            sharing_blocked=sharing_blocked,
+            mode=mode,
+            operation_interrupted=operation_interrupted,
+        )
+
+    def register_stream(
+        self,
+        stream_id: Hashable,
+        *,
+        cancel: Callable[[], None],
+        sharing_blocked: bool,
+        operation_interrupted: bool,
+        runtime_mode: Literal["online", "offline"],
+        setup_complete: bool,
+        local_ready: bool,
+        recovery_in_progress: bool,
+    ) -> bool:
+        """Register a unique stream and its cancellation callback if policy allows.
+
+        Return False on denial. Reject duplicate IDs and non-callable callbacks.
+        An open or teardown callback cannot admit streams, even after a nested
+        revocation has finished. Unregister the stream on normal completion.
+        """
+        if self._cancellation_depth > 0:
+            raise RuntimeError(
+                "cannot register a stream while a cancellation sweep "
+                "(revoke or recheck_streams) is in progress on this session"
+            )
+        if self._opening_depth > 0:
+            raise RuntimeError(
+                "cannot register a stream while an open_listener call's "
+                "open callback is in progress on this session"
+            )
+        if not callable(cancel):
+            raise TypeError("cancel must be callable")
+        if stream_id in self._active_streams:
+            raise ValueError(f"stream {stream_id!r} is already registered")
+        decision = self.evaluate(
+            sharing_blocked=sharing_blocked,
+            operation_interrupted=operation_interrupted,
+            runtime_mode=runtime_mode,
+            setup_complete=setup_complete,
+            local_ready=local_ready,
+            recovery_in_progress=recovery_in_progress,
+        )
+        if decision.allowed is not True:
+            return False
+        self._active_streams[stream_id] = cancel
+        return True
+
+    def open_listener(
+        self,
+        *,
+        open: Callable[[], None],
+        close: Callable[[], None],
+        sharing_blocked: bool,
+        operation_interrupted: bool,
+        runtime_mode: Literal["online", "offline"],
+        setup_complete: bool,
+        local_ready: bool,
+        recovery_in_progress: bool,
+    ) -> bool:
+        """Open the reader listener only after a fresh policy check.
+
+        Return False on denial. A successful open transfers cleanup to the session.
+        If open raises, the caller must clean up any partially acquired resources.
+        If a revoke, denial or timing error invalidates a pending open, close the
+        new listener once and return False. Cleanup errors propagate to the caller.
+
+        Reject duplicate opens and block new admissions during open and cleanup.
+        The caller must still check each request independently.
+        """
+        if self._cancellation_depth > 0:
+            raise RuntimeError(
+                "cannot open the listener while a cancellation sweep "
+                "(revoke or recheck_streams) is in progress on this session"
+            )
+        if self._opening_depth > 0:
+            raise RuntimeError(
+                "cannot open the listener while another open_listener call "
+                "is already in progress on this session"
+            )
+        if not callable(open) or not callable(close):
+            raise TypeError("open and close must both be callable")
+        if self._listener_open:
+            raise ValueError("the listener is already open on this session")
+        decision = self.evaluate(
+            sharing_blocked=sharing_blocked,
+            operation_interrupted=operation_interrupted,
+            runtime_mode=runtime_mode,
+            setup_complete=setup_complete,
+            local_ready=local_ready,
+            recovery_in_progress=recovery_in_progress,
+        )
+        if decision.allowed is not True:
+            return False
+
+        generation_before = self._open_generation
+        self._opening_depth += 1
+        try:
+            open()
+        finally:
+            self._opening_depth -= 1
+
+        if self._open_generation != generation_before:
+            self._cancellation_depth += 1
+            try:
+                close()
+            finally:
+                self._cancellation_depth -= 1
+            return False
+
+        self._listener_open = True
+        self._listener_close = close
+        return True
+
+    def recheck_streams(
+        self,
+        *,
+        sharing_blocked: bool,
+        operation_interrupted: bool,
+        runtime_mode: Literal["online", "offline"],
+        setup_complete: bool,
+        local_ready: bool,
+        recovery_in_progress: bool,
+    ) -> bool:
+        """Reevaluate current signals and close the listener and streams on denial.
+
+        Return True if resources were torn down. A denial also invalidates a
+        pending open, even if there were no resources to close.
+        """
+        decision = self.evaluate(
+            sharing_blocked=sharing_blocked,
+            operation_interrupted=operation_interrupted,
+            runtime_mode=runtime_mode,
+            setup_complete=setup_complete,
+            local_ready=local_ready,
+            recovery_in_progress=recovery_in_progress,
+        )
+        if decision.allowed is True:
+            return False
+        self._invalidate_pending_opens()
+        if not self._active_streams and not self._listener_open:
+            return False
+        self._cancel_all_streams()
+        return True
+
+    def recheck_streams_if_due(
+        self,
+        *,
+        now: float,
+        sharing_blocked: bool,
+        operation_interrupted: bool,
+        runtime_mode: Literal["online", "offline"],
+        setup_complete: bool,
+        local_ready: bool,
+        recovery_in_progress: bool,
+    ) -> bool:
+        """Recheck immediately on the first poll and when the interval has elapsed.
+
+        Supply fresh signals and a finite monotonic time in seconds. Call revoke
+        if signal acquisition fails before this method can run. The caller owns
+        the polling schedule and must check each request separately.
+
+        Track the last poll to detect backward time. Only an actual scheduled
+        recheck resets the interval. Invalid timing invalidates pending opens,
+        tears down active resources and raises. If cleanup also fails, its error
+        group retains the timing error as __context__.
+
+        Return True only when a due recheck tore down active resources.
+        """
+        try:
+            if type(now) is not int and type(now) is not float:
+                raise TypeError(
+                    "now must be exactly int or float -- bool, any int/float "
+                    "subclass, and any other type are rejected too, since a "
+                    "subclass can override arithmetic this method relies on"
+                )
+            if not math.isfinite(now):
+                raise ValueError("now must be finite, not NaN or infinite")
+            if self._last_polled_at is not None and now < self._last_polled_at:
+                raise ValueError(
+                    "now must not precede a previously observed poll on this "
+                    "session -- the clock appears to have gone backward"
+                )
+            if self._last_recheck_at is None:
+                due = True
+            else:
+                elapsed = _checked_elapsed(now, self._last_recheck_at)
+                due = stream_recheck_is_due(elapsed)
+        except Exception:
+            self._invalidate_pending_opens()
+            if self._active_streams or self._listener_open:
+                self._cancel_all_streams()
+            raise
+
+        self._last_polled_at = now
+        if not due:
+            return False
+
+        self._last_recheck_at = now
+        return self.recheck_streams(
+            sharing_blocked=sharing_blocked,
+            operation_interrupted=operation_interrupted,
+            runtime_mode=runtime_mode,
+            setup_complete=setup_complete,
+            local_ready=local_ready,
+            recovery_in_progress=recovery_in_progress,
+        )
+
+    def unregister_stream(self, stream_id: Hashable) -> None:
+        """Forget a completed stream without canceling it. Ignore absent IDs."""
+        self._active_streams.pop(stream_id, None)
+
+    def status(
+        self,
+        *,
+        sharing_blocked: bool,
+        operation_interrupted: bool,
+        runtime_mode: Literal["online", "offline"],
+        setup_complete: bool,
+        local_ready: bool,
+        recovery_in_progress: bool,
+    ) -> SharingStatus | None:
+        """The display-only reader capability signal for this session's
+        current state, re-evaluated fresh every call via :meth:`evaluate` --
+        nothing here is cached, so a caller that calls this again after a
+        revocation, a block signal, an interruption, or a loss of local
+        readiness gets ``None`` on the very next call, never a stale signal
+        left over from an earlier, more permissive call. Carries no
+        credential and no denial reason: a non-``None`` result never
+        contains anything a reader could replay to skip the real
+        per-request :meth:`evaluate` check a content request still needs.
+
+        Deliberately takes no ``decision`` argument of its own and calls no
+        helper that would -- the fixed result is derived here, from this
+        call's own fresh :meth:`evaluate`, and nowhere else. A function
+        taking an externally supplied :class:`SharingDecision` would let a
+        caller feed back an old, cached decision and get a stale
+        ``allowed=True`` after this session had already revoked; there is
+        no such function in this module for that reason.
+        """
+        decision = self.evaluate(
+            sharing_blocked=sharing_blocked,
+            operation_interrupted=operation_interrupted,
+            runtime_mode=runtime_mode,
+            setup_complete=setup_complete,
+            local_ready=local_ready,
+            recovery_in_progress=recovery_in_progress,
+        )
+        if decision.allowed is not True:
+            return None
+        return SharingStatus()

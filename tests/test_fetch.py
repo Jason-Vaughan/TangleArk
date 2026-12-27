@@ -236,6 +236,135 @@ def test_resume_rejects_unreviewed_effective_redirect_before_request(tmp_path: P
         download_with_resume(source_url, destination, expected_size=100)
 
 
+@pytest.mark.parametrize(
+    ("effective_url", "reason"),
+    [
+        ("https://unreviewed.example/fixture.zim", "origin_not_reviewed"),
+        ("http://download.kiwix.org/fixture.zim", "invalid_destination"),
+        ("https://127.0.0.1/fixture.zim", "invalid_destination"),
+        ("https://192.0.2.1/fixture.zim", "invalid_destination"),
+        ("https://169.254.1.1/fixture.zim", "invalid_destination"),
+        ("https://240.0.0.1/fixture.zim", "invalid_destination"),
+        (None, "invalid_destination"),
+        ("https://ftp.nluug.nl/pub/kiwix/fixture.zim", None),
+    ],
+)
+def test_completed_partial_rechecks_saved_origin_offline(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    effective_url: str | None,
+    reason: str | None,
+) -> None:
+    """Only a reviewed URL can supply provenance for already downloaded bytes."""
+    source_url = "https://download.kiwix.org/zim/zimit/fixture.zim"
+    destination = tmp_path / "fixture.zim.part"
+    destination.write_bytes(b"zim")
+    metadata = {
+        "source_url": source_url,
+        "requested_url": source_url,
+        "effective_url": effective_url,
+        "expected_size": 3,
+        "etag": '"fixture-v1"',
+        "last_modified": None,
+    }
+    sidecar = destination.with_suffix(".part.json")
+    sidecar.write_text(json.dumps(metadata))
+    monkeypatch.setattr(
+        fetch_module, "_open_archive_request", lambda *a, **kw: pytest.fail("unexpected request")
+    )
+
+    if reason is None:
+        assert download_with_resume(source_url, destination, expected_size=3) == effective_url
+    else:
+        with pytest.raises(fetch_module.AcquisitionPolicyError) as caught:
+            download_with_resume(source_url, destination, expected_size=3)
+        assert caught.value.reason == reason
+    assert destination.read_bytes() == b"zim"
+    assert sidecar.exists() is (reason is None)
+
+
+def test_completed_partial_explicit_retry_verifies_fresh_bytes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from io import BytesIO
+    from urllib.response import addinfourl
+
+    base = "https://download.kiwix.org"
+    source = f"{base}/fixture.zim"
+    checksum = f"{source}.sha256"
+    filename = "fixture_2026-01.zim"
+    staging = tmp_path / "staging"
+    staging.mkdir()
+    part = staging / f"{filename}.part"
+    part.write_bytes(b"old")
+    sidecar = staging / f"{filename}.part.json"
+    sidecar.write_text(
+        json.dumps(
+            {
+                "source_url": source,
+                "requested_url": source,
+                "effective_url": "https://unreviewed.example/fixture.zim",
+                "expected_size": 3,
+                "etag": '"old"',
+                "last_modified": None,
+            }
+        )
+    )
+    archive = tmp_path / "archive"
+    existing = archive / "fixture" / "2025-12" / "previous.zim"
+    existing.parent.mkdir(parents=True)
+    existing.write_bytes(b"keep")
+    payload = b"new"
+    digest = hashlib.sha256(payload).hexdigest()
+    requests = []
+
+    def respond(request, **kwargs):
+        requests.append(request.full_url)
+        if request.full_url == checksum:
+            data = f"{digest}  {filename}".encode()
+        else:
+            assert request.full_url == source
+            assert not request.has_header("Range")
+            assert not part.exists() and not sidecar.exists()
+            data = payload
+        return addinfourl(BytesIO(data), {"Content-Length": str(len(data))}, request.full_url, 200)
+
+    def stop_before_promotion() -> None:
+        raise AcquisitionCancelled("verified retry")
+
+    monkeypatch.setattr(fetch_module, "_open_archive_request", respond)
+    monkeypatch.setattr(
+        fetch_module, "load_and_validate_registry", lambda _: _test_registry(base, payload)
+    )
+    zimcheck = _write_fake_zimcheck(tmp_path, passes=True)
+
+    def acquire() -> None:
+        acquire_collection(
+            tmp_path / "registry.yaml",
+            "fixture",
+            archive_root=archive,
+            staging_root=staging,
+            budget_bytes=100_000,
+            zimcheck_executable=str(zimcheck),
+            before_commit=stop_before_promotion,
+        )
+
+    with pytest.raises(fetch_module.AcquisitionPolicyError):
+        acquire()
+    assert requests == [checksum]
+    assert part.read_bytes() == b"old"
+    assert not sidecar.exists()
+    assert existing.read_bytes() == b"keep"
+
+    with pytest.raises(AcquisitionCancelled, match="verified retry"):
+        acquire()
+    assert requests == [checksum, checksum, source]
+    assert part.read_bytes() == payload
+    assert json.loads(sidecar.read_text())["effective_url"] == source
+    assert existing.read_bytes() == b"keep"
+    assert not (archive / "fixture" / "2026-01").exists()
+
+
 def test_ignored_range_restarts_instead_of_appending(archive_server, tmp_path: Path) -> None:
     """A server that answers a Range with 200 causes a clean full restart."""
     base_url, state = archive_server

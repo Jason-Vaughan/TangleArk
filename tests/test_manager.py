@@ -23,7 +23,7 @@ import yaml
 import tangleark.library as library_module
 import tangleark.manager as manager_module
 from tangleark.fetch import AcquisitionError, AcquisitionPolicyError, AcquisitionResult
-from tangleark.library import active_version
+from tangleark.library import active_version, inventory
 from tangleark.manager import (
     UNTRUSTED_CORPUS_BOUNDARY,
     ManagerConfig,
@@ -1654,7 +1654,9 @@ def test_restart_after_interrupted_activation_reconstructs_target_then_proves_ex
     not a general proof that nothing else outside archive_root was touched. The fixed
     catalog callback proves only that the manager's reload step binds the requested
     version's book id -- it is not a real article fetch or search; that remains pending
-    as separate evidence."""
+    as separate evidence. The listing itself (inventory()'s per-version active flags,
+    what a reader-facing catalog is built from) is also checked at each reconstruction
+    and rollback point, disk-read fresh every time."""
     reload_calls: list[None] = []
 
     def reload_callback() -> bytes:
@@ -1704,6 +1706,13 @@ def test_restart_after_interrupted_activation_reconstructs_target_then_proves_ex
         restarted = ManagerState(state.config)
         assert active_version(archive, "fixture") == "2026-02"
         assert reload_calls == []
+        # The listing a reader would see is reconstructed from disk alone too, not
+        # carried over from the crashed call: the target is active, the prior version
+        # is still installed and merely inactive.
+        assert {snap.version: snap.active for snap in inventory(archive)} == {
+            "2026-01": False,
+            "2026-02": True,
+        }
 
         # Now a distinct, deliberate rollback: the operator explicitly re-selects the
         # prior version under its own lease -- exactly one reload, naming the prior
@@ -1712,6 +1721,10 @@ def test_restart_after_interrupted_activation_reconstructs_target_then_proves_ex
         assert active_version(archive, "fixture") == "2026-01"
         assert os.path.samefile(active, prior_descriptor)
         assert len(reload_calls) == 1
+        assert {snap.version: snap.active for snap in inventory(archive)} == {
+            "2026-01": True,
+            "2026-02": False,
+        }
     finally:
         os.close(prior_descriptor)
 
@@ -1741,7 +1754,9 @@ def test_restart_after_activate_snapshot_return_reconstructs_target_then_proves_
     not a general proof that nothing else outside archive_root was touched. The fixed
     catalog callback proves only that the manager's reload step binds the requested
     version's book id -- it is not a real article fetch or search; that remains pending
-    as separate evidence."""
+    as separate evidence. The listing itself (inventory()'s per-version active flags,
+    what a reader-facing catalog is built from) is also checked at each reconstruction
+    and rollback point, disk-read fresh every time."""
     reload_calls: list[None] = []
 
     def reload_callback() -> bytes:
@@ -1794,6 +1809,13 @@ def test_restart_after_activate_snapshot_return_reconstructs_target_then_proves_
         assert active_version(archive, "fixture") == "2026-02"
         assert os.path.samefile(second, active)
         assert reload_calls == []
+        # The listing a reader would see is reconstructed from disk alone too, not
+        # carried over from the crashed call: the target is active, the prior version
+        # is still installed and merely inactive.
+        assert {snap.version: snap.active for snap in inventory(archive)} == {
+            "2026-01": False,
+            "2026-02": True,
+        }
 
         # Now a distinct, deliberate rollback: the operator explicitly re-selects the
         # prior version under its own lease -- exactly one reload, naming the prior
@@ -1802,6 +1824,10 @@ def test_restart_after_activate_snapshot_return_reconstructs_target_then_proves_
         assert active_version(archive, "fixture") == "2026-01"
         assert os.path.samefile(active, prior_descriptor)
         assert len(reload_calls) == 1
+        assert {snap.version: snap.active for snap in inventory(archive)} == {
+            "2026-01": True,
+            "2026-02": False,
+        }
     finally:
         os.close(prior_descriptor)
 

@@ -28,6 +28,7 @@ from tangleark.network import (
     KIWIX_ARCHIVE_ORIGINS,
     NetworkPolicyError,
     open_reviewed_url,
+    validate_reviewed_url,
 )
 from tangleark.registry import (
     RegistryError,
@@ -610,6 +611,21 @@ def _download_with_resume_once(
         ):
             _discard_partial(destination, metadata_path)
         elif current_size == expected_size:
+            # No request will run the redirect policy before this URL enters the manifest.
+            if urlsplit(source_url).scheme == "https":
+                try:
+                    if not isinstance(metadata.effective_url, str):
+                        raise NetworkPolicyError("network destination URL is invalid")
+                    validate_reviewed_url(metadata.effective_url, KIWIX_ARCHIVE_ORIGINS)
+                except NetworkPolicyError as error:
+                    # Leave the bytes intact until an explicit retry starts a clean transfer.
+                    try:
+                        metadata_path.unlink(missing_ok=True)
+                    except OSError:
+                        LOGGER.warning("Could not remove rejected transfer metadata", exc_info=True)
+                    raise AcquisitionPolicyError(
+                        str(error), rejected_host=error.rejected_host, reason=error.reason
+                    ) from error
             return metadata.effective_url
         elif current_size > 0 and metadata.validator:
             resumed_url = _resume_from_effective_or_source(

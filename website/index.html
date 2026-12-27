@@ -7,6 +7,25 @@
 <link rel="canonical" href="https://ark.tangleclaw.com/">
 <title>TangleArk — Build your own offline library</title>
 <link rel="icon" href="media/favicon.svg">
+<meta name="theme-color" content="#11151d">
+<script>
+  // Resolve the saved preference before the first paint, even on a slow connection.
+  const themeKey = 'tangleark-site-theme';
+  const themes = ['dark', 'light', 'system'];
+  const systemTheme = matchMedia('(prefers-color-scheme: dark)');
+  let theme = 'dark';
+  try {
+    const saved = localStorage.getItem(themeKey);
+    if (themes.includes(saved)) theme = saved;
+  } catch { /* Storage can be disabled. */ }
+  function resolveTheme() {
+    const dark = theme === 'dark' || (theme === 'system' && systemTheme.matches);
+    document.documentElement.dataset.theme = dark ? 'dark' : 'light';
+    document.querySelector('meta[name="theme-color"]').content = dark ? '#11151d' : '#f5f7f6';
+  }
+  resolveTheme();
+  systemTheme.addEventListener('change', resolveTheme);
+</script>
 <link rel="stylesheet" href="site.css">
 <script defer src="site.js"></script>
 </head>
@@ -19,6 +38,7 @@
 </div>
 <button type="button" class="menu" aria-expanded="false" aria-controls="navigation">☰ Menu</button>
 <nav id="navigation" aria-label="Main"><a href="#archive">Horizon Watch</a><a href="#library">Libraries</a><a href="#setup">Platforms</a><a href="#future">Roadmap</a><a href="#faq">FAQ</a></nav>
+<button type="button" id="theme-toggle" hidden>Theme: Dark</button>
 <a class="outline" href="https://github.com/Jason-Vaughan/TangleArk">GitHub <span aria-hidden="true">↗</span></a>
 </div></header>
 <main id="main">
@@ -82,7 +102,10 @@
   </div>
 </section>
 <section id="library" class="paper"><div class="wrap">
-<p class="eyebrow">01 &nbsp; / &nbsp; The collection</p>
+<div class="catalog-head">
+  <p class="eyebrow">01 &nbsp; / &nbsp; Library catalog</p>
+  <div class="catalog-info"><span id="selected-count" hidden></span><span>Free &amp; open source · MIT</span></div>
+</div>
 <h2>What belongs in your Ark?</h2>
 <p>Select a few libraries to see how much storage you’d need. This calculator doesn’t download anything.</p>
 <form id="shelf">

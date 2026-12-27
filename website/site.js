@@ -1,3 +1,19 @@
+const themeButton = document.querySelector('#theme-toggle');
+function labelTheme() {
+  themeButton.textContent = 'Theme: ' + theme[0].toUpperCase() + theme.slice(1);
+}
+labelTheme();
+themeButton.hidden = false;
+themeButton.addEventListener('click', () => {
+  theme = themes[(themes.indexOf(theme) + 1) % themes.length];
+  try {
+    localStorage.setItem(themeKey, theme);
+  } catch { /* The selected theme still applies until the page closes. */ }
+  resolveTheme();
+  labelTheme();
+});
+
+const countBadge = document.querySelector('#selected-count');
 const shelf = document.querySelector('#shelf');
 const total = shelf.querySelector('output');
 function updateEstimate() {
@@ -5,6 +21,8 @@ function updateEstimate() {
   const bytes = selected.reduce((sum, book) => sum + Number(book.value), 0);
   const size = bytes >= 1e9 ? (bytes / 1e9).toFixed(2) + ' GB' : (bytes / 1e6).toFixed(2) + ' MB';
   const count = selected.length;
+  countBadge.hidden = false;
+  countBadge.textContent = count + ' selected';
   total.textContent = count + (count === 1 ? ' library' : ' libraries') +
     ' · ' + size + ' (' + bytes.toLocaleString('en-US') + ' bytes)';
 }

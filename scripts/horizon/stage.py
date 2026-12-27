@@ -19,6 +19,7 @@ def stage(destination: Path) -> None:
         "media/favicon.svg",
         "media/horizon.svg",
         "media/horizontal-dark.svg",
+        "media/horizontal-light.svg",
     ):
         target = destination / "public" / asset
         target.parent.mkdir(parents=True, exist_ok=True)

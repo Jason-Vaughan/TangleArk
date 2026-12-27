@@ -3,6 +3,7 @@
 import json
 import unittest
 from datetime import UTC, datetime
+from http.client import IncompleteRead
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -30,6 +31,18 @@ class ArchiveTest(unittest.TestCase):
         rows = refresh._parse("GitHub Status", data, NOW)
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]["day"], "2026-12-23")
+        self.assertEqual(rows[0]["published"], "2026-12-23T13:00:00+00:00")
+
+    def test_broken_feed_does_not_abort_collection(self):
+        """Isolate incomplete transfers and unrecognized XML encodings."""
+        with patch.object(refresh, "build_opener") as opener:
+            response = opener.return_value.open.return_value.__enter__.return_value
+            response.read.side_effect = [
+                IncompleteRead(b"partial"),
+                b'<?xml version="1.0" encoding="nonexistent"?><rss/>',
+            ]
+            for _ in range(2):
+                self.assertIsNone(refresh._fetch("USGS"))
 
     def test_earthquake(self):
         """A revised event uses occurrence time rather than feed modification time."""

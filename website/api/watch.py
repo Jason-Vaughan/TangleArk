@@ -1,4 +1,4 @@
-"""Serve the Horizon Watch feed from a shared 30-minute cache."""
+"""Serve the Horizon Watch feed from a shared four-minute cache."""
 
 import json
 from http.server import BaseHTTPRequestHandler
@@ -15,11 +15,11 @@ class handler(BaseHTTPRequestHandler):
         snapshot = Path(__file__).resolve().parents[1] / "public" / "watch.json"
         data = collect(snapshot)
         if data is None:
-            body = snapshot.read_bytes()
+            body = json.dumps({**json.loads(snapshot.read_bytes()), "fallback": True}).encode()
             ttl = 120
         else:
             body = json.dumps(data, ensure_ascii=False).encode()
-            ttl = 1800
+            ttl = 240
         self.send_response(200)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Cache-Control", "public, max-age=0, must-revalidate")

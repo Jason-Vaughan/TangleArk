@@ -95,21 +95,29 @@ document.querySelectorAll('a[href="#archive"]').forEach(link => {
 archive.querySelector('button').onclick = () => archive.close();
 archive.onclose = () => {
   returnTo?.focus({preventScroll:true});
+  applyWatch();
   syncRotation();
 };
 
 const rings = [...document.querySelectorAll('.story')].map((link, i) => {
   const direction = i === 1 ? -1 : 1;
-  const duration = 15400 + i * 900;
+  // Different travel times and starting positions keep the arcs out of step.
+  const [duration, phase, sweep, entry] = [
+    [24300, .64, 10, .18],
+    [18600, .46, 13, .23],
+    [13700, .31, 17, .26],
+  ][i];
   const motion = link.querySelector('.turn').animate(
-    [-173,-12,12,173].map((angle,j) => ({
+    [-173,-sweep,sweep,173].map((angle,j) => ({
       transform: 'rotate(' + (direction * angle) + 'deg)',
-      offset: [0,.235,.765,1][j], easing: ['ease-out','linear','ease-in','linear'][j]
+      offset: [0,entry,1-entry,1][j], easing: ['ease-out','linear','ease-in','linear'][j]
     })), {duration});
   motion.pause();
-  motion.currentTime = duration * (0.32 + i * 0.13);
+  motion.currentTime = duration * phase;
   const ring = {link, motion, duration, items:[], index:0, topic:['Cyber','Outages','Emergencies'][i]};
   motion.onfinish = () => {
+    if (ring.latestNext) ring.index = -1;
+    ring.latestNext = false;
     show(ring,1);
     motion.currentTime = 0;
     syncRotation();
@@ -133,9 +141,11 @@ const rings = [...document.querySelectorAll('.story')].map((link, i) => {
 
 const hint = document.querySelector('#hint');
 let touchHint = false;
+let reading;
 function hintFor(ring, touch=false) {
   const row = ring.items[ring.index];
   if (!row) return;
+  reading = ring;
   touchHint = touch;
   hint.querySelector('b').textContent = 'News feed · ' + row.source + ' · ' + row.day;
   hint.querySelector('strong').textContent = row.title;
@@ -146,8 +156,10 @@ function hintFor(ring, touch=false) {
   syncRotation();
 }
 function hideHint() {
+  reading = undefined;
   hint.hidden = true;
   touchHint = false;
+  applyWatch();
   syncRotation();
 }
 hint.querySelector('button').onclick = hideHint;
@@ -160,6 +172,7 @@ function show(ring, step) {
   const {link, items, topic} = ring;
   if (!items.length) {
     link.removeAttribute('href');
+    link.removeAttribute('aria-label');
     link.querySelector('textPath').textContent = '';
     return;
   }
@@ -179,11 +192,12 @@ function show(ring, step) {
   }
 }
 function syncRotation() {
-  const stopped = paused || document.hidden || archive.open || !hint.hidden;
-  for (const {motion,duration,items} of rings) {
-    if (stopped || items.length < 2) {
+  const stopped = paused || document.hidden || archive.open;
+  for (const ring of rings) {
+    const {motion,duration,items} = ring;
+    if (stopped || reading === ring || items.length < 2) {
       motion.pause();
-      if (paused || items.length < 2) motion.currentTime = duration/2;
+      if (paused || items.length === 1) motion.currentTime = duration/2;
     } else if (motion.playState !== 'running') motion.play();
   }
   toggle.textContent = paused ? '▶' : 'Ⅱ';
@@ -201,49 +215,68 @@ document.addEventListener('visibilitychange', syncRotation);
 reduced.addEventListener('change', () => { paused = reduced.matches; syncRotation(); });
 window.addEventListener('resize', () => rings.forEach(r=>show(r,0)));
 
+const interval = 5 * 60 * 1000;
+const freshness = document.querySelector('#freshness');
+let lastCheck = 0;
+let unavailable = [];
+let pending = false;
+let liveFailed = false;
+
+function applyWatch() {
+  if (!pending || reading || archive.open) return;
+  pending = false;
+  const cutoff = new Date(Date.now() - 14*86400000).toISOString().slice(0,10);
+  for (const ring of rings) {
+    const labels = new Set();
+    const current = ring.link.getAttribute('href');
+    const unique = stories.filter(row => row.group === ring.topic && row.day >= cutoff &&
+      !labels.has(row.short) && labels.add(row.short));
+    // Keep the latest story first, with room for deeper reporting.
+    const featured = unique.filter(row=>row.curated).slice(0,5);
+    const changed = ring.items[0]?.url !== unique[0]?.url;
+    ring.items = [...new Set([...unique.slice(0,1), ...featured, ...unique])].slice(0,10);
+    ring.index = Math.max(0,ring.items.findIndex(row=>row.url===current));
+    ring.latestNext = ring.index !== 0 && (changed || ring.latestNext);
+    show(ring,0);
+  }
+  controls.hidden = false;
+  renderArchive();
+  syncRotation();
+}
+
 async function loadWatch(url) {
-  const freshness = document.querySelector('#freshness');
+  const live = url === '/api/watch';
   try {
     const response = await fetch(url, {signal: AbortSignal.timeout(15000)});
     if (!response.ok) throw Error();
     const data = await response.json();
-    if (stories.length && (archive.open || !hint.hidden)) {
-      setTimeout(refreshWatch, 30000);
-      return;
-    }
     const checked = Date.parse(data.checked);
-    if (!Number.isFinite(checked) || checked < lastCheck) return;
-    lastCheck = checked;
-    stories = data.stories.filter(row => /^https:\/\//.test(row.url));
-    const now = Date.now();
-    const stamp = new Date(data.checked);
-    freshness.textContent = 'Last check · ' + stamp.toLocaleString() +
-      (now - stamp > 3600000 ? ' · Updates delayed' : '') +
-      (data.unavailable.length ? ' · Unavailable: ' + data.unavailable.join(', ') : '');
-    const cutoff = new Date(now - 14*86400000).toISOString().slice(0,10);
-    for (const ring of rings) {
-      const topic = stories.filter(row=>row.group===ring.topic);
-      const recent = topic.filter(row=>row.day>=cutoff);
-      const fresh = recent.length ? recent : topic;
-      const labels = new Set();
-      // Reserve space for deeper reporting alongside the latest automated entries.
-      const current = ring.link.getAttribute('href');
-      const unique = fresh.filter(row=>!labels.has(row.short) && labels.add(row.short));
-      const featured = unique.filter(row=>row.curated).slice(0,5);
-      const latest = unique.filter(row=>!featured.includes(row));
-      ring.items = [...new Set([unique[0],...featured,...latest].filter(Boolean))].slice(0,10);
-      ring.index = Math.max(0,ring.items.findIndex(row=>row.url===current));
-      show(ring,0);
+    if (!Number.isFinite(checked) || !Array.isArray(data.unavailable)) throw Error();
+    if (checked >= lastCheck) {
+      // Keep previously seen links searchable when a later feed omits them.
+      const byURL = new Map(stories.map(row => [row.url, row]));
+      for (const row of data.stories) {
+        if (/^https:\/\//.test(row.url)) byURL.set(row.url, row);
+      }
+      stories = [...byURL.values()].sort((a,b) =>
+        b.day.localeCompare(a.day) || (b.published || '').localeCompare(a.published || ''));
+      lastCheck = checked;
+      unavailable = data.unavailable;
     }
-    controls.hidden = false;
-    renderArchive();
-    syncRotation();
+    if (live) liveFailed = checked < lastCheck || Boolean(data.fallback);
   } catch {
-    freshness.textContent = 'Updates unavailable. ' + (stories.length ? 'Showing the saved archive.' : 'Please try again later.');
+    if (live) liveFailed = true;
   }
+  if (!lastCheck) {
+    freshness.textContent = 'Updates unavailable. Please try again later.';
+    return;
+  }
+  freshness.textContent = 'Last check · ' + new Date(lastCheck).toLocaleString() +
+    (liveFailed || Date.now() - lastCheck > 3600000 ? ' · Updates delayed' : '') +
+    (unavailable.length ? ' · Unavailable: ' + unavailable.join(', ') : '');
+  pending = true;
+  applyWatch();
 }
-const interval = 30 * 60 * 1000;
-let lastCheck = 0;
 let lastRequest = 0;
 function refreshWatch() {
   if (document.hidden) return;

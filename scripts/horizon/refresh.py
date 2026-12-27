@@ -9,6 +9,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
+from http.client import HTTPException
 from pathlib import Path
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
@@ -145,6 +146,7 @@ def _parse(source, data, now):
                 rows.append(
                     dict(
                         day=stamp.astimezone(UTC).date().isoformat(),
+                        published=stamp.astimezone(UTC).isoformat(timespec="seconds"),
                         group=group,
                         short=short[:100],
                         title=text[:150],
@@ -162,7 +164,7 @@ def _fetch(source):
         request = Request(FEEDS[source], headers={"User-Agent": "TangleArk-HorizonWatch/1.0"})
         with build_opener(DirectOnly).open(request, timeout=5) as response:
             return _parse(source, response.read(2_000_001), datetime.now(UTC))
-    except (OSError, ValueError, ElementTree.ParseError) as exc:
+    except (OSError, ValueError, LookupError, HTTPException, ElementTree.ParseError) as exc:
         print(source, type(exc).__name__, flush=True)
         return None
 
@@ -192,7 +194,9 @@ def collect(path):
         checked=datetime.now(UTC).isoformat(timespec="seconds"),
         unavailable=[k for k, v in feeds.items() if v is None],
         stories=sorted(
-            records.values(), key=lambda r: (r["day"], r.get("curated", False)), reverse=True
+            records.values(),
+            key=lambda r: (r["day"], r.get("published", ""), r.get("curated", False)),
+            reverse=True,
         ),
     )
 

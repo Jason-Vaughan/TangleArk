@@ -1,0 +1,570 @@
+{
+  "checked": "2026-12-27T19:51:00+00:00",
+  "unavailable": [],
+  "stories": [
+    {
+      "day": "2026-12-27",
+      "group": "Cyber",
+      "short": "BleepingComputer · Banking and payments",
+      "title": "BleepingComputer · Banking and payments",
+      "source": "BleepingComputer",
+      "url": "https://www.bleepingcomputer.com/news/security/vodafone-data-breach-exposes-banking-details-of-some-uk-customers/"
+    },
+    {
+      "day": "2026-12-27",
+      "group": "Cyber",
+      "short": "Rogers · Data privacy",
+      "title": "Rogers · Data privacy",
+      "source": "BleepingComputer",
+      "url": "https://www.bleepingcomputer.com/news/security/rogers-warns-of-data-breach-impacting-internet-and-tv-customers/"
+    },
+    {
+      "day": "2026-12-26",
+      "group": "Cyber",
+      "short": "Orlando Health reports disruption",
+      "title": "Orlando Health reports disruption after a cyberattack",
+      "source": "BleepingComputer",
+      "url": "https://www.bleepingcomputer.com/news/security/orlando-health-confirms-ai-powered-artex-cyberattack/",
+      "curated": true
+    },
+    {
+      "day": "2026-12-24",
+      "group": "Cyber",
+      "short": "Fidelity · Data privacy",
+      "title": "Fidelity · Data privacy",
+      "source": "ITPro",
+      "url": "https://www.itpro.com/cyber-resilience/cyber-attacks/fidelity-cyber-attack-pension-provider-reveals-customer-data-stolen-in-cyber-attack"
+    },
+    {
+      "day": "2026-12-24",
+      "group": "Cyber",
+      "short": "BleepingComputer · Health services",
+      "title": "BleepingComputer · Health services",
+      "source": "BleepingComputer",
+      "url": "https://www.bleepingcomputer.com/news/security/singapore-healthcare-data-breach-impacts-11-million-people/"
+    },
+    {
+      "day": "2026-12-24",
+      "group": "Cyber",
+      "short": "KFC Japan · Data privacy",
+      "title": "KFC Japan · Data privacy",
+      "source": "BleepingComputer",
+      "url": "https://www.bleepingcomputer.com/news/security/kfc-japan-warns-of-data-breach-affecting-up-to-1745-million-customers/"
+    },
+    {
+      "day": "2026-12-23",
+      "group": "Cyber",
+      "short": "French bank case · 9 arrests",
+      "title": "Nine arrested in Crédit Mutuel Arkéa cybertheft investigation in France",
+      "source": "ITPro",
+      "url": "https://www.itpro.com/cyber-resilience/cyber-attacks/credit-mutuel-arkea-attack-nine-arrested-following-eur100-million-cyber-bank-heist",
+      "curated": true
+    },
+    {
+      "day": "2026-12-23",
+      "group": "Cyber",
+      "short": "Omaha confirms ransomware",
+      "title": "City of Omaha reports ransomware incident",
+      "source": "The Record",
+      "url": "https://therecord.media/omaha-cyberattack-ransomware-nebraska",
+      "curated": true
+    },
+    {
+      "day": "2026-12-23",
+      "group": "Outages",
+      "short": "Australia pauses online services",
+      "title": "Australian agencies suspend some online services as a precaution",
+      "source": "BleepingComputer",
+      "url": "https://www.bleepingcomputer.com/news/security/australian-agencies-pause-online-services-over-holidays-to-thwart-hackers/",
+      "curated": true
+    },
+    {
+      "day": "2026-12-23",
+      "group": "Emergencies",
+      "short": "Cash demand jumps in Canada",
+      "title": "Canadian holiday withdrawals surge after a cyber warning",
+      "source": "Global News",
+      "url": "https://globalnews.ca/news/12205141/canada-bank-withdrawal-advice/",
+      "curated": true
+    },
+    {
+      "day": "2026-12-23",
+      "group": "Cyber",
+      "short": "MoneyGram · Banking and payments",
+      "title": "MoneyGram · Banking and payments",
+      "source": "The Record",
+      "url": "https://therecord.media/moneygram-new-york-state-5-million-settlement"
+    },
+    {
+      "day": "2026-12-23",
+      "group": "Cyber",
+      "short": "The Record · Banking and payments",
+      "title": "The Record · Banking and payments",
+      "source": "The Record",
+      "url": "https://therecord.media/fidelity-uk-investment-platform-data-breach"
+    },
+    {
+      "day": "2026-12-23",
+      "group": "Cyber",
+      "short": "W3C · Cybersecurity",
+      "title": "W3C · Cybersecurity",
+      "source": "BleepingComputer",
+      "url": "https://www.bleepingcomputer.com/news/security/w3c-resets-all-account-passwords-after-hackers-breach-its-systems/"
+    },
+    {
+      "day": "2026-12-23",
+      "group": "Cyber",
+      "short": "Game marketplace itch.io · Data privacy",
+      "title": "Game marketplace itch.io · Data privacy",
+      "source": "BleepingComputer",
+      "url": "https://www.bleepingcomputer.com/news/security/game-marketplace-itchio-discloses-data-breach-affecting-early-users/"
+    },
+    {
+      "day": "2026-12-22",
+      "group": "Emergencies",
+      "short": "Canada · branch cash shortages",
+      "title": "Some Canadian bank branches run short of cash",
+      "source": "Global News",
+      "url": "https://globalnews.ca/news/12203704/canada-bank-cash-shortages-emergency-adviceberattack-warning/",
+      "curated": true
+    },
+    {
+      "day": "2026-12-22",
+      "group": "Cyber",
+      "short": "USPS investigates breach claims",
+      "title": "US Postal Service investigates reports of data theft",
+      "source": "ITPro",
+      "url": "https://www.itpro.com/cybersecurity/usps-cyber-attack-postal-service-launches-probe-following-hacker-breach-claims",
+      "curated": true
+    },
+    {
+      "day": "2026-12-22",
+      "group": "Outages",
+      "short": "GitHub · code scanning",
+      "title": "GitHub incident report · code scanning",
+      "source": "GitHub Status",
+      "url": "https://www.githubstatus.com/incidents/m2td10j57zfm"
+    },
+    {
+      "day": "2026-12-22",
+      "group": "Cyber",
+      "short": "ITPro · Data privacy",
+      "title": "ITPro · Data privacy",
+      "source": "ITPro",
+      "url": "https://www.itpro.com/cyber-resilience/data-breaches/eurostar-data-breach-everything-we-know-so-far-as-rail-operator-confirms-customer-data-exposed-in-cyber-attack"
+    },
+    {
+      "day": "2026-12-22",
+      "group": "Cyber",
+      "short": "ITPro · Cybersecurity",
+      "title": "ITPro · Cybersecurity",
+      "source": "ITPro",
+      "url": "https://www.itpro.com/cyber-resilience/cyber-attacks/australian-retailers-scramble-as-sector-hit-by-more-cyber-attacks"
+    },
+    {
+      "day": "2026-12-21",
+      "group": "Cyber",
+      "short": "Portugal · bank targeted",
+      "title": "Portugal’s Caixa Geral de Depósitos reports a cyberattack",
+      "source": "Reuters via StreetInsider",
+      "url": "https://new.streetinsider.com/Reuters/Portugals%2BCaixa%2BGeral%2Bde%2BDepositos%2Btargeted%2Bby%2Bcyberattack/27498746.html",
+      "curated": true
+    },
+    {
+      "day": "2026-12-21",
+      "group": "Cyber",
+      "short": "Global News · Banking and payments",
+      "title": "Global News · Banking and payments",
+      "source": "Global News",
+      "url": "https://globalnews.ca/news/12201182/cyberattacks-retirement-cdic/"
+    },
+    {
+      "day": "2026-12-21",
+      "group": "Cyber",
+      "short": "ITPro · Data privacy",
+      "title": "ITPro · Data privacy",
+      "source": "ITPro",
+      "url": "https://www.itpro.com/cyber-resilience/data-breaches/these-figures-are-a-wake-up-call-that-cyber-resilience-is-key-for-all-businesses-ico-reveals-2026-was-a-record-breaking-year-for-uk-data-breaches"
+    },
+    {
+      "day": "2026-12-19",
+      "group": "Emergencies",
+      "short": "M5.8 · Erciş, Turkey",
+      "title": "Magnitude 5.8 · 34 km ESE of Erciş, Turkey",
+      "source": "USGS",
+      "url": "https://earthquake.usgs.gov/earthquakes/eventpage/us7000u7bn"
+    },
+    {
+      "day": "2026-12-18",
+      "group": "Emergencies",
+      "short": "M7.1 · East of Hokkaido, Japan",
+      "title": "Earthquake near East of Hokkaido, Japan",
+      "source": "USGS",
+      "url": "https://earthquake.usgs.gov/earthquakes/eventpage/us7000u727"
+    },
+    {
+      "day": "2026-12-18",
+      "group": "Outages",
+      "short": "GitHub · services",
+      "title": "GitHub incident report · services",
+      "source": "GitHub Status",
+      "url": "https://www.githubstatus.com/incidents/clgx3d626whl"
+    },
+    {
+      "day": "2026-12-17",
+      "group": "Outages",
+      "short": "US State Dept. takes systems offline",
+      "title": "US State Department takes some systems offline during a possible security incident",
+      "source": "Reuters via Investing.com",
+      "url": "https://www.investing.com/news/world-news/exclusiveus-state-department-takes-some-systems-offline-following-potential-security-incident-internal-memo-shows-5093230",
+      "curated": true
+    },
+    {
+      "day": "2026-12-17",
+      "group": "Outages",
+      "short": "GitHub · services",
+      "title": "GitHub incident report · services",
+      "source": "GitHub Status",
+      "url": "https://www.githubstatus.com/incidents/0vblkkm11jp4"
+    },
+    {
+      "day": "2026-12-16",
+      "group": "Outages",
+      "short": "GitHub · services",
+      "title": "GitHub incident report · services",
+      "source": "GitHub Status",
+      "url": "https://www.githubstatus.com/incidents/d3qyz0m9fr1n"
+    },
+    {
+      "day": "2026-12-16",
+      "group": "Cyber",
+      "short": "ITPro · Cybersecurity",
+      "title": "ITPro · Cybersecurity",
+      "source": "ITPro",
+      "url": "https://www.itpro.com/cyber-resilience/cyber-attacks/the-uk-is-under-sustained-cyber-pressure-homebase-wilko-and-the-range-hit-by-cyber-attack-as-assault-on-uk-retailers-continues"
+    },
+    {
+      "day": "2026-12-13",
+      "group": "Emergencies",
+      "short": "M5.4 · Dingxi, China",
+      "title": "Magnitude 5.4 · 75 km ENE of Dingxi, China",
+      "source": "USGS",
+      "url": "https://earthquake.usgs.gov/earthquakes/eventpage/us7000u61t"
+    },
+    {
+      "day": "2026-12-13",
+      "group": "Outages",
+      "short": "GitHub · Webhooks",
+      "title": "GitHub incident report · Webhooks",
+      "source": "GitHub Status",
+      "url": "https://www.githubstatus.com/incidents/3frb6d8ttxj6"
+    },
+    {
+      "day": "2026-12-11",
+      "group": "Emergencies",
+      "short": "M5.2 · Minto, Alaska",
+      "title": "Magnitude 5.2 · 8 km NNW of Minto, Alaska",
+      "source": "USGS",
+      "url": "https://earthquake.usgs.gov/earthquakes/eventpage/aka2026yltogv"
+    },
+    {
+      "day": "2026-12-10",
+      "group": "Outages",
+      "short": "GitHub · Copilot",
+      "title": "GitHub incident report · Copilot",
+      "source": "GitHub Status",
+      "url": "https://www.githubstatus.com/incidents/t1q0vzcsl87y"
+    },
+    {
+      "day": "2026-12-10",
+      "group": "Outages",
+      "short": "GitHub · services",
+      "title": "GitHub incident report · services",
+      "source": "GitHub Status",
+      "url": "https://www.githubstatus.com/incidents/07jlls0lbzmr"
+    },
+    {
+      "day": "2026-12-10",
+      "group": "Outages",
+      "short": "GitHub · services",
+      "title": "GitHub incident report · services",
+      "source": "GitHub Status",
+      "url": "https://www.githubstatus.com/incidents/b88q5hs9vljn"
+    },
+    {
+      "day": "2026-12-07",
+      "group": "Emergencies",
+      "short": "M3.7 · Hermosa Beach, CA",
+      "title": "Magnitude 3.7 · 9 km WSW of Hermosa Beach, CA",
+      "source": "USGS",
+      "url": "https://earthquake.usgs.gov/earthquakes/eventpage/ci41586944"
+    },
+    {
+      "day": "2026-12-07",
+      "group": "Outages",
+      "short": "GitHub · Actions",
+      "title": "GitHub incident report · Actions",
+      "source": "GitHub Status",
+      "url": "https://www.githubstatus.com/incidents/53t083fsgv4t"
+    },
+    {
+      "day": "2026-12-04",
+      "group": "Emergencies",
+      "short": "M6.4 · Fiji region",
+      "title": "Earthquake near Fiji region",
+      "source": "USGS",
+      "url": "https://earthquake.usgs.gov/earthquakes/eventpage/us6000ufsm"
+    },
+    {
+      "day": "2026-12-04",
+      "group": "Outages",
+      "short": "GitHub · Actions",
+      "title": "GitHub incident report · Actions",
+      "source": "GitHub Status",
+      "url": "https://www.githubstatus.com/incidents/v78mpshn6902"
+    },
+    {
+      "day": "2026-12-03",
+      "group": "Emergencies",
+      "short": "M4.0 · Manhattan Beach, CA",
+      "title": "Magnitude 4.0 · 7 km WSW of Manhattan Beach, CA",
+      "source": "USGS",
+      "url": "https://earthquake.usgs.gov/earthquakes/eventpage/ci41584824"
+    },
+    {
+      "day": "2026-12-03",
+      "group": "Outages",
+      "short": "GitHub · services",
+      "title": "GitHub incident report · services",
+      "source": "GitHub Status",
+      "url": "https://www.githubstatus.com/incidents/1hp0szvgfvx1"
+    },
+    {
+      "day": "2026-12-02",
+      "group": "Emergencies",
+      "short": "M5.2 · Nanwalek, Alaska",
+      "title": "Magnitude 5.2 · 33 km WSW of Nanwalek, Alaska",
+      "source": "USGS",
+      "url": "https://earthquake.usgs.gov/earthquakes/eventpage/aka2026xuzgkh"
+    },
+    {
+      "day": "2026-12-02",
+      "group": "Emergencies",
+      "short": "M4.8 · Point MacKenzie, Alaska",
+      "title": "Magnitude 4.8 · 9 km NW of Point MacKenzie, Alaska",
+      "source": "USGS",
+      "url": "https://earthquake.usgs.gov/earthquakes/eventpage/aka2026xvdqji"
+    },
+    {
+      "day": "2026-12-02",
+      "group": "Outages",
+      "short": "GitHub · services",
+      "title": "GitHub incident report · services",
+      "source": "GitHub Status",
+      "url": "https://www.githubstatus.com/incidents/fz3np48rbd0h"
+    },
+    {
+      "day": "2026-12-02",
+      "group": "Outages",
+      "short": "GitHub · Actions",
+      "title": "GitHub incident report · Actions",
+      "source": "GitHub Status",
+      "url": "https://www.githubstatus.com/incidents/121bhnw0ptrb"
+    },
+    {
+      "day": "2026-12-02",
+      "group": "Outages",
+      "short": "GitHub · services",
+      "title": "GitHub incident report · services",
+      "source": "GitHub Status",
+      "url": "https://www.githubstatus.com/incidents/4vb3myg6142y"
+    },
+    {
+      "day": "2026-12-01",
+      "group": "Outages",
+      "short": "GitHub · notifications",
+      "title": "GitHub incident report · notifications",
+      "source": "GitHub Status",
+      "url": "https://www.githubstatus.com/incidents/r2ffm5ty5sfc"
+    },
+    {
+      "day": "2026-12-01",
+      "group": "Outages",
+      "short": "GitHub · release downloads",
+      "title": "GitHub incident report · release downloads",
+      "source": "GitHub Status",
+      "url": "https://www.githubstatus.com/incidents/6j7gctcffjyj"
+    },
+    {
+      "day": "2026-12-01",
+      "group": "Outages",
+      "short": "GitHub · Copilot",
+      "title": "GitHub incident report · Copilot",
+      "source": "GitHub Status",
+      "url": "https://www.githubstatus.com/incidents/q0dkk20h8d4g"
+    },
+    {
+      "day": "2026-11-30",
+      "group": "Emergencies",
+      "short": "M7.4 · Attu Station, Alaska",
+      "title": "Magnitude 7.4 · 274 km ESE of Attu Station, Alaska",
+      "source": "USGS",
+      "url": "https://earthquake.usgs.gov/earthquakes/eventpage/us6000uee5"
+    },
+    {
+      "day": "2026-11-30",
+      "group": "Emergencies",
+      "short": "M6.8 · Nueva Palestina, Mexico",
+      "title": "Magnitude 6.8 · 3 km S of Nueva Palestina, Mexico",
+      "source": "USGS",
+      "url": "https://earthquake.usgs.gov/earthquakes/eventpage/us6000uei4"
+    },
+    {
+      "day": "2026-11-30",
+      "group": "Emergencies",
+      "short": "M4.4 · Silver Springs, Nevada",
+      "title": "Magnitude 4.4 · 18 km SE of Silver Springs, Nevada",
+      "source": "USGS",
+      "url": "https://earthquake.usgs.gov/earthquakes/eventpage/nn00927657"
+    },
+    {
+      "day": "2026-11-29",
+      "group": "Emergencies",
+      "short": "M4.0 · Hermosa Beach, CA",
+      "title": "Magnitude 4.0 · 5 km WSW of Hermosa Beach, CA",
+      "source": "USGS",
+      "url": "https://earthquake.usgs.gov/earthquakes/eventpage/ci41582168"
+    },
+    {
+      "day": "2026-11-29",
+      "group": "Outages",
+      "short": "GitHub · Actions",
+      "title": "GitHub incident report · Actions",
+      "source": "GitHub Status",
+      "url": "https://www.githubstatus.com/incidents/0fj57jwq889s"
+    },
+    {
+      "day": "2026-11-28",
+      "group": "Emergencies",
+      "short": "M5.0 · Manhattan Beach, CA",
+      "title": "Magnitude 5.0 · 5 km SW of Manhattan Beach, CA",
+      "source": "USGS",
+      "url": "https://earthquake.usgs.gov/earthquakes/eventpage/ci41581136"
+    },
+    {
+      "day": "2026-11-28",
+      "group": "Emergencies",
+      "short": "M4.0 · Manhattan Beach, CA",
+      "title": "Magnitude 4.0 · 7 km WSW of Manhattan Beach, CA",
+      "source": "USGS",
+      "url": "https://earthquake.usgs.gov/earthquakes/eventpage/ci41581824"
+    },
+    {
+      "day": "2026-11-28",
+      "group": "Emergencies",
+      "short": "M6.7 · Yelizovo, Russia",
+      "title": "Magnitude 6.7 · 60 km NNW of Yelizovo, Russia",
+      "source": "USGS",
+      "url": "https://earthquake.usgs.gov/earthquakes/eventpage/us6000ue3p"
+    },
+    {
+      "day": "2026-11-28",
+      "group": "Emergencies",
+      "short": "M4.5 · Manhattan Beach, CA",
+      "title": "Magnitude 4.5 · 7 km WSW of Manhattan Beach, CA",
+      "source": "USGS",
+      "url": "https://earthquake.usgs.gov/earthquakes/eventpage/ci41581512"
+    },
+    {
+      "day": "2026-11-28",
+      "group": "Emergencies",
+      "short": "M4.0 · Point MacKenzie, Alaska",
+      "title": "Magnitude 4.0 · 10 km WSW of Point MacKenzie, Alaska",
+      "source": "USGS",
+      "url": "https://earthquake.usgs.gov/earthquakes/eventpage/aka2026xnvqjt"
+    },
+    {
+      "day": "2026-11-26",
+      "group": "Outages",
+      "short": "GitHub · LFS",
+      "title": "GitHub incident report · LFS",
+      "source": "GitHub Status",
+      "url": "https://www.githubstatus.com/incidents/m0wvf9pt3l0l"
+    },
+    {
+      "day": "2026-11-25",
+      "group": "Outages",
+      "short": "GitHub · services",
+      "title": "GitHub incident report · services",
+      "source": "GitHub Status",
+      "url": "https://www.githubstatus.com/incidents/qn8mfv6q5hlx"
+    },
+    {
+      "day": "2026-11-25",
+      "group": "Outages",
+      "short": "GitHub · services",
+      "title": "GitHub incident report · services",
+      "source": "GitHub Status",
+      "url": "https://www.githubstatus.com/incidents/189rrqcfhc75"
+    },
+    {
+      "day": "2026-11-25",
+      "group": "Outages",
+      "short": "GitHub · services",
+      "title": "GitHub incident report · services",
+      "source": "GitHub Status",
+      "url": "https://www.githubstatus.com/incidents/m0wx9qml7yjh"
+    },
+    {
+      "day": "2026-11-24",
+      "group": "Outages",
+      "short": "GitHub · Copilot",
+      "title": "GitHub incident report · Copilot",
+      "source": "GitHub Status",
+      "url": "https://www.githubstatus.com/incidents/d56dzxzzlw0b"
+    },
+    {
+      "day": "2026-11-19",
+      "group": "Outages",
+      "short": "GitHub · services",
+      "title": "GitHub incident report · services",
+      "source": "GitHub Status",
+      "url": "https://www.githubstatus.com/incidents/m310qbkfm3ww"
+    },
+    {
+      "day": "2026-11-19",
+      "group": "Outages",
+      "short": "GitHub · Copilot",
+      "title": "GitHub incident report · Copilot",
+      "source": "GitHub Status",
+      "url": "https://www.githubstatus.com/incidents/gp7nhc88bwv9"
+    },
+    {
+      "day": "2025-12-05",
+      "group": "Outages",
+      "short": "Cloudflare network rollback",
+      "title": "Cloudflare rolls back a network change",
+      "source": "Cloudflare",
+      "url": "https://blog.cloudflare.com/5-december-2025-outage/",
+      "curated": true
+    },
+    {
+      "day": "2025-11-18",
+      "group": "Outages",
+      "short": "Cloudflare disruption",
+      "title": "An oversized file disrupts Cloudflare",
+      "source": "Cloudflare",
+      "url": "https://blog.cloudflare.com/18-november-2025-outage/",
+      "curated": true
+    },
+    {
+      "day": "2021-10-04",
+      "group": "Outages",
+      "short": "Facebook offline",
+      "title": "How Facebook went offline",
+      "source": "Meta",
+      "url": "https://engineering.fb.com/2021/10/05/networking-traffic/outage-details/",
+      "curated": true
+    }
+  ]
+}

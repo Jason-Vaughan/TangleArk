@@ -402,19 +402,34 @@ def main(argv: Sequence[str] | None = None) -> int:
                 if answer.strip().lower() not in {"y", "yes"}:
                     LOGGER.info("Setup cancelled before configuration.")
                     return 1
-            env_path = configure(plan, hostname=args.hostname)
+            configure(plan, hostname=args.hostname)
             if args.execute:
                 start(plan)
-            LOGGER.info(
-                "Setup %s for %s; browser: http://%s:%d/; settings: http://%s:%d/settings/ (%s)",
-                "started" if args.execute else "configured",
-                plan.architecture,
-                args.hostname,
-                args.port,
-                args.hostname,
-                args.port,
-                env_path,
-            )
+                LOGGER.info("Setup started for %s.", plan.architecture)
+                if args.hostname == "localhost":
+                    LOGGER.info(
+                        "Open http://localhost:%d/ on this computer. "
+                        "Settings: http://localhost:%d/settings/",
+                        plan.port,
+                        plan.port,
+                    )
+                else:
+                    LOGGER.info("Open the reader at your configured browser address.")
+                LOGGER.info(
+                    "Try a search. In the small demo, search for copper-orchid and open the "
+                    "result. If you already have an offline library, search for a familiar "
+                    "title instead. Repeat offline to check that you can still read it."
+                )
+                LOGGER.info(
+                    "Open Libraries to choose a full offline library. "
+                    "Check its download size before installing."
+                )
+            else:
+                LOGGER.info(
+                    "Setup configured for %s. This run did not start services. "
+                    "To start them, repeat setup with the same options and add --execute.",
+                    plan.architecture,
+                )
             return 0
         except SetupError as error:
             LOGGER.error("%s", error)

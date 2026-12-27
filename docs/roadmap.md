@@ -41,6 +41,10 @@ does not describe the shipped Settings flow. Onboarding depends on both
 installer checks and the access boundary. Release acceptance remains open until
 those checks and independent offline recovery runs are recorded.
 
+The development version distinguishes configuration from startup and guides the
+first search after startup. The demo search uses `copper-orchid`. This walkthrough
+does not establish clean-host, offline reboot or migration acceptance.
+
 ## 1. Portable deployment requirements
 
 - The archive/browser path must work without an inference service or external network.

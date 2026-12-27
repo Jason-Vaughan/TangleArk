@@ -212,7 +212,7 @@ def test_incomplete_inventory(changes, reason):
         {"exclusive": False},
         {"owner": ""},
         {"activation_excluded": False},
-        {"local": False},
+        {"is_local": False},
     ],
 )
 @pytest.mark.parametrize("backend", ["systemd", "docker", "user_bus"])

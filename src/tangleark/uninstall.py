@@ -73,7 +73,7 @@ class Installation:
 @dataclass(frozen=True)
 class Endpoint:
     owner: str
-    local: bool
+    is_local: bool
     running: bool
     exclusive: bool
     activation_excluded: bool
@@ -217,7 +217,7 @@ def _endpoint_ok(endpoint: Endpoint | None) -> bool:
         and isinstance(endpoint.owner, str)
         and bool(endpoint.owner.strip())
         and endpoint.owner.isprintable()
-        and endpoint.local is True
+        and endpoint.is_local is True
         and endpoint.running is True
         and endpoint.exclusive is True
         and endpoint.activation_excluded is True

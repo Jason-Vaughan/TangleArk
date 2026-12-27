@@ -74,7 +74,7 @@
   <a class="byline" href="https://visualworksllc.com/" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer">Brought to you by <span>Visual Works, LLC</span></a>
 </div>
 <button type="button" class="menu" aria-expanded="false" aria-controls="navigation">☰ Menu</button>
-<nav id="navigation" aria-label="Main"><a href="#archive">Horizon Watch</a><a href="#library">Libraries</a><a href="#setup">Platforms</a><a href="#future">Roadmap</a><a href="#faq">FAQ</a></nav>
+<nav id="navigation" aria-label="Main"><a href="#archive">Horizon Watch</a><a href="#library">Libraries</a><a href="#setup">Platforms</a><a href="#store">Products</a><a href="#future">Roadmap</a><a href="#faq">FAQ</a></nav>
 <button type="button" id="theme-toggle" hidden>Theme: Dark</button>
 <a class="outline" href="https://github.com/Jason-Vaughan/TangleArk">GitHub <span aria-hidden="true">↗</span></a>
 </div></header>
@@ -130,7 +130,7 @@
     <div>
       <p class="eyebrow">Product preview · 1 min 53 sec</p>
       <h2 id="film-title">See TangleArk in action.</h2>
-      <p>Search and read offline on Linux today. The film also previews planned features, including local AI answers and native apps for macOS and Windows. <a href="#setup">Check platform availability</a>.</p>
+      <p>Search and read offline on Linux today. The film also previews planned features, including local AI answers and native apps for macOS and Windows. <a href="#setup">Check platform availability</a> or <a href="#store">explore the Ark models</a>.</p>
     </div>
     <video controls playsinline preload="none" width="1920" height="1080"
            aria-labelledby="film-title" poster="media/ark-v12.jpg">
@@ -179,13 +179,112 @@
 <article><h3>macOS</h3><strong>Coming soon</strong>
 <p>A Mac installer is planned. We’ll list supported models here when they’re confirmed.</p></article>
 </div>
-<p><strong>Store · Coming soon</strong><br>We’re exploring a dedicated device for your offline library. We’re not taking orders yet.</p>
 </div></section>
-<section id="future" class="paper"><div class="wrap split"><div><p class="eyebrow">03 &nbsp; / &nbsp; Roadmap</p><h2>On the horizon.</h2><p>These ideas are planned. They aren’t part of v0.2.1.</p></div>
+<section id="store" aria-labelledby="store-title"><div class="wrap">
+<p class="eyebrow">03 &nbsp; / &nbsp; Products</p>
+<h2 id="store-title">Your Ark, in a little box.</h2>
+<p class="store-lead">A dedicated home for your offline library. These designs and specifications are still in development. We’re not taking orders yet.</p>
+<svg class="device-parts" aria-hidden="true" width="0" height="0" xmlns="http://www.w3.org/2000/svg">
+<defs>
+<linearGradient id="lid" x2=".9" y2="1"><stop stop-color="white" stop-opacity=".34"/><stop offset="1" stop-color="#203641" stop-opacity=".12"/></linearGradient>
+<linearGradient id="face"><stop stop-color="#07141d" stop-opacity=".35"/><stop offset=".09" stop-color="#07141d" stop-opacity=".1"/><stop offset=".91" stop-color="#07141d" stop-opacity=".24"/><stop offset="1" stop-color="#07141d" stop-opacity=".5"/></linearGradient>
+<radialGradient id="shade"><stop stop-color="#07141d" stop-opacity=".55"/><stop offset="1" stop-color="#07141d" stop-opacity="0"/></radialGradient>
+<pattern id="slots" width="5" height="6" patternUnits="userSpaceOnUse"><rect width="2" height="5" rx="1" fill="#0a1722"/></pattern>
+<g id="case">
+<path d="M44 87L234 103V150Q234 158 223 157L55 142Q44 141 44 132Z" fill="currentColor"/>
+<path d="M44 87L234 103V150Q234 158 223 157L55 142Q44 141 44 132Z" fill="url(#face)"/>
+<path d="M229 103L313 58V104Q313 111 306 115L233 155L227 157Z" fill="currentColor"/>
+<path d="M229 103L313 58V104Q313 111 306 115L233 155L227 157Z" fill="#031421" opacity=".48"/>
+<g transform="matrix(1 -.54 0 1 238 109)"><rect width="68" height="36" rx="3" fill="url(#slots)"/></g>
+<g transform="matrix(1 .09 0 1 59 118)">
+<rect x="1" y="-7" width="99" height="19" rx="5" fill="#10202a" opacity=".9"/>
+<text x="10" y="6" fill="white" font-size="11" font-family="system-ui" font-weight="650">Tangle<tspan fill="#81deb0">Ark</tspan></text>
+<circle cx="88" cy="2" r="3" fill="#83ffbd"/>
+<rect x="118" width="15" height="5" rx="2.5" fill="#091823"/>
+<circle cx="150" cy="2" r="9" fill="#16242d" stroke="#dae6e2" stroke-width=".8"/>
+<path d="M147 -2a5 5 0 1 0 6 0M150 -4V1" fill="none" stroke="#b7dad6" stroke-width="1.4"/>
+</g>
+</g>
+<g id="case-lid">
+<path id="lid-shape" d="M49 83L121 44Q126 41 139 42L304 56Q320 58 308 65L238 103Q232 107 220 106L54 92Q37 90 49 83Z" fill="currentColor"/>
+<path d="M49 83L121 44Q126 41 139 42L304 56Q320 58 308 65L238 103Q232 107 220 106L54 92Q37 90 49 83Z" fill="url(#lid)" stroke="white" stroke-opacity=".25"/>
+<g transform="matrix(.95 .08 -.68 .39 169 62)">
+<path d="M-21 2A21 21 0 0 1 21 2Q9 1 0 8Q-10 1 -21 2" fill="var(--mark)"/>
+<path d="M-26 6Q-9 1 0 15Q9 1 26 6V22Q11 18 0 26Q-11 18 -26 22Z" fill="var(--mark)"/>
+</g>
+</g>
+</defs></svg>
+<div class="models">
+<article class="model model-0">
+<svg class="device" viewBox="0 0 360 192" aria-hidden="true">
+<ellipse cx="179" cy="143" rx="176" ry="37" fill="url(#shade)"/>
+<g transform="translate(29 16) scale(.84)"><use href="#case"/><use href="#case-lid"/></g>
+</svg>
+<div class="model-body">
+<h3>Ark Mini</h3>
+<strong>512 GB SSD · 8 GB RAM</strong>
+<p>A first library for a small space. Keep a core set of references and practical guides close at hand.</p>
+
+<div class="availability"><strong>Coming soon</strong><span class="masked-price" aria-label="Price to be announced" role="img"><span aria-hidden="true">$ ••••</span></span></div>
+</div></article>
+<article class="model model-1">
+<svg class="device" viewBox="0 0 360 192" aria-hidden="true">
+<ellipse cx="179" cy="148" rx="176" ry="37" fill="url(#shade)"/>
+<g transform="translate(0 0)"><use href="#case"/><use href="#case-lid"/></g>
+</svg>
+<div class="model-body">
+<h3>Ark Home</h3>
+<strong>2 TB SSD · 16 GB RAM</strong>
+<p>Our pick for a household. Keep illustrated encyclopedias and textbooks with room for new editions.</p>
+
+<div class="availability"><strong>Coming soon</strong><span class="masked-price" aria-label="Price to be announced" role="img"><span aria-hidden="true">$ ••••</span></span></div>
+</div></article>
+<article class="model model-2">
+<svg class="device" viewBox="0 0 360 192" aria-hidden="true">
+<ellipse cx="179" cy="153" rx="176" ry="37" fill="url(#shade)"/>
+<g transform="translate(0 -10)"><g transform="translate(0 17)">
+<path d="M44 104L232 118L313 75V105Q313 112 304 116L233 155Q230 158 221 157L55 142Q44 141 44 132Z" fill="#1b2734"/>
+<path d="M229 121L313 75V105Q313 112 304 116L229 157Z" fill="#101a25"/>
+<path d="M63 135L183 146" stroke="#0b121d" stroke-width="5" stroke-linecap="round"/>
+<circle cx="209" cy="149" r="2" fill="#ffd297"/>
+</g><use href="#case"/><use href="#case-lid"/></g>
+</svg>
+<div class="model-body">
+<h3>Ark Reserve</h3>
+<strong>4 TB SSD · 16 GB RAM</strong>
+<p>For a growing archive. Save larger collections and keep more editions on hand between connections.</p>
+
+<div class="availability"><strong>Coming soon</strong><span class="masked-price" aria-label="Price to be announced" role="img"><span aria-hidden="true">$ ••••</span></span></div>
+</div></article>
+</div>
+<div class="desk-kit">
+<svg viewBox="0 0 240 142" aria-hidden="true">
+<rect x="105" y="83" width="22" height="33" rx="4" fill="#647780"/>
+<rect x="83" y="112" width="66" height="5" rx="2" fill="#a6b7be"/>
+<rect x="33" y="4" width="166" height="97" rx="6" fill="#091115" stroke="#8aa1ac"/>
+<image href="media/horizon.svg" x="38" y="9" width="156" height="84" preserveAspectRatio="xMaxYMid slice"/>
+<text x="48" y="38" font-family="system-ui" font-size="12" font-weight="bold" fill="#fff">Tangle<tspan fill="#69d19d">Ark</tspan></text>
+<rect x="48" y="46" width="63" height="7" rx="3" fill="#eef8f1"/>
+<rect x="48" y="60" width="16" height="21" rx="1" fill="#638d9b"/>
+<rect x="68" y="60" width="16" height="21" rx="1" fill="#d69963"/>
+<rect x="88" y="60" width="16" height="21" rx="1" fill="#478273"/>
+<pattern id="keys" patternUnits="userSpaceOnUse" width="7" height="5"><rect width="6" height="4" rx="1" fill="#5c727b"/></pattern>
+<path d="M37 118H174L181 139H29Z" fill="#0c1419" stroke="#a6b7be"/>
+<path d="M39 120H172L178 137H33Z" fill="url(#keys)"/>
+<rect x="68" y="133" width="38" height="4" rx="1" fill="#b5c4ca"/>
+<rect x="192" y="113" width="18" height="25" rx="9" fill="#627780" stroke="#a6b7be"/>
+<path d="M201 113v9" stroke="#11222b" stroke-width="2"/>
+</svg>
+<div><h3>Optional desk kit</h3>
+<p>A Full HD monitor, wired keyboard, mouse and HDMI cable for reading at your desk.</p></div>
+<div class="availability"><strong>Coming soon</strong><span class="masked-price" aria-label="Price to be announced" role="img"><span aria-hidden="true">$ ••••</span></span></div>
+</div>
+</div></section>
+<section id="future" class="paper"><div class="wrap split"><div><p class="eyebrow">04 &nbsp; / &nbsp; Roadmap</p><h2>On the horizon.</h2><p>These ideas are planned. They aren’t part of v0.2.1.</p></div>
 <div><h3>Guided first steps</h3><p>Simpler Linux setup, Windows and macOS installers, and a tour of your first library.</p>
 <h3>Local questions and answers</h3><p>Ask about your collection with an optional local model and follow citations back to the page.</p>
 <h3 id="maps">Regional maps</h3><p>We’re exploring downloadable maps to use alongside offline travel guides. Regional map downloads aren’t available yet.</p><a href="https://github.com/Jason-Vaughan/TangleArk/milestones">Explore the release plans ↗</a></div></div></section>
-<section id="faq"><div class="wrap split"><div><p class="eyebrow">04 &nbsp; / &nbsp; FAQ</p><h2>Good to know.</h2></div>
+<section id="faq"><div class="wrap split"><div><p class="eyebrow">05 &nbsp; / &nbsp; FAQ</p><h2>Good to know.</h2></div>
 <div>
 <details><summary>What works without the internet?</summary><p>Browse and search installed libraries. You’ll need connectivity for new online downloads. A saved edition won’t reflect later changes.</p></details>
 <details><summary>Does it cost anything?</summary><p>TangleArk is open source under the MIT license. You provide the hardware, storage and connection. Each collection has its own terms.</p></details>

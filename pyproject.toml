@@ -54,6 +54,7 @@ include = [
 [tool.pytest.ini_options]
 addopts = "-ra --strict-config --strict-markers"
 testpaths = ["tests"]
+markers = ["requires_checkout: validates the submitting Git checkout and its actual origin"]
 
 [tool.ruff]
 line-length = 100

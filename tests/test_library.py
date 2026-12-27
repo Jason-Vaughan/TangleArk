@@ -158,14 +158,10 @@ def test_catalog_matches_normalized_manifest_identity_and_compares_versions_stru
 def test_catalog_listing_reflects_activation_then_explicit_rollback_from_disk_alone(
     tmp_path: Path,
 ) -> None:
-    """catalog() and inventory() own no process state to lose -- every call reads the
-    registry and archive_root fresh, so there is no separate 'reconstruction' step to
-    model here the way a stateful object would need one; calling them again already is
-    the fresh-instance proof. This does not model an actual process or power-loss
-    interruption inside activate_snapshot itself (see test_manager.py's restart tests
-    for that, at specific interruption points); it only proves the reader-facing
-    listing for a real registered collection tracks the active snapshot correctly
-    through activation and a later, distinct explicit rollback."""
+    """Read the active version from disk after activation and explicit rollback.
+
+    Manager tests simulate interruptions by recreating state in the same process.
+    """
     _snapshot(tmp_path, "wikipedia-en-all-maxi", "2026-01")
     _snapshot(tmp_path, "wikipedia-en-all-maxi", "2026-02")
     activate_snapshot(tmp_path, "wikipedia-en-all-maxi", "2026-01")

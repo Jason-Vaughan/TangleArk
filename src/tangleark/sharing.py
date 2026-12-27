@@ -247,24 +247,11 @@ def evaluate_sharing_policy(
 
 
 class SharingSession:
-    """The live, in-memory, process-scoped home of the opt-in toggle.
+    """Track consent, stream callbacks, listener state and poll times in memory.
 
-    Owns exactly one bit of state -- ``opted_in`` -- and nothing else: no
-    socket, no listener, no durable record, no I/O. There is deliberately
-    no constructor parameter for it: a session always starts opted out,
-    and the only way it ever becomes ``True`` is a later, explicit call to
-    :meth:`opt_in` made within this same session's lifetime. Restart,
-    upgrade, and rollback alike each construct a brand-new session this
-    way, so none of them can read a prior grant back in, even from a
-    durable record that itself still says ``True`` -- there is no code
-    path here that accepts one.
-
-    :meth:`evaluate` re-derives and re-checks the full decision from this
-    session's current ``opted_in`` plus whatever signals the caller passes
-    *this call*; it never stores or returns a decision for reuse, so a
-    revocation or a changed signal takes effect on the very next call, the
-    same no-caching guarantee :func:`evaluate_sharing_policy` already makes
-    one layer down.
+    New sessions start opted out. Only explicit opt-in grants consent.
+    Each request still requires a fresh decision using current local signals.
+    The caller owns transport resources and supplies callbacks for cleanup.
     """
 
     def __init__(self) -> None:

@@ -157,7 +157,7 @@ The release sequence starts with first use and recovery (v0.3), then catalog and
 (v1.0). The original engineering waves below span multiple releases.
 
 The v0.3 work in progress checks saved download origins and the installed demo before
-reuse. Recovery tests cover library identity and Settings after restart. The reader
+reuse. Recovery tests check active versions after simulated interruptions and rollback. The reader
 policy now models opt-in and revocation in memory. Enabling LAN reading still requires
 a separate read-only listener, local-only management and verification on a second device.
 

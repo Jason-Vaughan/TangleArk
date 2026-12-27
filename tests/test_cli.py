@@ -157,8 +157,53 @@ def test_setup_cli_forwards_dangerous_bind_opt_in(tmp_path: Path, monkeypatch, c
     )
     assert observed["bind_address"] == "0.0.0.0"
     assert observed["dangerous_bind_override"] is True
-    assert "settings: http://localhost:8080/settings/" in caplog.text
+    assert "did not start services" in caplog.text
+    assert "add --execute" in caplog.text
+    assert "http://" not in caplog.text
     assert "127.0.0.1:8081" not in caplog.text
+
+
+@pytest.mark.parametrize("hostname", ["localhost", "reader.example"])
+def test_setup_first_search_only_after_start(tmp_path, monkeypatch, caplog, hostname):
+    """Offer an offline check after startup without guessing a remote browser URL."""
+    plan = SimpleNamespace(architecture="arm64", port=8181)
+    monkeypatch.setattr(cli_module, "preflight", lambda *a, **kw: plan)
+    monkeypatch.setattr(cli_module, "preview_setup", lambda *a, **kw: "Plan")
+    monkeypatch.setattr(cli_module, "configure", lambda *a, **kw: tmp_path / ".env")
+    caplog.set_level("INFO")
+    args = [
+        "setup",
+        "--archive-root",
+        str(tmp_path),
+        "--execute",
+        "--yes",
+        "--hostname",
+        hostname,
+        "--port",
+        "8181",
+    ]
+
+    def fail_start(value):
+        raise cli_module.SetupError("Startup failed")
+
+    monkeypatch.setattr(cli_module, "start", fail_start)
+    assert main(args) == 2
+    assert "copper-orchid" not in caplog.text
+    assert "Setup started" not in caplog.text
+
+    caplog.clear()
+    monkeypatch.setattr(cli_module, "start", lambda value: None)
+    assert main(args) == 0
+    assert "copper-orchid" in caplog.text
+    assert "familiar title" in caplog.text
+    assert "Repeat offline" in caplog.text
+    assert "Open Libraries" in caplog.text
+    if hostname == "localhost":
+        assert "Open http://localhost:8181/" in caplog.text
+        assert "http://localhost:8181/settings/" in caplog.text
+    else:
+        assert "configured browser address" in caplog.text
+        assert "http://" not in caplog.text
 
 
 @pytest.mark.parametrize("execute", [False, True])

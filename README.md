@@ -104,6 +104,13 @@ idempotent and preserves installation preferences. The browser is then at
 local Unix socket. If `zimcheck` is outside `PATH`, pass its absolute path with
 `--zimcheck`.
 
+**Try your first offline search.** On a fresh installation, open the reader and
+search the small built-in demo for `copper-orchid`. Open the result and look for
+“copper-orchid beacon”. If you already have a library, search for a familiar
+title instead. On the computer running TangleArk, disconnect from the internet,
+reload the reader and repeat the search. Open the result again before reconnecting.
+The demo works without downloading Wikipedia.
+
 Choose **Libraries** beside the active library name to select, install, or remove libraries
 and check the local snapshot date. The same control in Settings opens the drawer directly.
 Use **Install** or **Remove** on the library's catalog card.

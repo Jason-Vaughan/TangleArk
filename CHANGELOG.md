@@ -8,6 +8,8 @@ All notable changes to this project are documented here. Format: [Keep a Changel
 - Move the Visual Works credit under the TangleArk logo in the reader and Settings.
 - Linux setup shows planned changes and asks before writing configuration. Use
   `--preview` for inspection or `--yes` to approve unattended setup.
+- Setup explains how to start services after configuration and suggests a first
+  offline search after startup.
 
 ### Fixed
 - Check the saved download origin before reusing a completed partial archive.

@@ -9,6 +9,7 @@ import pytest
 
 import tangleark.__main__ as cli_module
 from tangleark.__main__ import main
+from tangleark.setup import SetupPlan
 
 ROOT = Path(__file__).parents[1]
 
@@ -211,6 +212,61 @@ def test_setup_consent(monkeypatch, tmp_path, capsys, execute, flags, answer, co
         if execute:
             expected.append("start")
     assert actions == expected
+
+
+@pytest.mark.parametrize("existing", [False, True], ids=["fresh", "installed"])
+def test_setup_cancel_preserves_disk_state(tmp_path, monkeypatch, capsys, existing):
+    """Exercise the real preview and configuration boundary without host probes."""
+    deploy = tmp_path / "deploy"
+    deploy.mkdir()
+    (deploy / "compose.yaml").write_bytes(b"services: {}\n")
+    archive = tmp_path / "archive"
+    if existing:
+        archive.mkdir()
+        (archive / "active-books.zim").write_bytes(b"installed")
+        (deploy / ".env").write_bytes(b"TANGLEARK_RUNTIME_MODE=offline\n")
+
+    plan = SetupPlan(
+        project_root=tmp_path,
+        archive_root=archive,
+        staging_root=tmp_path / "staging",
+        status_root=deploy / "status",
+        bind_address="127.0.0.1",
+        port=8080,
+        architecture="x86_64",
+        free_bytes=10_000_000_000,
+        docker="docker",
+        systemctl="systemctl",
+    )
+    monkeypatch.setattr(cli_module, "preflight", lambda *a, **kw: plan)
+    monkeypatch.setattr(cli_module.sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr(cli_module.sys.stdout, "isatty", lambda: True)
+    monkeypatch.setattr(cli_module, "start", lambda plan: pytest.fail("unexpected startup"))
+
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    prompted = False
+
+    def cancel(prompt):
+        nonlocal prompted
+        prompted = True
+        assert "Setup preview - configure and start" in capsys.readouterr().out
+        raise KeyboardInterrupt
+
+    def snapshot():
+        return {
+            path.relative_to(tmp_path): (
+                path.stat().st_mode,
+                path.stat().st_ino,
+                path.read_bytes() if path.is_file() else None,
+            )
+            for path in tmp_path.rglob("*")
+        }
+
+    monkeypatch.setattr("builtins.input", cancel)
+    before = snapshot()
+    assert main(["setup", "--archive-root", str(archive), "--execute"]) == 1
+    assert prompted
+    assert snapshot() == before
 
 
 @pytest.mark.parametrize("flags", [["--preview", "--yes"], ["--y"]])

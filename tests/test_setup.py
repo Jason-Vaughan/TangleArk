@@ -495,6 +495,70 @@ def test_configure_is_idempotent_without_generating_settings_credentials(
     )
 
 
+@pytest.mark.parametrize("active", [False, True], ids=["nested-only", "active"])
+def test_retry_env_publication_preserves_library(tmp_path, linux_host, monkeypatch, active):
+    """A failed migration and repeated retries must retain snapshots and active hard links."""
+    root, deploy = _extracted_release_tree(tmp_path)
+    source = Path(__file__).parent / "fixtures" / "tangleark_fixture.zim"
+    packaged = root / "tests" / "fixtures" / source.name
+    packaged.parent.mkdir(parents=True)
+    shutil.copyfile(source, packaged)
+    archive = root / "archive"
+    for version in ("v1", "v2"):
+        folder = archive / "books" / version
+        folder.mkdir(parents=True)
+        zim = folder / "books.zim"
+        zim.write_bytes(version.encode())
+        zim.chmod(0o444)
+        (folder / "manifest.json").write_text(json.dumps({"version": version}))
+    if active:
+        (archive / "active-books.zim").hardlink_to(archive / "books/v2/books.zim")
+
+    def library_snapshot():
+        return {
+            path.relative_to(archive): (
+                path.stat().st_ino,
+                path.stat().st_mode,
+                path.read_bytes() if path.is_file() else None,
+            )
+            for path in archive.rglob("*")
+        }
+
+    before = library_snapshot()
+    env = deploy / ".env"
+    env.write_bytes(b"TANGLEARK_RUNTIME_MODE=offline\nTANGLEARK_COMPOSE_PROJECT=books\n")
+    env.chmod(0o600)
+    original = env.read_bytes()
+    replace = os.replace
+
+    def interrupt(src, dst, **kwargs):
+        if dst == env.name:
+            raise OSError(errno.EIO, "interrupted env publication")
+        return replace(src, dst, **kwargs)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(os, "replace", interrupt)
+        with pytest.raises(SetupError, match="interrupted env publication"):
+            configure(preflight(root, archive))
+
+    assert env.read_bytes() == original
+    assert env.stat().st_mode & 0o777 == 0o600
+    assert not list(deploy.glob("*.tmp"))
+    assert library_snapshot() == before
+
+    assert configure(preflight(root, archive)) == env
+    configured = env.read_bytes()
+    values = setup_impl._read_env(env)
+    assert values["TANGLEARK_RUNTIME_MODE"] == "offline"
+    assert values["TANGLEARK_COMPOSE_PROJECT"] == "books"
+    assert values["TANGLEARK_ARCHIVE_PATH"] == str(archive.resolve())
+    assert library_snapshot() == before
+    assert configure(preflight(root, archive)) == env
+    assert env.read_bytes() == configured
+    assert env.stat().st_mode & 0o777 == 0o600
+    assert library_snapshot() == before
+
+
 def test_configure_retries_interrupted_fixture_install(
     tmp_path: Path, linux_host, monkeypatch
 ) -> None:

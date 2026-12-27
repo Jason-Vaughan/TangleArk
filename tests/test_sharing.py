@@ -14,12 +14,14 @@ import pytest
 
 import tangleark.sharing as sharing_module
 from tangleark.sharing import (
+    STATUS_RESPONSE_CACHE_CONTROL,
     STREAM_RECHECK_BOUND_SECONDS,
     SharingDecision,
     SharingDenialReason,
     SharingMode,
     SharingSession,
     SharingStatus,
+    SharingStatusResponse,
     _checked_elapsed,
     derive_sharing_mode,
     evaluate_sharing_policy,
@@ -740,6 +742,22 @@ def test_capability_status_rejects_every_constructor_override(kwargs):
     neither keyword is part of the constructor's signature at all."""
     with pytest.raises(TypeError):
         SharingStatus(**kwargs)
+
+
+def test_status_response_cache_control_is_exactly_private_no_store():
+    """The required header value is a plain, exact string constant -- not
+    computed, not a dict, not a header-name/value pair -- so a future
+    change to the literal happens in one place this test pins."""
+    assert STATUS_RESPONSE_CACHE_CONTROL == "private, no-store"
+    assert type(STATUS_RESPONSE_CACHE_CONTROL) is str
+
+
+def test_status_response_cache_control_is_not_a_status_field():
+    """The header value lives beside SharingStatus, never inside it --
+    the dataclass's field set stays exactly {version, allowed} (closed,
+    per the test above) whether or not this constant exists."""
+    assert "cache_control" not in {f.name for f in dataclasses.fields(SharingStatus)}
+    assert not hasattr(SharingStatus(), "cache_control")
 
 
 def test_sharing_module_has_no_public_decision_input_status_helper():
@@ -3267,3 +3285,214 @@ def test_opt_in_and_register_stream_guards_reset_after_pending_open_finishes_wit
     assert session.listener_open is True
     assert retry_close.calls == 0
     assert retry_cancel.calls == 0
+
+
+# Reader requests require an open listener and fresh permission.
+
+
+def test_admit_reader_request_closed_after_opt_in_with_no_open_listener():
+    """Opt-in alone is not admission: with no open_listener call ever
+    made, admit_reader_request denies even though policy itself would
+    allow -- there is no listener for a reader to have reached."""
+    session = SharingSession()
+    session.opt_in()
+    assert session.admit_reader_request(**_PERMISSIVE_SIGNALS) is False
+    assert session.listener_open is False
+
+
+def test_reader_status_response_closed_after_opt_in_with_no_open_listener():
+    """Same gate as admission: no open listener means no status response
+    to give, even while otherwise-permissive signals would allow."""
+    session = SharingSession()
+    session.opt_in()
+    assert session.reader_status_response(**_PERMISSIVE_SIGNALS) is None
+
+
+def test_admit_reader_request_allowed_then_denied_keep_alive_tears_down_active_streams():
+    """A keep-alive connection: several admitted requests while allowed,
+    then a signal flip denies the next one -- that denial, on its own,
+    immediately tears down the listener and any other active streams,
+    not merely this one request."""
+    session = SharingSession()
+    session.opt_in()
+    session.open_listener(open=_RecordingOpen(), close=_RecordingClose(), **_PERMISSIVE_SIGNALS)
+    cancel = _RecordingCancel()
+    assert session.register_stream("keep-alive-1", cancel=cancel, **_PERMISSIVE_SIGNALS) is True
+
+    assert session.admit_reader_request(**_PERMISSIVE_SIGNALS) is True
+    assert session.admit_reader_request(**_PERMISSIVE_SIGNALS) is True
+    assert session.listener_open is True
+    assert session.active_stream_ids == frozenset({"keep-alive-1"})
+
+    denying_signals = dict(_PERMISSIVE_SIGNALS)
+    denying_signals["sharing_blocked"] = True
+    assert session.admit_reader_request(**denying_signals) is False
+
+    assert session.listener_open is False
+    assert session.active_stream_ids == frozenset()
+    assert cancel.calls == 1
+
+
+def test_reader_status_response_denial_tears_down_listener_and_streams():
+    """A status check is not a passive read: finding sharing no longer
+    allowed tears down the listener and active streams the same as a
+    denied content request would."""
+    session = SharingSession()
+    session.opt_in()
+    session.open_listener(open=_RecordingOpen(), close=_RecordingClose(), **_PERMISSIVE_SIGNALS)
+    cancel = _RecordingCancel()
+    session.register_stream("s1", cancel=cancel, **_PERMISSIVE_SIGNALS)
+
+    response = session.reader_status_response(**_PERMISSIVE_SIGNALS)
+    assert isinstance(response, SharingStatusResponse)
+    assert session.listener_open is True
+
+    interrupted_signals = dict(_PERMISSIVE_SIGNALS)
+    interrupted_signals["operation_interrupted"] = True
+    assert session.reader_status_response(**interrupted_signals) is None
+
+    assert session.listener_open is False
+    assert session.active_stream_ids == frozenset()
+    assert cancel.calls == 1
+
+
+def test_reader_status_response_exact_metadata_when_allowed():
+    """The allowed payload is exactly {status: SharingStatus(), cache_control:
+    STATUS_RESPONSE_CACHE_CONTROL} -- nothing else, and status itself is
+    the same fixed version=1/allowed=True value SharingStatus always is."""
+    session = SharingSession()
+    session.opt_in()
+    session.open_listener(open=_RecordingOpen(), close=_RecordingClose(), **_PERMISSIVE_SIGNALS)
+
+    response = session.reader_status_response(**_PERMISSIVE_SIGNALS)
+
+    assert response is not None
+    fields = {f.name: f.type for f in dataclasses.fields(SharingStatusResponse)}
+    assert fields == {"status": "SharingStatus", "cache_control": "str"}
+    assert response.status == SharingStatus()
+    assert response.cache_control == "private, no-store"
+    assert response.cache_control is STATUS_RESPONSE_CACHE_CONTROL
+
+
+@pytest.mark.parametrize("kwargs", [{"status": SharingStatus()}, {"cache_control": "public"}])
+def test_sharing_status_response_rejects_every_constructor_override(kwargs):
+    """Both fields are init=False constants, the same as SharingStatus's --
+    no caller may construct one with explicit field values, correct or not."""
+    with pytest.raises(TypeError):
+        SharingStatusResponse(**kwargs)
+
+
+def test_admit_reader_request_denial_does_not_affect_a_separate_sessions_listener():
+    """Teardown on denial is scoped to the denied session alone."""
+    denied = SharingSession()
+    denied.opt_in()
+    denied.open_listener(open=_RecordingOpen(), close=_RecordingClose(), **_PERMISSIVE_SIGNALS)
+    other = SharingSession()
+    other.opt_in()
+    other.open_listener(open=_RecordingOpen(), close=_RecordingClose(), **_PERMISSIVE_SIGNALS)
+
+    blocked_signals = dict(_PERMISSIVE_SIGNALS)
+    blocked_signals["sharing_blocked"] = True
+    assert denied.admit_reader_request(**blocked_signals) is False
+
+    assert denied.listener_open is False
+    assert other.listener_open is True
+
+
+def test_reader_status_response_is_never_content_authority_for_admit_reader_request():
+    """A status response
+    that said allowed is never a substitute for admit_reader_request's own
+    independent, same-call policy check -- a denying signal flip denies the
+    content request even on the very next call after an allowing status."""
+    session = SharingSession()
+    session.opt_in()
+    session.open_listener(open=_RecordingOpen(), close=_RecordingClose(), **_PERMISSIVE_SIGNALS)
+    assert session.reader_status_response(**_PERMISSIVE_SIGNALS) is not None
+
+    denying_signals = dict(_PERMISSIVE_SIGNALS)
+    denying_signals["sharing_blocked"] = True
+    assert session.admit_reader_request(**denying_signals) is False
+
+
+def test_admit_reader_request_is_never_content_authority_for_reader_status_response():
+    """Same separation, the other direction: an admitted content request
+    is never a substitute for reader_status_response's own independent
+    check on a later call."""
+    session = SharingSession()
+    session.opt_in()
+    session.open_listener(open=_RecordingOpen(), close=_RecordingClose(), **_PERMISSIVE_SIGNALS)
+    assert session.admit_reader_request(**_PERMISSIVE_SIGNALS) is True
+
+    denying_signals = dict(_PERMISSIVE_SIGNALS)
+    denying_signals["sharing_blocked"] = True
+    assert session.reader_status_response(**denying_signals) is None
+
+
+def test_admit_reader_request_rejects_nested_admission_during_revoke():
+    """Matches register_stream's and open_listener's existing reentrancy
+    guard: admit_reader_request cannot run nested inside this session's
+    own cancellation sweep."""
+    session = SharingSession()
+    session.opt_in()
+    session.open_listener(open=_RecordingOpen(), close=_RecordingClose(), **_PERMISSIVE_SIGNALS)
+    attempts: list[object] = []
+
+    def sneak_in() -> None:
+        try:
+            session.admit_reader_request(**_PERMISSIVE_SIGNALS)
+        except RuntimeError as error:
+            attempts.append(error)
+
+    session.register_stream("s1", cancel=sneak_in, **_PERMISSIVE_SIGNALS)
+    session.revoke()
+
+    assert len(attempts) == 1
+    assert isinstance(attempts[0], RuntimeError)
+
+
+def test_reader_status_response_rejects_nested_read_during_revoke():
+    """Same reentrancy guard for reader_status_response."""
+    session = SharingSession()
+    session.opt_in()
+    session.open_listener(open=_RecordingOpen(), close=_RecordingClose(), **_PERMISSIVE_SIGNALS)
+    attempts: list[object] = []
+
+    def sneak_in() -> None:
+        try:
+            session.reader_status_response(**_PERMISSIVE_SIGNALS)
+        except RuntimeError as error:
+            attempts.append(error)
+
+    session.register_stream("s1", cancel=sneak_in, **_PERMISSIVE_SIGNALS)
+    session.revoke()
+
+    assert len(attempts) == 1
+    assert isinstance(attempts[0], RuntimeError)
+
+
+@pytest.mark.parametrize("method", ["admit_reader_request", "reader_status_response"])
+@pytest.mark.parametrize("phase", ["open", "rollback"])
+def test_reader_checks_reject_calls_during_listener_transitions(method, phase):
+    """Neither reader entry point can admit a request during opening or rollback."""
+    session = SharingSession()
+    session.opt_in()
+    check = getattr(session, method)
+    events = []
+
+    def begin():
+        events.append("open")
+        if phase == "open":
+            with pytest.raises(RuntimeError, match="open callback"):
+                check(**_PERMISSIVE_SIGNALS)
+        session.revoke()
+
+    def rollback():
+        events.append("rollback")
+        if phase == "rollback":
+            with pytest.raises(RuntimeError, match="cancellation"):
+                check(**_PERMISSIVE_SIGNALS)
+
+    assert not session.open_listener(open=begin, close=rollback, **_PERMISSIVE_SIGNALS)
+    assert events == ["open", "rollback"]
+    assert not session.listener_open
+    assert not session.opted_in

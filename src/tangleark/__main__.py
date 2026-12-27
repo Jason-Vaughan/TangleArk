@@ -6,6 +6,7 @@ import argparse
 import json
 import logging
 import os
+import sys
 from collections.abc import Sequence
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
@@ -31,7 +32,7 @@ from tangleark.manager import (
     serve,
 )
 from tangleark.registry import RegistryError, load_and_validate_registry
-from tangleark.setup import SetupError, configure, preflight, start
+from tangleark.setup import SetupError, configure, preflight, preview_setup, start
 from tangleark.software_update import (
     SoftwareUpdateError,
     import_local_release,
@@ -159,7 +160,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     status_parser.add_argument("--json", action="store_true", help="emit machine-readable JSON")
 
-    setup_parser = subcommands.add_parser("setup", help="preflight and start a Linux deployment")
+    setup_parser = subcommands.add_parser(
+        "setup", allow_abbrev=False, help="preflight and start a Linux deployment"
+    )
     setup_parser.add_argument("--project-root", type=Path, default=Path.cwd())
     setup_parser.add_argument("--archive-root", type=Path, required=True)
     setup_parser.add_argument("--bind-address", default="127.0.0.1")
@@ -177,6 +180,14 @@ def build_parser() -> argparse.ArgumentParser:
         help='no-shell Compose prefix, for example "sudo -n /usr/bin/docker compose"',
     )
     setup_parser.add_argument("--execute", action="store_true", help="pull and start containers")
+
+    consent = setup_parser.add_mutually_exclusive_group()
+    consent.add_argument(
+        "--preview", action="store_true", help="show planned changes and exit without applying them"
+    )
+    consent.add_argument(
+        "--yes", action="store_true", help="approve the displayed setup changes without prompting"
+    )
 
     upgrade_parser = subcommands.add_parser(
         "upgrade", help="upgrade to an immutable release tag with automatic rollback"
@@ -377,12 +388,26 @@ def main(argv: Sequence[str] | None = None) -> int:
                 compose_command=args.compose_command,
                 dangerous_bind_override=args.dangerous_bind_override,
             )
+            print(preview_setup(plan, execute=args.execute, hostname=args.hostname), flush=True)
+            if args.preview:
+                return 0
+            if not args.yes:
+                if not sys.stdin.isatty() or not sys.stdout.isatty():
+                    LOGGER.error("Review setup with --preview, then pass --yes to apply.")
+                    return 2
+                try:
+                    answer = input("Apply these changes? [y/N] ")
+                except (EOFError, KeyboardInterrupt):
+                    answer = ""
+                if answer.strip().lower() not in {"y", "yes"}:
+                    LOGGER.info("Setup cancelled before configuration.")
+                    return 1
             env_path = configure(plan, hostname=args.hostname)
             if args.execute:
                 start(plan)
             LOGGER.info(
                 "Setup %s for %s; browser: http://%s:%d/; settings: http://%s:%d/settings/ (%s)",
-                "started" if args.execute else "validated",
+                "started" if args.execute else "configured",
                 plan.architecture,
                 args.hostname,
                 args.port,

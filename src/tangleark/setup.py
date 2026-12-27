@@ -33,6 +33,7 @@ class SetupError(RuntimeError):
 
 _HOSTNAME = re.compile(r"^(?:localhost|[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?)$")
 _ZIMCHECK_VERSION = re.compile(r"(?<!\S)zim-tools\s+3\.8\.0(?=\s|$)")
+_DEFAULT_MINIMUM_FREE_BYTES = 2_000_000_000
 _FIXTURE_NAME = "tangleark_fixture.zim"
 _FIXTURE_SHA256 = "a36bd6cbca9227b8f2428aa542b0c3f5e5c919d797d0bdcd346287a4bbe70b4c"
 _RELEASE_COMPOSE_SHA256 = "6a3427a51455af00e4996cf1ddc52b6d0e3ec571d349125f126966521c644989"
@@ -70,6 +71,7 @@ class SetupPlan:
     zimcheck: str = "zimcheck"
     compose_command: tuple[str, ...] = ()
     compose_command_explicit: bool = False
+    minimum_free_bytes: int = _DEFAULT_MINIMUM_FREE_BYTES
 
 
 def _setup_probe(argv: list[str], root: Path) -> None:
@@ -237,7 +239,7 @@ def preflight(
     *,
     bind_address: str = "127.0.0.1",
     port: int = 8080,
-    minimum_free_bytes: int = 2_000_000_000,
+    minimum_free_bytes: int = _DEFAULT_MINIMUM_FREE_BYTES,
     zimcheck_executable: str = "zimcheck",
     compose_command: str | None = None,
     dangerous_bind_override: bool = False,
@@ -312,6 +314,7 @@ def preflight(
         port=port,
         architecture=architecture,
         free_bytes=free_bytes,
+        minimum_free_bytes=minimum_free_bytes,
         docker=docker,
         systemctl=systemctl,
         zimcheck=zimcheck,
@@ -320,6 +323,67 @@ def preflight(
     )
     _check_listener(plan)
     return plan
+
+
+def preview_setup(plan: SetupPlan, *, execute: bool = False, hostname: str = "localhost") -> str:
+    """Describe intended changes before configure, without probing or applying them.
+
+    Use only displayable fields, never the command prefix or existing environment.
+    Conditional writes remain conditional until setup checks the destination.
+    """
+    if not _HOSTNAME.fullmatch(hostname):
+        raise SetupError("hostname must be localhost or a valid DNS host name")
+    deploy = plan.project_root / "deploy"
+    fixture = plan.archive_root / _FIXTURE_NAME
+    lines = [
+        "Setup preview - configure and start" if execute else "Setup preview - configure only",
+        f"Project: {str(plan.project_root)!a}",
+        f"Hostname: {hostname}, bind address: {plan.bind_address!a}, TCP port: {plan.port}",
+        f"Archive: {str(plan.archive_root)!a}",
+        f"Staging: {str(plan.staging_root)!a}",
+        f"Status: {str(plan.status_root)!a}",
+        "Archive and staging share one filesystem.",
+        f"Minimum free space required: {plan.minimum_free_bytes} bytes. "
+        f"Available at preflight: {plan.free_bytes} bytes.",
+        "This minimum is a preflight check. Future archive and staging sizes are unknown.",
+        "Create missing archive, staging and status directories and parents "
+        "(0777 subject to umask). Leave existing directory permissions unchanged.",
+        f"Create or replace {str(deploy / '.env')!a} (0600, owner read/write).",
+        f"Install {str(fixture)!a} (0644) only if no *.zim exists in the archive tree. "
+        "Keep an existing verified demo and reject a damaged one.",
+    ]
+    if not execute:
+        lines.append("No image pulls, container starts or systemd changes.")
+        return "\n".join(lines)
+
+    unit_root = user_systemd_unit().parent
+    hierarchy = unit_root.parent / "systemd" / "user"
+    key = plan.status_root.parent / "trust" / "release-signing-key.asc"
+    if not ipaddress.ip_address(plan.bind_address).is_loopback:
+        lines.append("The bind address may expose HTTP beyond this host.")
+    if Path((plan.compose_command or (plan.docker,))[0]).name == "sudo":
+        lines.append("Compose will run through sudo.")
+    units = ", ".join(_MANAGED_USER_UNIT_NAMES)
+    lines.extend(
+        [
+            "Use Docker Compose to pull pinned images (download size unknown) and "
+            "start or update Kiwix and Caddy. Publish HTTP on the configured address and port.",
+            f"Install the public signing key {str(key)!a} (0644) if missing.",
+            f"Write user units (0600) in {str(unit_root)!a}: {units}",
+            f"Replace legacy entries and link these units in {str(hierarchy)!a}. "
+            "Create missing unit, link and trust directories with mode 0700 subject to umask.",
+            "Reload user systemd. Enable and start tangleark-manager.service and "
+            "tangleark-software-update.timer. The timer runs the update service.",
+            "The manager can write archive, staging and status data. "
+            f"The updater can write status, {str(plan.status_root.parent / 'software')!a} "
+            "and the managed unit directory.",
+            "If the existing manager reload command uses sudo, even when Compose does not, "
+            "the manager unit allows writes to /run/sudo and permits privilege elevation "
+            "for reloads (NoNewPrivileges=false, RestrictSUIDSGID=false). "
+            "It limits capabilities to CAP_DAC_OVERRIDE, CAP_SETGID and CAP_SETUID.",
+        ]
+    )
+    return "\n".join(lines)
 
 
 def configure(plan: SetupPlan, *, hostname: str = "localhost") -> Path:

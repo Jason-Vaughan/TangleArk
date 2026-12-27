@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="description" content="Build your own offline library with TangleArk. Keep emergency guides, practical skills, world history and more searchable during a long outage. Regional maps are planned.">
+<link rel="canonical" href="https://ark.tangleclaw.com/">
+<title>TangleArk — Build your own offline library</title>
+<link rel="icon" href="media/favicon.svg">
+<link rel="stylesheet" href="site.css">
+<script defer src="site.js"></script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header><div class="wrap bar">
+<div class="brand">
+  <a href="#main"><img width="196" height="43" src="media/horizontal-dark.svg" alt="TangleArk home"></a>
+  <a class="byline" href="https://visualworksllc.com/" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer">Brought to you by <span>Visual Works, LLC</span></a>
+</div>
+<button type="button" class="menu" aria-expanded="false" aria-controls="navigation">☰ Menu</button>
+<nav id="navigation" aria-label="Main"><a href="#library">Libraries</a><a href="#setup">Platforms</a><a href="#future">Roadmap</a><a href="#faq">FAQ</a></nav>
+<a class="outline" href="https://github.com/Jason-Vaughan/TangleArk">GitHub <span aria-hidden="true">↗</span></a>
+</div></header>
+<main id="main">
+<section class="hero"><div class="wrap">
+<p class="eyebrow"><span class="dot"></span> An offline library of your own</p>
+<h1>Build your<br><em>own Ark.</em></h1>
+<p class="intro">Save the books, recipes and reference guides you want on your computer. With TangleArk, you can search and read them even when the internet goes down.</p>
+<div class="actions"><a class="button" href="#library">Explore libraries <span aria-hidden="true">↓</span></a><a class="plain" href="#setup">Check platforms</a></div>
+</div>
+</section>
+<section id="library" class="paper"><div class="wrap">
+<p class="eyebrow">01 &nbsp; / &nbsp; The collection</p>
+<h2>What belongs in your Ark?</h2>
+<p>Select a few libraries to see how much storage you’d need. This calculator doesn’t download anything.</p>
+<form id="shelf">
+<fieldset><legend>Choose libraries for a size estimate</legend>
+<div class="books">
+<label><input type="checkbox" value="127418087648" checked><span class="cover wiki">Wikipedia</span><b>127.42 GB</b><small>With pictures • Aug 2026<br>Text: CC BY-SA 4.0</small></label>
+<label><input type="checkbox" value="23023253"><span class="cover cooking">Practical<br>Cooking</span><b>23.02 MB</b><small>Recipes • Nov 2026<br>The Unlicense</small></label>
+<label><input type="checkbox" value="166069949"><span class="cover prepare">Emergency<br>Preparedness</span><b>166 MB</b><small>UK guidance • Nov 2026a<br>OGL UK 3.0</small></label>
+<label><input type="checkbox" value="278578172"><span class="cover travel">Wikivoyage</span><b>278.58 MB</b><small>No pictures • Dec 2026<br>CC BY-SA 4.0</small></label>
+<label><input type="checkbox" value="3544612812"><span class="cover learn">Wikibooks</span><b>3.54 GB</b><small>No pictures • Oct 2026<br>CC BY-SA 4.0</small></label>
+</div></fieldset>
+<div class="estimate"><output aria-live="polite"></output><button type="reset">Reset selection</button></div>
+</form>
+<noscript>Enable JavaScript for automatic totals. Each library’s size is listed above.</noscript>
+<small>Decimal units, approximate. Reserve extra space for the application, staging and rollback. Editions are snapshots. <a href="https://github.com/Jason-Vaughan/TangleArk/blob/v0.2.1/collections.yaml">Catalog and attribution ↗</a></small>
+<p class="credits"><small>Wikipedia, Wikibooks and Wikivoyage text is credited to contributors under <a href="https://creativecommons.org/licenses/by-sa/4.0/">CC BY-SA 4.0</a>, subject to individual page notices. Images may have separate terms. TangleArk is independent of the Wikimedia Foundation.</small></p>
+</div></section>
+<div class="paper note"><details class="wrap">
+<summary><span class="bookmark" aria-hidden="true">✦</span><span><b>Field note &nbsp; 01</b><strong>Give your library a dry run.</strong></span><span class="fold" aria-hidden="true">＋</span></summary>
+<div class="inside"><p>Pick a recipe or a local travel guide. Disconnect your computer from Wi-Fi and Ethernet, then try finding the page with just a few words. Ask someone else in your household to find it, too.</p>
+</div>
+</details></div>
+<section id="setup"><div class="wrap">
+<p class="eyebrow">02 &nbsp; / &nbsp; Platforms</p>
+<h2>Where TangleArk runs.</h2>
+<div class="platforms">
+<article><h3>Linux</h3><strong>Available on GitHub</strong>
+<p>Version 0.2.1 is available for Linux. Direct downloads from this site are coming soon.</p>
+<a href="https://github.com/Jason-Vaughan/TangleArk/tree/v0.2.1">Read the Linux guide ↗</a></article>
+<article><h3>Windows</h3><strong>Coming soon</strong>
+<p>We’re working on a Windows installer. There’s no release date yet.</p></article>
+<article><h3>macOS</h3><strong>Coming soon</strong>
+<p>A Mac installer is planned. We’ll list supported models here when they’re confirmed.</p></article>
+</div>
+<p><strong>Store · Coming soon</strong><br>We’re exploring a dedicated device for your offline library. We’re not taking orders yet.</p>
+</div></section>
+<section id="future" class="paper"><div class="wrap split"><div><p class="eyebrow">03 &nbsp; / &nbsp; Roadmap</p><h2>On the horizon.</h2><p>These ideas are planned. They aren’t part of v0.2.1.</p></div>
+<div><h3>Guided first steps</h3><p>Simpler Linux setup, Windows and macOS installers, and a tour of your first library.</p>
+<h3>Local questions and answers</h3><p>Ask about your collection with an optional local model and follow citations back to the page.</p>
+<h3 id="maps">Regional maps</h3><p>We’re exploring downloadable maps to use alongside offline travel guides. Regional map downloads aren’t available yet.</p><a href="https://github.com/Jason-Vaughan/TangleArk/milestones">Explore the release plans ↗</a></div></div></section>
+<section id="faq"><div class="wrap split"><div><p class="eyebrow">04 &nbsp; / &nbsp; FAQ</p><h2>Good to know.</h2></div>
+<div>
+<details><summary>What works without the internet?</summary><p>Browse and search installed libraries. You’ll need connectivity for new online downloads. A saved edition won’t reflect later changes.</p></details>
+<details><summary>Does it cost anything?</summary><p>TangleArk is open source under the MIT license. You provide the hardware, storage and connection. Each collection has its own terms.</p></details>
+<details><summary>Is my reading private?</summary><p>Reading uses your local library. Downloads and online checks contact external providers. This page uses no analytics or remote scripts. Following GitHub links opens a separate site.</p></details>
+<details><summary>Can I use a Windows PC or Mac?</summary><p>Windows and macOS support is planned. The current release runs on Linux. The offline update bundle is for existing Linux amd64 installations only.</p></details>
+<details><summary>How do I report an accessibility problem?</summary><p>Use the <a href="https://github.com/Jason-Vaughan/TangleArk/issues/new">issue tracker</a> to describe the barrier, browser and assistive technology. Leave personal information out of public reports.</p></details>
+</div></div></section>
+</main>
+<footer><div class="wrap bar"><img width="174" height="38" src="media/horizontal-dark.svg" alt="TangleArk"><a href="#main">Back to top ↑</a></div></footer>
+</body></html>

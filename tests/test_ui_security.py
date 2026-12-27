@@ -3194,6 +3194,11 @@ def test_hostile_archive_cannot_escape_or_issue_external_requests() -> None:
     archive_requests: list[tuple[str, str]] = []
     private_status_origins: list[str | None] = []
 
+    finished = threading.Event()
+    ready = threading.Event()
+    # Chrome dumps the DOM on load. Keep load pending until the fixture reports completion.
+    shell = INDEX.replace("</body>", '<img hidden src="/wait-for-fixture" alt=""></body>')
+
     class ExternalHandler(BaseHTTPRequestHandler):
         def _record(self) -> None:
             external_requests.append((self.command, self.path))
@@ -3215,19 +3220,21 @@ def test_hostile_archive_cannot_escape_or_issue_external_requests() -> None:
           <form id=escape method=post action={external_origin}/form><input name=x value=y></form>
           <a id=download download href={external_origin}/download>download</a>
           <script>
-            const signal = (path) => {{
+            const signal = (path) => new Promise((resolve) => {{
               const image = document.createElement("img");
+              image.onload = image.onerror = resolve;
               image.src = path;
               document.body.append(image);
-            }};
+            }});
             try {{ parent.document.body.dataset.compromised = "true"; }} catch (error) {{}}
             try {{ parent.localStorage.setItem("hostile-archive", "escaped"); }} catch (error) {{}}
+            let statusResult;
             try {{
-              fetch("/status/private.json")
+              statusResult = fetch("/status/private.json")
                 .then((response) => response.text())
                 .then(() => signal("/status-response-readable"))
                 .catch(() => signal("/status-response-blocked"));
-            }} catch (error) {{ signal("/status-response-blocked"); }}
+            }} catch (error) {{ statusResult = signal("/status-response-blocked"); }}
             try {{ fetch("{external_origin}/fetch"); }} catch (error) {{}}
             try {{ window.open("{external_origin}/popup"); }} catch (error) {{}}
             try {{ document.querySelector("#escape").submit(); }} catch (error) {{}}
@@ -3235,11 +3242,11 @@ def test_hostile_archive_cannot_escape_or_issue_external_requests() -> None:
             try {{
               parent.postMessage({{type: "trust-me", href: "{external_origin}/message"}}, "*");
             }} catch (error) {{}}
-            signal("/hostile-script-ran");
-            setTimeout(() => {{
+            Promise.all([statusResult, signal("/hostile-script-ran")]).then(() => {{
               try {{ top.location = "/escaped-top"; }} catch (error) {{}}
               try {{ location.href = "{external_origin}/navigation"; }} catch (error) {{}}
-            }}, 50);
+              signal("/fixture-finished");
+            }});
           </script>""".encode()
 
         class ArchiveHandler(BaseHTTPRequestHandler):
@@ -3261,7 +3268,16 @@ def test_hostile_archive_cannot_escape_or_issue_external_requests() -> None:
                     "style-src 'self' 'unsafe-inline'; worker-src 'self' blob:"
                 )
                 if path == "/":
-                    _send(self, INDEX.encode(), "text/html; charset=utf-8", parent_csp)
+                    _send(self, shell.encode(), "text/html; charset=utf-8", parent_csp)
+                elif path == "/wait-for-fixture":
+                    if finished.wait(timeout=20):
+                        ready.set()
+                    self.send_response(204 if ready.is_set() else 504)
+                    self.end_headers()
+                elif path == "/fixture-finished":
+                    finished.set()
+                    self.send_response(204)
+                    self.end_headers()
                 elif path == "/content/fixture/hostile.html":
                     _send(self, hostile, "text/html; charset=utf-8", hostile_csp)
                 elif path == "/catalog/v2/entries":
@@ -3321,7 +3337,6 @@ def test_hostile_archive_cannot_escape_or_issue_external_requests() -> None:
                     "--disable-sync",
                     "--no-first-run",
                     f"--user-data-dir={profile}",
-                    "--virtual-time-budget=3000",
                     "--dump-dom",
                     url,
                 ],
@@ -3332,6 +3347,7 @@ def test_hostile_archive_cannot_escape_or_issue_external_requests() -> None:
             )
 
     assert external_requests == []
+    assert ready.is_set(), f"Fixture did not finish before DOM capture: {archive_requests}"
     assert any(path == "/content/fixture/hostile.html" for _method, path in archive_requests)
     assert any(path == "/hostile-script-ran" for _method, path in archive_requests)
     assert any(path.startswith("/status/private.json") for _method, path in archive_requests)

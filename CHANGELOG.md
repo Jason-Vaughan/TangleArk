@@ -4,7 +4,13 @@ All notable changes to this project are documented here. Format: [Keep a Changel
 
 ## [Unreleased]
 
+### Fixed
+- Check the saved download origin before reusing a completed partial archive.
+- Stop setup before writing configuration if the installed demo fails its integrity check.
+
 ### Internal
+- Extend restart recovery tests for library identity and Settings.
+- Model opt-in, revocation and reader cleanup in memory. LAN sharing remains disabled.
 - Configure Testament for Linux container tests and macOS backup tests. Keep checkout identity checks local.
 
 ## [0.2.1] - 2026-12-24

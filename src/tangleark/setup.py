@@ -33,6 +33,7 @@ class SetupError(RuntimeError):
 
 _HOSTNAME = re.compile(r"^(?:localhost|[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?)$")
 _ZIMCHECK_VERSION = re.compile(r"(?<!\S)zim-tools\s+3\.8\.0(?=\s|$)")
+_FIXTURE_NAME = "tangleark_fixture.zim"
 _FIXTURE_SHA256 = "a36bd6cbca9227b8f2428aa542b0c3f5e5c919d797d0bdcd346287a4bbe70b4c"
 _RELEASE_COMPOSE_SHA256 = "6a3427a51455af00e4996cf1ddc52b6d0e3ec571d349125f126966521c644989"
 _RELEASE_OFFLINE_COMPOSE_SHA256 = "57aad1b5b64616f5db06dd0f330ec9136f153d081ecc9e2fe419c0c60d64d3f8"
@@ -328,6 +329,8 @@ def configure(plan: SetupPlan, *, hostname: str = "localhost") -> Path:
     deploy_root = plan.project_root / "deploy"
     if not (deploy_root / "compose.yaml").is_file():
         raise SetupError(f"missing deployment definition: {deploy_root / 'compose.yaml'}")
+    # Reject existing corruption before creating directories or replacing .env.
+    _check_installed_fixture(plan.archive_root / _FIXTURE_NAME)
     plan.archive_root.mkdir(parents=True, exist_ok=True)
     plan.staging_root.mkdir(parents=True, exist_ok=True)
     plan.status_root.mkdir(parents=True, exist_ok=True)
@@ -396,15 +399,23 @@ def configure(plan: SetupPlan, *, hostname: str = "localhost") -> Path:
     return env_path
 
 
+def _check_installed_fixture(destination: Path) -> bool:
+    """Return False for a missing fixture and reject an invalid installed copy."""
+    existing = _read_regular_optional(destination)
+    if existing is None:
+        return False
+    if hashlib.sha256(existing).hexdigest() != _FIXTURE_SHA256:
+        raise SetupError("installed fixture digest does not match this release")
+    return True
+
+
 def install_fixture(plan: SetupPlan) -> Path:
     """Install the tiny redistributable browser fixture when no archive exists yet."""
-    destination = plan.archive_root / "tangleark_fixture.zim"
-    existing = _read_regular_optional(destination)
-    if existing is not None:
-        if hashlib.sha256(existing).hexdigest() != _FIXTURE_SHA256:
-            raise SetupError("installed fixture digest does not match this release")
+    destination = plan.archive_root / _FIXTURE_NAME
+    # Recheck in case the fixture changed since configuration began.
+    if _check_installed_fixture(destination):
         return destination
-    source = plan.project_root / "tests" / "fixtures" / "tangleark_fixture.zim"
+    source = plan.project_root / "tests" / "fixtures" / _FIXTURE_NAME
     try:
         fixture = _read_regular_bytes(source)
     except SetupError as error:

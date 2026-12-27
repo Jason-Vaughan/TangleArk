@@ -380,7 +380,64 @@ def test_configure_is_idempotent_without_generating_settings_credentials(
     )
 
 
-def test_configure_rejects_corrupt_existing_fixture(tmp_path: Path, monkeypatch) -> None:
+def test_configure_retries_interrupted_fixture_install(
+    tmp_path: Path, linux_host, monkeypatch
+) -> None:
+    """Simulate failed fixture publication after .env has been committed."""
+    root, deploy = _extracted_release_tree(tmp_path)
+    env = deploy / ".env"
+    env.unlink()
+    source = Path(__file__).parent / "fixtures" / "tangleark_fixture.zim"
+    packaged = root / "tests" / "fixtures" / source.name
+    packaged.parent.mkdir(parents=True)
+    shutil.copyfile(source, packaged)
+    archive = root / "archive"
+    fixture = archive / source.name
+    # An existing ZIM would intentionally suppress demo installation.
+    library = archive / "library" / "metadata.json"
+    library.parent.mkdir(parents=True)
+    library.write_bytes(b'{"preserve":true}')
+    library.chmod(0o640)
+    plan = preflight(root, archive)
+    replace = os.replace
+
+    def interrupt_publish(src, dst, **kwargs):
+        if dst == fixture.name:
+            assert env.is_file()
+            raise OSError(errno.EIO, "simulated fixture interruption")
+        return replace(src, dst, **kwargs)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(os, "replace", interrupt_publish)
+        with pytest.raises(SetupError, match="simulated fixture interruption"):
+            configure(plan)
+
+    assert not fixture.exists()
+    assert set(archive.iterdir()) == {library.parent}
+    configured = env.read_bytes()
+    project = setup_impl._read_env(env)["TANGLEARK_COMPOSE_PROJECT"]
+    assert project.startswith("tangleark-")
+
+    def assert_preserved():
+        assert env.read_bytes() == configured
+        assert env.stat().st_mode & 0o777 == 0o600
+        assert library.read_bytes() == b'{"preserve":true}'
+        assert library.stat().st_mode & 0o777 == 0o640
+
+    assert_preserved()
+    for _ in range(2):
+        assert configure(plan) == env
+        assert_preserved()
+        assert set(archive.iterdir()) == {library.parent, fixture}
+        assert fixture.stat().st_mode & 0o777 == 0o644
+        assert hashlib.sha256(fixture.read_bytes()).hexdigest() == setup_impl._FIXTURE_SHA256
+
+
+@pytest.mark.parametrize("seed_env", [False, True], ids=["absent", "seeded"])
+def test_configure_rejects_corrupt_existing_fixture(
+    tmp_path: Path, monkeypatch, seed_env: bool
+) -> None:
+    """Reject corruption before touching configuration or the existing library."""
     deploy = tmp_path / "deploy"
     deploy.mkdir()
     (deploy / "compose.yaml").write_text("services: {}\n", encoding="utf-8")
@@ -394,7 +451,15 @@ def test_configure_rejects_corrupt_existing_fixture(tmp_path: Path, monkeypatch)
     )
     archive = tmp_path / "archive"
     archive.mkdir()
-    (archive / "tangleark_fixture.zim").write_bytes(b"corrupt")
+    fixture = archive / "tangleark_fixture.zim"
+    fixture.write_bytes(b"corrupt")
+    library = archive / "library" / "other.zim"
+    library.parent.mkdir()
+    library.write_bytes(b"unrelated")
+    env = deploy / ".env"
+    if seed_env:
+        env.write_bytes(b"TANGLEARK_RUNTIME_MODE=offline\n")
+        env.chmod(0o640)
     plan = setup_impl.SetupPlan(
         project_root=tmp_path,
         archive_root=archive,
@@ -408,8 +473,36 @@ def test_configure_rejects_corrupt_existing_fixture(tmp_path: Path, monkeypatch)
         systemctl="systemctl",
     )
 
-    with pytest.raises(SetupError, match="installed fixture digest"):
-        configure(plan)
+    def snapshot():
+        return {
+            path.relative_to(tmp_path): (
+                path.stat().st_mode,
+                path.read_bytes() if path.is_file() else None,
+            )
+            for path in tmp_path.rglob("*")
+        }
+
+    before = snapshot()
+    with monkeypatch.context() as guard:
+        mkdir = MagicMock()
+        write = MagicMock()
+        guard.setattr(Path, "mkdir", mkdir)
+        guard.setattr(setup_impl, "atomic_write", write)
+        with pytest.raises(SetupError, match="installed fixture digest"):
+            configure(plan)
+        with pytest.raises(SetupError, match="installed fixture digest"):
+            setup_impl.install_fixture(plan)
+        mkdir.assert_not_called()
+        write.assert_not_called()
+    assert snapshot() == before
+
+    fixture.write_bytes(b"reviewed")
+    assert configure(plan) == env
+    configured = snapshot()
+    assert configure(plan) == env
+    assert snapshot() == configured
+    assert library.read_bytes() == b"unrelated"
+    assert fixture.read_bytes() == b"reviewed"
 
 
 def test_start_uses_only_images_pulled_during_the_validated_phase(

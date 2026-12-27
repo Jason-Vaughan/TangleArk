@@ -26,6 +26,7 @@ def stage(destination: Path, film_directory: Path) -> None:
         "site.css",
         "watch.json",
         "media/favicon.svg",
+        "media/tangleark-share-v1.jpg",
         "media/horizon.svg",
         "media/horizontal-dark.svg",
         "media/horizontal-light.svg",

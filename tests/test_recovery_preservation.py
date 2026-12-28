@@ -98,15 +98,29 @@ def test_recovery_preserves_install_settings_and_independent_backup_on_retry(
     assert target.is_dir()
     assert [_snapshot(root) for root in protected] == before
 
+    # A failed health check already called both mocks. Prove this retry
+    # redeploys and validates before retiring the recovery evidence.
+    deploy.reset_mock()
+    health.reset_mock()
+
+    def verify_retry(*args, **kwargs):
+        deploy.assert_called_once()
+        timer.assert_not_called()
+        assert journal.is_file() and anchor.is_file() and unit_backup.is_dir()
+        assert target.is_dir()
+
+    health.side_effect = verify_retry
     assert upgrade.recover_archive_upgrade(software, prior) == {
         "version": "v0.1.2",
         "commit": _V012,
         "installed_at": installed_at,
     }
+    deploy.assert_called_once()
+    assert deploy.call_args.kwargs["env_path"] == env
     assert deploy.call_args.args[0] == prior
     assert deploy.call_args.kwargs["allow_pull"] is False
     assert deploy.call_args.kwargs["authenticated_rollback_commit"] == _V012
-    health.assert_called_with(prior, "v0.1.2", _V012, env_path=env)
+    health.assert_called_once_with(prior, "v0.1.2", _V012, env_path=env)
     timer.assert_called_once()
     assert unit.read_bytes() == b"prior manager"
     assert not current.is_symlink()

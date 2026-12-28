@@ -1,4 +1,4 @@
-"""Pure uninstall preview classification over two independent, normalized observations.
+"""Read-only uninstall preview reporting over two independent, normalized observations.
 
 No discovery or execution. A collector must supply positive evidence for each proof,
 including safe reads and complete enumeration. Missing evidence is never absence.
@@ -7,9 +7,11 @@ including safe reads and complete enumeration. Missing evidence is never absence
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import PurePosixPath
+from typing import TextIO
 
 from tangleark.setup import (
     _RELEASE_COMPOSE_SHA256,
@@ -181,6 +183,7 @@ def _installation_errors(target: Target, item: Installation) -> list[str]:
         item.unique_complete_settings is not True
         or not re.fullmatch("[a-z0-9][a-z0-9_-]{0,62}", item.project)
         or item.mode not in ("online", "offline")
+        or len(item.version) > 64
         or not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", item.version)
         or not re.fullmatch("[0-9a-f]{40}", item.commit)
     ):
@@ -253,6 +256,7 @@ def _container_errors(item: Installation, container: Container) -> list[str]:
         or container.directory != deploy
         or container.configs != configs
         or container.one_off is not False
+        or type(item.overlay_selected) is not bool
         or container.image != _IMAGES[service][item.overlay_selected]
     ):
         errors.append(f"{service} identity, image or Compose labels mismatch")
@@ -425,3 +429,83 @@ def classify_preview(target: Target, first: Inventory | None, last: Inventory | 
         )
     except (AttributeError, IndexError, KeyError, TypeError, ValueError):
         return Preview((), ("Malformed observation",), (), (), "Verify evidence and retry.")
+
+
+_COMPLETE = "Preview complete. Nothing changed."
+
+
+def _report(target: Target, first: Inventory | None, result: Preview) -> str:
+    """Render only selected identity fields and classifier-owned messages."""
+    lines = [
+        "Preview only. Nothing changed.",
+        "Discard partial output. Use only a report with a final completion line and exit code 0.",
+        f"Selected root: {target.root!a}",
+    ]
+    if not result.blockers:
+        # Only two matching, validated inventories can reach this branch.
+        assert first is not None and first.installation is not None
+        item = first.installation
+        lines.extend(
+            [
+                f"Installation: {item.project} {item.version} ({item.commit})",
+                f"Installed: {item.installed_at} | Mode: {item.mode}",
+                "Verified matching settings, service definitions and container ownership "
+                "on both reads.",
+            ]
+        )
+    if result.observed:
+        lines.append("Observed states:")
+        lines.extend(f"  {name}: {state}" for name, state in result.observed)
+    lines.extend(f"Warning: {warning}" for warning in result.warnings)
+    if result.blockers:
+        lines.append("Ownership or state could not be confirmed. No stops proposed.")
+        lines.extend(f"  {reason}" for reason in result.blockers)
+    elif result.candidates:
+        lines.append("A future stop could affect:")
+        assert first is not None
+        services = {c.identifier: c.service for c in first.containers}
+        for candidate in result.candidates:
+            label = services.get(candidate)
+            lines.append(f"  {label} container {candidate}" if label else f"  {candidate}")
+    else:
+        lines.append("Already inactive. No stops proposed.")
+    lines.append("Always retained:")
+    lines.extend(f"  {group}" for group in result.retained)
+    lines.append("Next: " + (result.retry or "Review the inventory. No action is scheduled."))
+    return "\n".join(lines) + "\n"
+
+
+def write_preview(
+    target: Target, observe: Callable[[Target], Inventory | None], output: TextIO
+) -> int:
+    """Read twice and publish one preview. The caller supplies a bounded read-only collector.
+
+    The collector owns its resources and must release them even on interruption.
+    Never retry a partial write or copy diagnostic text from the collector.
+    """
+    try:
+        if type(target.root) is not str or len(target.root) > 4096 or not _path(target.root):
+            return 2
+        first = last = None
+        try:
+            first = observe(target)
+            if first is not None:
+                last = observe(target)
+        except Exception:
+            # Collector diagnostics may contain secrets. Discard all ordinary
+            # failures, leaving the missing read to block any proposed stops.
+            pass
+        result = classify_preview(target, first, last)
+        report = _report(target, first, result)
+        if output.write(report) != len(report):
+            return 1
+        if not result.blockers:
+            marker = _COMPLETE + "\n"
+            if output.write(marker) != len(marker):
+                return 1
+        output.flush()
+        return result.exit_code
+    except KeyboardInterrupt:
+        return 130
+    except (OSError, ValueError):
+        return 1

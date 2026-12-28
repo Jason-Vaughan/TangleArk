@@ -1,6 +1,7 @@
 """Synthetic, normalized evidence only. No Docker, systemd or filesystem fixtures."""
 
 from dataclasses import replace
+from io import StringIO
 
 import pytest
 
@@ -15,6 +16,7 @@ from tangleark.uninstall import (
     Target,
     Unit,
     classify_preview,
+    write_preview,
 )
 
 ROOT = "/example/ark"
@@ -360,3 +362,152 @@ def test_active_timer_risk_even_without_enablement():
     result = classify_preview(TARGET, first, first)
     assert result.exit_code == 0
     assert any("Active timer" in warning for warning in result.warnings)
+
+
+def test_complete_report_has_two_reads_and_only_selected_fields():
+    calls = []
+    first = inventory()
+    result = StringIO()
+
+    def observe(target):
+        calls.append(target)
+        return replace(first, docker=replace(first.docker, owner="private-daemon-detail"))
+
+    assert write_preview(TARGET, observe, result) == 0
+    assert calls == [TARGET, TARGET]
+    text = result.getvalue()
+    assert text.startswith("Preview only. Nothing changed.")
+    assert "Installation: ark v0.2.1" in text and ROOT in text
+    assert "private-daemon-detail" not in text and ARCHIVE not in text and PYTHON not in text
+    for container in first.containers:
+        assert f"{container.service} container {container.identifier}" in text
+    assert "Always retained:" in text and "rollback" in text and "Next:" in text
+    assert text.splitlines()[-1] == "Preview complete. Nothing changed."
+
+
+def test_inactive_report_and_refusal_are_distinct():
+    result = StringIO()
+    assert write_preview(TARGET, lambda _: inventory(running=False), result) == 0
+    assert "Already inactive" in result.getvalue()
+    first = inventory()
+    second = replace(first, transactions_idle=False)
+    for last in (second, None):
+        snapshots = iter([first, last])
+        result = StringIO()
+        assert write_preview(TARGET, lambda _, reads=snapshots: next(reads), result) == 1
+        text = result.getvalue()
+        assert "No stops proposed" in text and "repeat both inventory reads" in text
+        assert "Preview complete. Nothing changed." not in text.splitlines()
+        assert all(c.identifier not in text for c in first.containers)
+
+
+@pytest.mark.parametrize("bad", ["yes", None, 1, 2, (), 0])
+def test_malformed_overlay_cannot_publish_candidates(bad):
+    first = inventory(mode="offline", overlay=True)
+    invalid = replace(first, installation=replace(first.installation, overlay_selected=bad))
+    refused(invalid, "Unverified Compose")
+
+
+@pytest.mark.parametrize("root", ["relative", "/a/../b", "/", "/x\n" + SECRET, "/" + "a" * 4096])
+def test_invalid_root_never_probes_or_echoes_input(root):
+    out = StringIO()
+    assert write_preview(replace(TARGET, root=root), lambda _: pytest.fail("probe"), out) == 2
+    assert not out.getvalue()
+
+
+@pytest.mark.parametrize("failure", [OSError, TimeoutError, ValueError])
+@pytest.mark.parametrize("when", [1, 2])
+def test_read_failure_never_exposes_exception_or_actions(failure, when):
+    calls = 0
+
+    def observe(_):
+        nonlocal calls
+        calls += 1
+        if calls == when:
+            raise failure(SECRET)
+        return inventory()
+
+    out = StringIO()
+    assert write_preview(TARGET, observe, out) == 1
+    assert calls == when
+    assert "No stops proposed" in out.getvalue() and "do-not-print" not in out.getvalue()
+    assert "A future stop" not in out.getvalue()
+
+
+@pytest.mark.parametrize("stage", ["read1", "read2", "before", "partial", "marker", "flush"])
+def test_cancel_never_retries_output_and_next_run_is_independent(stage):
+    events = []
+
+    def checkpoint(event):
+        events.append(event)
+        if stage == event:
+            raise KeyboardInterrupt
+
+    def observe(_):
+        checkpoint("read1" if not events else "read2")
+        return inventory()
+
+    class Interrupted(StringIO):
+        def write(self, text):
+            if text.startswith("Preview complete."):
+                checkpoint("marker")
+            else:
+                checkpoint("before")
+                super().write(text[:5])
+                checkpoint("partial")
+                return 5 + super().write(text[5:])
+            return super().write(text)
+
+        def flush(self):
+            checkpoint("flush")
+
+    out = Interrupted()
+    assert write_preview(TARGET, observe, out) == 130
+    assert events[-1] == stage and events.count(stage) == 1
+    assert ("Preview complete. Nothing changed." in out.getvalue().splitlines()) == (
+        stage == "flush"
+    )
+    retry = StringIO()
+    assert write_preview(TARGET, lambda _: inventory(), retry) == 0
+    assert retry.getvalue().endswith("Preview complete. Nothing changed.\n")
+
+
+@pytest.mark.parametrize("stage", ["body", "marker", "flush", "short"])
+def test_output_failures_do_not_report_success(stage):
+    class Broken(StringIO):
+        def write(self, text):
+            if stage == "short":
+                return super().write(text[:5])
+            if stage == ("marker" if text.startswith("Preview complete.") else "body"):
+                raise BrokenPipeError(SECRET)
+            return super().write(text)
+
+        def flush(self):
+            if stage == "flush":
+                raise BrokenPipeError(SECRET)
+
+    out = Broken()
+    assert write_preview(TARGET, lambda _: inventory(), out) == 1
+    assert "do-not-print" not in out.getvalue()
+
+
+def test_refusal_never_echoes_untrusted_installation_fields():
+    first = inventory()
+    invalid = replace(first, installation=replace(first.installation, project=SECRET))
+    out = StringIO()
+    assert write_preview(TARGET, lambda _: invalid, out) == 1
+    assert "do-not-print" not in out.getvalue()
+    assert "Preview complete." not in out.getvalue()
+    assert "No stops proposed" in out.getvalue()
+
+
+def test_cancel_during_report_construction_keeps_output_empty(monkeypatch):
+    def cancel(*_):
+        raise KeyboardInterrupt
+
+    out = StringIO()
+    with monkeypatch.context() as guard:
+        guard.setattr("tangleark.uninstall._report", cancel)
+        assert write_preview(TARGET, lambda _: inventory(), out) == 130
+    assert out.getvalue() == ""
+    assert write_preview(TARGET, lambda _: inventory(), out) == 0

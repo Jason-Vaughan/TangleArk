@@ -217,3 +217,22 @@ def test_no_wildcard_even_if_confirmed(rig, address):
     wildcard = Opening(address, plan.reservations, plan.bindings, plan.timer, plan.acceptors)
     assert owner.start(wildcard, confirmed_interface=address) is None
     assert not any(item.activate.called for item in stages)
+
+
+@pytest.mark.parametrize("event", ["tick", "send"])
+def test_mixed_precision_cannot_hide_a_missed_deadline(rig, event):
+    owner, _, clock, plan, stages = rig
+    clock.return_value = float(2**54)
+    gen = owner.start(plan, confirmed_interface="home")
+    response, write = stage(), Mock()
+    key = owner.attach(gen, response, response=True)
+    assert key is not None
+    clock.return_value = 2**54 + 2
+    if event == "tick":
+        assert not owner.tick(gen)
+    assert not owner.send(gen, key, write)
+    write.assert_not_called()
+    assert owner.state == State.OFF
+    for item in [*stages, response]:
+        item.close.assert_called_once()
+    assert owner.start(plan, confirmed_interface=None) is None

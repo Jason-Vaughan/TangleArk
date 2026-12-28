@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Protocol
 
-from tangleark.sharing import SharingSession
+from tangleark.sharing import SharingSession, _checked_elapsed
 
 
 class State(StrEnum):
@@ -128,7 +128,11 @@ class ReaderLifecycle:
         now = self._clock()
         if type(now) not in (float, int) or not math.isfinite(now) or now < 0:
             raise ValueError("invalid clock")
-        if self._last is not None and (now < self._last or now - self._tick > 1):
+        if (
+            self._last is not None
+            and self._tick is not None
+            and (_checked_elapsed(now, self._last) < 0 or _checked_elapsed(now, self._tick) > 1)
+        ):
             raise ValueError("missed deadline")
         self._last = now
         if self._tick is None:

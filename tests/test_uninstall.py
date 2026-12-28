@@ -1,10 +1,13 @@
 """Synthetic, normalized evidence only. No Docker, systemd or filesystem fixtures."""
 
 from dataclasses import replace
+from functools import partial
 from io import StringIO
+from subprocess import TimeoutExpired
 
 import pytest
 
+from tangleark.setup import SetupError
 from tangleark.uninstall import (
     HELPER,
     MANAGER,
@@ -415,7 +418,9 @@ def test_invalid_root_never_probes_or_echoes_input(root):
     assert not out.getvalue()
 
 
-@pytest.mark.parametrize("failure", [OSError, TimeoutError, ValueError])
+@pytest.mark.parametrize(
+    "failure", [OSError, TimeoutError, ValueError, SetupError, partial(TimeoutExpired, timeout=1)]
+)
 @pytest.mark.parametrize("when", [1, 2])
 def test_read_failure_never_exposes_exception_or_actions(failure, when):
     calls = 0
@@ -430,6 +435,7 @@ def test_read_failure_never_exposes_exception_or_actions(failure, when):
     out = StringIO()
     assert write_preview(TARGET, observe, out) == 1
     assert calls == when
+    assert "Preview complete." not in out.getvalue()
     assert "No stops proposed" in out.getvalue() and "do-not-print" not in out.getvalue()
     assert "A future stop" not in out.getvalue()
 

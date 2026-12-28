@@ -491,8 +491,9 @@ def write_preview(
             first = observe(target)
             if first is not None:
                 last = observe(target)
-        except (OSError, ValueError):
-            # A failed second read invalidates all proposed actions.
+        except Exception:
+            # Collector diagnostics may contain secrets. Discard all ordinary
+            # failures, leaving the missing read to block any proposed stops.
             pass
         result = classify_preview(target, first, last)
         report = _report(target, first, result)

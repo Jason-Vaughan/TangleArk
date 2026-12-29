@@ -279,6 +279,25 @@ class Simulation(Protocol):
         ...
 
 
+def _nonblank(value: object) -> bool:
+    return type(value) is str and bool(value.strip())
+
+
+def _owned(value: object, owner: str) -> bool:
+    return (
+        type(value) is Serving
+        and _nonblank(value.owner)
+        and value.owner == owner
+        and _nonblank(value.identity)
+        and _nonblank(value.archive)
+    )
+
+
+def _archive_matches(process: Simulation, expected: str) -> bool:
+    observed = process.archive()
+    return _nonblank(observed) and observed == expected
+
+
 def simulate_restart(
     port: int,
     process: Simulation,
@@ -293,7 +312,7 @@ def simulate_restart(
     if type(attempts) is not int or not 1 <= attempts <= 120:
         raise ReaderError("invalid poll budget")
     archive = process.archive()
-    if not archive:
+    if not _nonblank(archive):
         raise ReaderError("missing archive")
 
     previous = None
@@ -320,15 +339,16 @@ def _serve_phase(
     try:
         process.start(owner, archive)
         instance = process.current()
-        if instance is None or instance.owner != owner or not instance.identity:
+        if not _owned(instance, owner):
             raise ReaderError("missing or unowned serving identity")
         if instance.identity == previous:
             raise ReaderError("serving identity reused")
 
         def check() -> None:
-            if process.current() != instance:
+            current = process.current()
+            if not _owned(current, owner) or current != instance:
                 raise ReaderError("serving instance changed")
-            if instance.archive != archive or process.archive() != archive:
+            if instance.archive != archive or not _archive_matches(process, archive):
                 raise ReaderError("archive changed")
 
         for _ in range(attempts):
@@ -352,7 +372,12 @@ def _serve_phase(
         if current is None and instance is not None:
             raise ReaderError(f"{phase}: instance disappeared before stop")
         if current is not None:
-            if current.owner != owner or (instance is not None and current != instance):
+            if (
+                not _owned(current, owner)
+                or (instance is None and current.archive != archive)
+                or (instance is not None and not _owned(instance, owner))
+                or (instance is not None and current != instance)
+            ):
                 raise ReaderError(f"{phase}: refusing cleanup of unexpected instance")
             try:
                 process.stop(current)
@@ -360,7 +385,7 @@ def _serve_phase(
                 raise ReaderError(f"{phase}: stop failed: {error}") from error
             if process.current() is not None:
                 raise ReaderError(f"{phase}: stop unconfirmed")
-    if process.archive() != archive:
+    if not _archive_matches(process, archive):
         raise ReaderError(f"{phase}: archive changed during stop")
     return instance.identity
 

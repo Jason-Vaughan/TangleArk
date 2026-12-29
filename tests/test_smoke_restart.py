@@ -294,6 +294,34 @@ def test_never_stops_foreign_instance(when):
     assert not any(event == "stop" for event, _ in process.events)
 
 
+@pytest.mark.parametrize("value", [bytearray(b"v1"), True, "", "  "])
+def test_invalid_baseline_prevents_start(value):
+    process = FakeProcess()
+    process.fingerprint = value
+    with pytest.raises(ReaderError, match="missing archive"):
+        simulate(8844, process, process.request, [])
+    assert not process.events
+
+
+@pytest.mark.parametrize("partial", [False, True])
+@pytest.mark.parametrize("identity", ["", "  ", True, bytearray(b"first")])
+def test_invalid_identity_refuses_cleanup(identity, partial):
+    process = FakeProcess()
+    process.identities = iter([identity])
+    start = process.start
+
+    def launch(owner, archive):
+        start(owner, archive)
+        if partial:
+            raise RuntimeError("partial start")
+
+    process.start = launch
+    with pytest.raises(ReaderError, match="before: refusing cleanup"):
+        simulate(8844, process, process.request, [])
+    assert [event for event, _ in process.events] == ["start"]
+    assert process.active is not None
+
+
 def test_partial_start_cleanup():
     process = FakeProcess()
     start = process.start
@@ -306,6 +334,42 @@ def test_partial_start_cleanup():
     with pytest.raises(ReaderError, match="before: partial start"):
         simulate(8844, process, process.request, [])
     assert [event for event, _ in process.events] == ["start", "stop"]
+
+
+class StringAlias(str):
+    pass
+
+
+@pytest.mark.parametrize("when", ["request", "stop"])
+def test_equal_non_plain_fingerprint_rejected(when):
+    process = FakeProcess()
+    original = getattr(process, when)
+
+    def replace(*args):
+        process.fingerprint = StringAlias(process.fingerprint)
+        return original(*args)
+
+    setattr(process, when, replace)
+    with pytest.raises(ReaderError, match="before: archive changed"):
+        simulate(8844, process, process.request, [])
+    assert process.active is None
+    assert not process.transcripts["second"].urls
+
+
+@pytest.mark.parametrize("field", ["owner", "identity", "archive"])
+def test_equal_replacement_requires_valid_fields(field):
+    process = FakeProcess()
+
+    def replace(instance, url):
+        values = vars(instance).copy()
+        values[field] = StringAlias(values[field])
+        process.active = Serving(**values)
+        return process.request(instance, url)
+
+    with pytest.raises(ReaderError, match="before: refusing cleanup"):
+        simulate(8844, process, replace, [])
+    assert len(process.transcripts["first"].urls) == 1
+    assert not any(event == "stop" for event, _ in process.events)
 
 
 @pytest.mark.parametrize("when", ["mount", "request", "stop"])

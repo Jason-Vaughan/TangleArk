@@ -17,9 +17,11 @@ from tangleark.uninstall import (
     Endpoint,
     Installation,
     Inventory,
+    SettingsEvidence,
     Target,
     Unit,
     classify_preview,
+    parse_settings_evidence,
     read_settings_evidence,
     write_preview,
 )
@@ -665,3 +667,172 @@ def test_settings_races_release_every_descriptor(settings_tree, monkeypatch, eve
         assert failed_close
         assert capsys.readouterr() == ("", "")
         assert read_settings_evidence(target) is not None
+
+
+_AUTHORITIES = {
+    "COMPOSE_PROJECT": "ark-1",
+    "RELEASE_INSTALLED_AT": STAMP,
+    "RUNTIME_MODE": "offline",
+    "ARCHIVE_PATH": ARCHIVE,
+    "STAGING_PATH": STAGING,
+    "STATUS_PATH": STATUS,
+    "DANGEROUS_BIND_ADDRESS_OVERRIDE": "127.0.0.1",
+    "PORT": "9123",
+}
+
+
+def _evidence(fields=None, extra=b""):
+    fields = _AUTHORITIES if fields is None else fields
+    data = "".join(f"TANGLEARK_{key}={value}\n" for key, value in fields.items())
+    return SettingsEvidence("c" * 64, data.encode() + extra)
+
+
+def test_parse_private_settings(monkeypatch, capsys):
+    def deny(*args, **kwargs):
+        pytest.fail("unexpected host operation")
+
+    evidence = _evidence(
+        extra=(
+            b'# synthetic\n\nTANGLEARK_COMPOSE_COMMAND="/private/do-not-print compose"\n'
+            b"TANGLEARK_HOSTNAME=localhost\nTANGLEARK_CONTENT_HOSTNAME=content.localhost\n"
+            b"TANGLEARK_BROWSER_MANAGER_URL=http://localhost:9123/settings/\n"
+            b"TANGLEARK_BROWSER_CONTENT_ORIGIN=http://content.localhost:9123\n"
+            b"TANGLEARK_MANAGER_ORIGIN=http://localhost:9123\n"
+            b'TANGLEARK_MANAGER_RELOAD_COMMAND="sudo -n docker compose restart kiwix"\n'
+        )
+    )
+    with monkeypatch.context() as patch:
+        for name in ("builtins.open", "os.open", "os.system", "subprocess.Popen", "socket.socket"):
+            patch.setattr(name, deny)
+        parsed = parse_settings_evidence(evidence)
+        assert parsed is not None
+        assert parsed == parse_settings_evidence(evidence)
+        assert parse_settings_evidence(_evidence(extra=b"TANGLEARK_PORT=do-not-print\n")) is None
+    assert parsed.fingerprint == evidence.fingerprint
+    assert (parsed.project, parsed.installed_at, parsed.mode) == ("ark-1", STAMP, "offline")
+    assert (parsed.archive, parsed.staging, parsed.status) == (ARCHIVE, STAGING, STATUS)
+    assert (parsed.address, parsed.port) == ("127.0.0.1", 9123)
+    assert "do-not-print" not in repr(parsed) + repr(evidence)
+    assert ARCHIVE not in repr(parsed)
+    assert capsys.readouterr() == ("", "")
+
+
+def test_parse_pinned_settings(settings_tree):
+    target, path = settings_tree
+    path.write_bytes(
+        _evidence(
+            dict(
+                _AUTHORITIES,
+                RUNTIME_MODE="online",
+                ARCHIVE_PATH='"/archive files"',
+                RELEASE_INSTALLED_AT="2026-01-02T12:34:56.123456Z",
+                DANGEROUS_BIND_ADDRESS_OVERRIDE="::1",
+                PORT="65535",
+            )
+        ).contents
+    )
+    evidence = read_settings_evidence(target)
+    parsed = parse_settings_evidence(evidence)
+    assert parsed is not None
+    assert (parsed.archive, parsed.address, parsed.mode) == ("/archive files", "::1", "online")
+    assert read_settings_evidence(target) == evidence
+
+
+@pytest.mark.parametrize("key", _AUTHORITIES)
+def test_require_exactly_one_authority(key):
+    fields = _AUTHORITIES.copy()
+    original = fields.pop(key)
+    assert parse_settings_evidence(_evidence(fields)) is None
+    for value in ("", original, "other"):
+        assert (
+            parse_settings_evidence(_evidence(extra=f"TANGLEARK_{key}={value}\n".encode())) is None
+        )
+
+
+@pytest.mark.parametrize(
+    ("key", "invalid"),
+    [
+        ("COMPOSE_PROJECT", ["-ark", "A", "a.b", "a" * 64]),
+        (
+            "RELEASE_INSTALLED_AT",
+            [
+                "2026-01-01",
+                "2026-02-29T00:00:00Z",
+                STAMP[:-6],
+                "2026-01-01T00:00:00+00:60",
+                STAMP + "Z",
+            ],
+        ),
+        ("RUNTIME_MODE", ["Online", "auto", "offline "]),
+        (
+            "ARCHIVE_PATH",
+            [
+                "/",
+                "relative",
+                "//root",
+                "/a//b",
+                "/a/./b",
+                "/a/../b",
+                "/a/",
+                "/storage",
+                STATUS,
+                STAGING + "/nested",
+                "/a$HOME",
+                "/a\\b",
+                "/" + "x" * 256,
+            ],
+        ),
+        ("STATUS_PATH", [ARCHIVE + "/data", '"/a "']),
+        ("STAGING_PATH", [ARCHIVE, "/staging/.."]),
+        (
+            "DANGEROUS_BIND_ADDRESS_OVERRIDE",
+            [
+                "localhost",
+                "::",
+                "0.0.0.0",
+                "224.0.0.1",
+                "8.8.8.8",
+                "::ffff:127.0.0.1",
+                "fe80::1%dev",
+            ],
+        ),
+        ("PORT", ["", "0", "65536", "080", "+80", "\uff18\uff10", "1" * 4000]),
+    ],
+)
+def test_refuse_invalid_authorities(key, invalid):
+    for value in invalid:
+        assert parse_settings_evidence(_evidence({**_AUTHORITIES, key: value})) is None
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        b"\xff",
+        b"#\x00",
+        b"#\x1b",
+        b"#\r\n",
+        b"bad line",
+        b"COMPOSE_FILE=/other",
+        b"export TANGLEARK_PORT=1",
+        b"TANGLEARK_PORT =80",
+        b" TANGLEARK_PORT=80",
+        b"TANGLEARK_HOSTNAME=x\nTANGLEARK_HOSTNAME=x",
+        b'TANGLEARK_HOSTNAME="unclosed',
+        b"TANGLEARK_HOSTNAME=a # comment",
+        b'TANGLEARK_HOSTNAME="a"junk',
+        b"TANGLEARK_COMPOSE_COMMAND=$(do-not-print)",
+        b"TANGLEARK_HOSTNAME=`id`",
+        b"TANGLEARK_MANAGER_RELOAD_COMMAND=run;bad",
+        b"#" * 4097,
+        b"#\n" * 32768,
+    ],
+)
+def test_reject_ambiguous_files(extra, capsys):
+    assert parse_settings_evidence(_evidence(extra=extra)) is None
+    assert capsys.readouterr() == ("", "")
+
+
+def test_refuse_invalid_evidence():
+    assert parse_settings_evidence(None) is None
+    assert parse_settings_evidence(replace(_evidence(), fingerprint="do-not-print")) is None
+    assert parse_settings_evidence(replace(_evidence(), contents=bytearray())) is None

@@ -613,11 +613,15 @@ def test_settings_refuse_linked_directories(settings_tree, depth):
     assert read_settings_evidence(target) is None
 
 
-@pytest.mark.parametrize("event", ["replace", "root", "deploy", "short", "interrupt", "error"])
-def test_settings_races_release_every_descriptor(settings_tree, monkeypatch, event):
+@pytest.mark.parametrize(
+    "event",
+    ["replace", "root", "deploy", "short", "interrupt", "error", "close", "interrupt-close"],
+)
+def test_settings_races_release_every_descriptor(settings_tree, monkeypatch, event, capsys):
     target, path = settings_tree
     original_open, original_read, original_close = os.open, os.read, os.close
     live = set()
+    failed_close = False
 
     def track(*args, **kwargs):
         fd = original_open(*args, **kwargs)
@@ -625,14 +629,20 @@ def test_settings_races_release_every_descriptor(settings_tree, monkeypatch, eve
         return fd
 
     def close(fd):
+        nonlocal failed_close
         live.remove(fd)
         original_close(fd)
+        if event in ("close", "interrupt-close") and not failed_close:
+            failed_close = True
+            raise OSError(SECRET)
 
     def race(fd, size):
         data = original_read(fd, size)
+        if event == "close":
+            return data
         if event == "short":
             return data[:-1]
-        if event == "interrupt":
+        if event in ("interrupt", "interrupt-close"):
             raise KeyboardInterrupt
         if event == "error":
             raise OSError(SECRET)
@@ -645,9 +655,13 @@ def test_settings_races_release_every_descriptor(settings_tree, monkeypatch, eve
         patch.setattr(os, "open", track)
         patch.setattr(os, "close", close)
         patch.setattr(os, "read", race)
-        if event == "interrupt":
+        if event in ("interrupt", "interrupt-close"):
             with pytest.raises(KeyboardInterrupt):
                 read_settings_evidence(target)
         else:
             assert read_settings_evidence(target) is None
     assert not live
+    if event in ("close", "interrupt-close"):
+        assert failed_close
+        assert capsys.readouterr() == ("", "")
+        assert read_settings_evidence(target) is not None

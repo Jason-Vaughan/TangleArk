@@ -199,17 +199,27 @@ def _read_settings(target: Target) -> SettingsEvidence:
         or not _path(target.root)
     ):
         raise ValueError
+    close_failed = False
+
+    def close_once(descriptor: int) -> None:
+        """Defer close errors so cleanup cannot mask a pending interruption."""
+        nonlocal close_failed
+        try:
+            os.close(descriptor)
+        except OSError:
+            close_failed = True
+
     flags = os.O_RDONLY | os.O_NOFOLLOW
     with ExitStack() as stack:
         parent = os.open("/", flags | os.O_DIRECTORY)
-        stack.callback(os.close, parent)
+        stack.callback(close_once, parent)
         entries = []
         components = (*PurePosixPath(target.root).parts[1:], "deploy")
         if len(components) > 128:
             raise ValueError
         for index, name in enumerate(components):
             child = os.open(name, flags | os.O_DIRECTORY, dir_fd=parent)
-            stack.callback(os.close, child)
+            stack.callback(close_once, child)
             info = os.fstat(child)
             selected = index >= len(components) - 2
             if selected and (info.st_uid != target.uid or info.st_mode & 0o022):
@@ -227,7 +237,7 @@ def _read_settings(target: Target) -> SettingsEvidence:
         ):
             raise ValueError
         fd = os.open(".env", flags | os.O_NONBLOCK | os.O_NOCTTY, dir_fd=parent)
-        stack.callback(os.close, fd)
+        stack.callback(close_once, fd)
         if _identity(os.fstat(fd)) != _identity(before):
             raise ValueError
         contents = os.read(fd, before.st_size + 1)
@@ -249,7 +259,9 @@ def _read_settings(target: Target) -> SettingsEvidence:
             chain.append((original.st_dev, original.st_ino, original.st_uid, original.st_mode))
         digest = hashlib.sha256(repr((target.root, chain, _identity(before))).encode())
         digest.update(contents)
-        return SettingsEvidence(digest.hexdigest(), contents)
+    if close_failed:
+        raise ValueError
+    return SettingsEvidence(digest.hexdigest(), contents)
 
 
 def read_settings_evidence(target: Target) -> SettingsEvidence | None:

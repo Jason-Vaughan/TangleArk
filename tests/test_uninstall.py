@@ -1,6 +1,7 @@
 """Synthetic evidence and isolated temporary files. No Docker or systemd."""
 
 import os
+import stat
 from dataclasses import replace
 from functools import partial
 from io import StringIO
@@ -21,6 +22,7 @@ from tangleark.uninstall import (
     SettingsEvidence,
     Target,
     Unit,
+    _trusted_directory,
     classify_preview,
     parse_settings_evidence,
     read_settings_evidence,
@@ -183,6 +185,15 @@ def test_complete_repeatable_inventory(mode, overlay, monkeypatch):
     assert any("restart" in w for w in result.warnings)
     for preserved in ("rollback", "trash", "hard links", "partial downloads", "settings"):
         assert preserved in " ".join(result.retained)
+
+
+@pytest.mark.parametrize("field", ["archive", "staging", "status"])
+@pytest.mark.parametrize("prefix", ["/storage", "/alternate"])
+def test_preview_rejects_software_storage_overlap(field, prefix):
+    first = inventory()
+    overrides = {"status": prefix + "/status", field: prefix + "/software"}
+    item = replace(first.installation, **overrides)
+    refused(replace(first, installation=item), "Unsafe or mismatched installation paths")
 
 
 def test_caddy_network_order_can_change_between_reads():
@@ -538,6 +549,99 @@ def settings_tree(tmp_path):
     return replace(TARGET, root=str(root), uid=os.getuid()), path
 
 
+def test_settings_requires_exact_target_before_access(settings_tree, monkeypatch):
+    target, _ = settings_tree
+
+    class Derived(Target):
+        pass
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "open", lambda *a, **kw: pytest.fail("unexpected open"))
+        assert read_settings_evidence(object()) is None
+        assert read_settings_evidence(Derived(target.root, target.uid, target.config_root)) is None
+
+
+@pytest.mark.parametrize("credential", ["getuid", "geteuid"])
+def test_settings_rejects_mismatched_credentials(settings_tree, monkeypatch, credential):
+    target, _ = settings_tree
+    with monkeypatch.context() as patch:
+        patch.setattr(os, credential, lambda: target.uid + 1)
+        patch.setattr(os, "open", lambda *a, **kw: pytest.fail("unexpected open"))
+        assert read_settings_evidence(target) is None
+
+
+@pytest.mark.parametrize(
+    ("owner", "mode", "ancestor", "selected"),
+    [
+        (0, 0o755, True, False),
+        (0, 0o775, False, False),
+        (0, 0o1777, True, False),
+        (1000, 0o700, True, True),
+        (1000, 0o1777, False, False),
+        (1001, 0o755, False, False),
+        (1001, 0o1777, False, False),
+    ],
+)
+def test_settings_ancestor_policy(owner, mode, ancestor, selected):
+    info = os.stat_result((stat.S_IFDIR | mode, 1, 1, 1, owner, 0, 0, 0, 0, 0))
+    assert _trusted_directory(info, 1000, selected=False) is ancestor
+    assert _trusted_directory(info, 1000, selected=True) is selected
+
+
+@pytest.mark.parametrize("mode", [0o770, 0o707])
+def test_settings_rejects_writable_ancestor_before_read(settings_tree, monkeypatch, mode):
+    target, path = settings_tree
+    ancestor = path.parents[2]
+    ancestor.chmod(mode)
+    # Even a replacement containing an otherwise valid private tree is unsafe.
+    root = path.parents[1]
+    root.rename(ancestor / "original")
+    path.parent.mkdir(parents=True, mode=0o700)
+    path.write_bytes(b"PRIVATE=substitute\n")
+    path.chmod(0o600)
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "read", lambda *a: pytest.fail("unsafe read"))
+        assert read_settings_evidence(target) is None
+
+
+@pytest.mark.parametrize("component", ["filesystem", "ancestor"])
+def test_settings_rejects_foreign_directory_before_read(settings_tree, monkeypatch, component):
+    target, path = settings_tree
+    ancestor = path.parents[2].stat()
+    fstat = os.fstat
+    first = True
+
+    def foreign(fd):
+        nonlocal first
+        info = fstat(fd)
+        substitute = first if component == "filesystem" else os.path.samestat(info, ancestor)
+        first = False
+        if substitute:
+            fields = list(info)
+            fields[stat.ST_UID] = target.uid + 1
+            return os.stat_result(fields)
+        return info
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fstat", foreign)
+        patch.setattr(os, "read", lambda *a: pytest.fail("unsafe read"))
+        assert read_settings_evidence(target) is None
+
+
+def test_settings_rechecks_ancestor_after_read(settings_tree, monkeypatch):
+    target, path = settings_tree
+    read = os.read
+
+    def change_mode(fd, size):
+        data = read(fd, size)
+        path.parents[2].chmod(0o770)
+        return data
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "read", change_mode)
+        assert read_settings_evidence(target) is None
+
+
 def test_settings_fingerprint_and_redaction(settings_tree):
     target, path = settings_tree
     original = path.read_bytes()
@@ -805,6 +909,26 @@ def test_require_exactly_one_authority(key):
 def test_refuse_invalid_authorities(key, invalid):
     for value in invalid:
         assert parse_settings_evidence(_evidence({**_AUTHORITIES, key: value})) is None
+
+
+@pytest.mark.parametrize(
+    ("field", "path"),
+    [
+        ("ARCHIVE_PATH", "/srv/software"),
+        ("ARCHIVE_PATH", "/srv/software/data"),
+        ("STAGING_PATH", "/srv/software"),
+        ("STAGING_PATH", "/srv/software/partial"),
+        ("STATUS_PATH", "/srv/software"),
+    ],
+)
+def test_settings_refuse_overlap_with_derived_software_root(field, path):
+    values = {**_AUTHORITIES, "STATUS_PATH": "/srv/status", field: path}
+    assert parse_settings_evidence(_evidence(values)) is None
+
+
+def test_software_prefix_is_not_a_path_collision():
+    values = {**_AUTHORITIES, "ARCHIVE_PATH": "/storage/software-archive"}
+    assert parse_settings_evidence(_evidence(values)) is not None
 
 
 @pytest.mark.parametrize(

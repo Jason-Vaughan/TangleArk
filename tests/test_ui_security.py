@@ -1768,9 +1768,12 @@ def test_unified_libraries_drawer_runs_direct_actions_and_gates_capabilities() -
           document.body.dataset.drawerMetadata = cooking.querySelector(
             ".library-card-meta"
           ).textContent;
-          Array.from(cooking.querySelectorAll("button"))
-            .find((button) => button.textContent === "Install").click();
-          setTimeout(() => {
+          // Observe the running render before another status poll can report success.
+          // A fixed virtual-time delay can miss it when HTTP responses arrive late.
+          const progress = document.querySelector("#library-operation-progress");
+          const running = new MutationObserver(() => {
+            if (progress.hidden) return;
+            running.disconnect();
             document.body.dataset.drawerCredentialUi = String(Boolean(
               document.querySelector('#library-auth, input[type="password"]')
             ));
@@ -1789,7 +1792,10 @@ def test_unified_libraries_drawer_runs_direct_actions_and_gates_capabilities() -
             document.body.dataset.drawerCancel = String(Array.from(
               document.querySelectorAll('[data-library-id="practical_cooking"] button')
             ).some((button) => button.textContent === "Cancel"));
-          }, 1400);
+          });
+          running.observe(progress, {attributes: true, attributeFilter: ["hidden"]});
+          Array.from(cooking.querySelectorAll("button"))
+            .find((button) => button.textContent === "Install").click();
           // Wait for the install to finish before checking for new titles, then
           // let that refresh finish before starting a second catalog mutation.
           setTimeout(async () => {

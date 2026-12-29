@@ -130,6 +130,8 @@ class Unit:
 
 @dataclass(frozen=True, repr=False)
 class StorageBinding:
+    """Identity and coverage of one bounded storage observation."""
+
     target: Target
     checkout: str
     settings: str
@@ -145,6 +147,8 @@ class StorageBinding:
 
 @dataclass(frozen=True, repr=False)
 class StorageObject:
+    """Pinned filesystem object with all accounted names in its backing space."""
+
     key: str
     space: str  # Stable filesystem and subvolume identity
     inode: int
@@ -160,6 +164,8 @@ class StorageObject:
 
 @dataclass(frozen=True, repr=False)
 class Mount:
+    """Namespace-local mount and its filesystem-relative origin."""
+
     namespace: str
     key: str
     parent: str | None
@@ -172,6 +178,8 @@ class Mount:
 
 @dataclass(frozen=True, repr=False)
 class StorageRole:
+    """Pinned walk and recheck for a protected path or its existing parent."""
+
     name: str
     path: str
     walk: tuple[tuple[str, str], ...]  # Object and mount from / through leaf or parent
@@ -181,6 +189,8 @@ class StorageRole:
 
 @dataclass(frozen=True, repr=False)
 class Consumer:
+    """Retained binding and optional active mount view of a resource."""
+
     resource: str
     state: str
     role: str
@@ -193,6 +203,8 @@ class Consumer:
 
 @dataclass(frozen=True, repr=False)
 class StorageEvidence:
+    """Synthetic storage graph for one preview read."""
+
     binding: StorageBinding
     objects: tuple[StorageObject, ...]
     mounts: tuple[Mount, ...]
@@ -665,7 +677,7 @@ def _bindings(item: Installation, name: str) -> tuple[str, ...]:
             item.status,
             item.mode,
         )
-    return (*common, item.status, _software_root(item.status))
+    return (*common, item.status, _software_root(item.status), _role_paths(item)["key"])
 
 
 def _unit_errors(item: Installation, unit: Unit) -> list[str]:
@@ -932,7 +944,8 @@ def _role_paths(item: Installation) -> dict[str, str]:
     return paths
 
 
-_TREES = {"archive", "staging", "status", "software", "trust", "deploy-trust"}
+_MUTABLE = {"archive", "staging", "status", "software"}
+_TREES = _MUTABLE | {"trust", "deploy-trust"}
 _ANCHORS = {"checkout", "deploy"}
 
 
@@ -971,7 +984,22 @@ def _objects(rows, uid):
             origin = obj.space, _physical_path(location)
             _require(origin not in locations)
             locations[origin] = obj
+    # Link names can add locations outside the explicit role walks. Check
+    # after indexing so a later row cannot hide a file above an earlier one.
+    for space, path in locations:
+        for parent in path.parents:
+            ancestor = locations.get((space, parent))
+            _require(ancestor is None or ancestor.kind == "directory")
     return locations
+
+
+def _require_access(obj: StorageObject, uid: int, required: int) -> None:
+    # No group membership evidence. For root-owned inputs require the
+    # requested bits in both possible non-owner classes.
+    mask = required << 6 if obj.uid == uid else (required << 3) | required
+    _require(obj.mode & mask == mask)
+    if required & 0o2:
+        _require(uid in obj.writers)
 
 
 def _cover(mounts, path):
@@ -997,7 +1025,7 @@ def _mount_graph(rows, host, paths):
         _require(identity not in mounts)
         mounts[identity] = m
         if m.namespace != host:
-            _require(m.parent is None and m.access == "ro")
+            _require(m.parent is None)
             continue
         _require(point not in host_mounts)
         host_mounts[point] = m
@@ -1006,6 +1034,8 @@ def _mount_graph(rows, host, paths):
             roots[m.space] = point
     root = host_mounts[PurePosixPath("/")]
     _require(root.parent is None and root.origin == "/")
+    checkout = PurePosixPath(paths["checkout"])
+    tree_roots = {PurePosixPath(paths[n]) for n in _TREES & paths.keys()}
     for point, m in host_mounts.items():
         if m == root:
             continue
@@ -1013,11 +1043,13 @@ def _mount_graph(rows, host, paths):
         # No nested, file or unaccounted mounts. Dedicated filesystems may
         # cover a shared ancestor. Bind sources must remain directly visible.
         _require(any(PurePosixPath(p).is_relative_to(point) for p in paths.values()))
+        if checkout in point.parents:
+            _require(point in tree_roots)
         for name, path in paths.items():
             if name not in _ANCHORS and point.is_relative_to(path):
                 _require(name in _TREES and point == PurePosixPath(path))
         if m.origin != "/":
-            _require(any(paths[n] == m.point for n in _TREES & paths.keys()))
+            _require(point in tree_roots)
             source = roots[m.space] / m.origin[1:]
             _require(_cover(host_mounts, source).point == str(roots[m.space]))
             _require(not any(p.is_relative_to(source) for p in host_mounts))
@@ -1061,17 +1093,25 @@ def _walk_roles(rows, item, paths, host_mounts, locations, binding):
             used.add(origin)
             if current != path or absent or role.name in _TREES | _ANCHORS:
                 _require(obj.kind == "directory")
+                _require_access(obj, item.target.uid, 0o1)
             else:
                 _require(obj.kind == "file" and obj.links == 1)
+                _require_access(obj, item.target.uid, 0o4)
             # Include hidden backing ancestry above the root of a bind.
             if current == PurePosixPath(mount.point):
                 for parent in origin[1].parents:
                     ancestor = origin[0], parent
                     _require(locations[ancestor].kind == "directory")
+                    _require_access(locations[ancestor], item.target.uid, 0o1)
                     used.add(ancestor)
         _require(not obj.mode & 0o022)
         if role.name in _TREES | _ANCHORS | {"settings"}:
             _require(obj.uid == item.target.uid)
+        if role.name == "checkout":
+            _require_access(obj, item.target.uid, 0o5)
+        if role.name in _MUTABLE:
+            _require(mount.access == "rw")
+            _require_access(obj, item.target.uid, 0o7)
         if role.name == "settings":
             _require(
                 obj.mode == 0o600
@@ -1119,9 +1159,11 @@ def _check_consumers(snapshot, rows, leaves, paths, locations, mounts, host_moun
         if unit.name == TIMER:
             continue
         names = ("checkout", "settings", "status")
-        names += ("collections", "archive", "staging") if unit.name == MANAGER else ("software",)
+        names += (
+            ("collections", "archive", "staging") if unit.name == MANAGER else ("software", "key")
+        )
         for name in names:
-            access = "rw" if name in {"archive", "staging", "status", "software"} else "ro"
+            access = "rw" if name in _MUTABLE else "ro"
             expected[unit.name, name] = unit.state, paths[name], access
 
     namespaces = {}
@@ -1137,13 +1179,17 @@ def _check_consumers(snapshot, rows, leaves, paths, locations, mounts, host_moun
             continue
         _require(type(row.view) is tuple and len(row.view) == 2)
         mount = mounts[row.view]
-        if state == "active":
+        _require(namespaces.setdefault(row.resource, mount.namespace) == mount.namespace)
+        if mount.namespace == host:
+            # A unit can share the host view. Containers always need their
+            # own exact read-only binds, even for a read-only host source.
+            _require(state == "active" and row.resource == MANAGER)
             _require(mount == _cover(host_mounts, PurePosixPath(dest)))
             _require(access == "ro" or mount.access == "rw")
         else:
             unused.remove(row.view)
-            _require(namespaces.setdefault(row.resource, mount.namespace) == mount.namespace)
-            _require(mount.point == dest and (mount.space, PurePosixPath(mount.origin)) == origin)
+            _require(mount.access == access and mount.point == dest)
+            _require((mount.space, PurePosixPath(mount.origin)) == origin)
     _require(not unused and not expected and len(set(namespaces.values())) == len(namespaces))
 
 

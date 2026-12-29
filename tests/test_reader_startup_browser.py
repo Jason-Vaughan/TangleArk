@@ -4,7 +4,7 @@ The control serves the unmodified local index. Reader baselines use the exact fi
 Only the explicitly synthetic scenarios install hooks. No DevTools TCP listener.
 
 Point READER_CHROMIUM at a local Chromium executable (prefer chrome-headless-shell).
-Use READER_LOOPBACK_ONLY=1 to attest an externally isolated runner. For an explicitly
+Opt in with READER_LOOPBACK_ONLY=1 to attest an externally isolated runner. For an explicitly
 authorized functional run without that assurance, READER_SUPPLEMENTAL=1 still enforces
 the rejecting proxy and strict ledgers. Neither proxy nor flags prove OS isolation.
 READER_TEST_PORT and READER_DENY_PORT may specify reserved local ports, otherwise
@@ -38,8 +38,8 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
-READER = (ROOT / "tests/fixtures/reader_startup.html").read_bytes()
-LOCAL = (ROOT / "deploy/ui/index.html").read_bytes()
+READER = ROOT / "tests/fixtures/reader_startup.html"
+LOCAL = ROOT / "deploy/ui/index.html"
 INERT = b'<!doctype html><link rel="icon" href="data:,"><p id="away">Away</p>'
 CATALOG = "/reader/v1/catalog"
 ATOM = "/catalog/v2/entries?count=-1"
@@ -266,6 +266,9 @@ class _Handler(BaseHTTPRequestHandler):
             row["bytes"] = len(reply.body)
             row["hold"] = reply.hold
             row["status"] = reply.status
+            row["mime"] = reply.mime
+            row["truncate"] = reply.truncate
+            row["omit_length"] = reply.omit_length
             row["digest"] = _sha(reply.body)
             row["csp"] = _csp(reply.body) if reply.mime.startswith("text/html") else None
         try:
@@ -348,7 +351,12 @@ class _Proxy(ThreadingHTTPServer):
                 assert line.split()[:2] == [method.encode(), target.encode()]
 
 
-def _browser_command(profile, server, proxy):
+def _browser_executable():
+    """Require explicit opt-in before reading documents or allocating any runner resources."""
+    if os.getenv("READER_LOOPBACK_ONLY") != "1":
+        if os.getenv("READER_SUPPLEMENTAL") != "1":
+            pytest.skip("requires explicit loopback isolation or supplemental functional opt-in")
+        print("Supplemental functional run. OS network isolation unverified.")
     if sys.platform not in {"darwin", "linux"}:
         pytest.skip("requires POSIX Chromium pipes on macOS or Linux")
     candidates = (
@@ -362,7 +370,11 @@ def _browser_command(profile, server, proxy):
     browser = next((p for p in candidates if p and Path(p).is_file()), None)
     if not browser:
         pytest.skip("local Chromium unavailable, no reader browser evidence")
-    command = [
+    return browser
+
+
+def _browser_command(browser, profile, server, proxy):
+    return [
         browser,
         "--headless",
         "--remote-debugging-pipe",
@@ -389,12 +401,6 @@ def _browser_command(profile, server, proxy):
         "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
         "about:blank",
     ]
-    isolated = sys.platform == "linux" and set(os.listdir("/sys/class/net")) == {"lo"}
-    if not isolated and os.getenv("READER_LOOPBACK_ONLY") != "1":
-        if os.getenv("READER_SUPPLEMENTAL") != "1":
-            pytest.skip("requires loopback isolation or explicit supplemental functional run")
-        print("Supplemental functional run. OS network isolation unverified.")
-    return command
 
 
 def _spawn(command, diagnostics):
@@ -601,9 +607,9 @@ _RECORDER = r"""
 """
 
 
-def _instrument(mode):
+def _instrument(mode, source):
     """Produce an independently hashed synthetic variant, never a test route."""
-    html = READER.decode()
+    html = source.decode()
     changes = {
         'refresh.addEventListener("click", load);': (
             'probe.attach(retire, allowedCharacter);\n  refresh.addEventListener("click", load);'
@@ -652,6 +658,52 @@ _VIEW = """
 """
 
 
+def _check_catalog_terminal(row, rid, statuses, received, failure, cancel_stage):
+    """Check the single CDP terminal against what this catalog request actually served."""
+    assert 0 <= received <= row["bytes"], (received, row)
+    if failure is not None:
+        assert failure["requestId"] == rid and not failure.get("blockedReason"), failure
+        assert not failure.get("corsErrorStatus"), failure
+    if cancel_stage:
+        assert row["hold"] == cancel_stage and row.get("cancel_id") == rid, row
+        assert statuses == ([] if cancel_stage == "headers" else [row["status"]]), statuses
+        assert received == (0 if cancel_stage == "headers" else row["bytes"] // 2)
+        assert failure and failure.get("canceled") is True, failure
+        assert failure["errorText"] == "net::ERR_ABORTED", failure
+        return
+
+    assert "cancel_id" not in row, row
+    if row["truncate"]:
+        assert "prefix" in row and "flush" not in row
+        assert statuses == [row["status"]] and received == row["bytes"] // 2
+        assert failure and not failure.get("canceled"), failure
+        assert failure["errorText"] == "net::ERR_CONTENT_LENGTH_MISMATCH", failure
+        return
+
+    assert "flush" in row, row
+    if row["status"] == 302:
+        # redirect:error fails before exposing the redirect response to fetch.
+        assert not statuses and received == 0
+        assert failure and not failure.get("canceled"), failure
+        assert failure["errorText"] == "net::ERR_FAILED", failure
+        return
+
+    assert statuses == [row["status"]], (statuses, row)
+    if failure is None:
+        assert received == row["bytes"], (received, row)
+        return
+
+    # The reader can retire on a rejected header, or on reading byte 8193.
+    # Decoding and JSON/schema validation require a complete, successful transport.
+    rejected_headers = (
+        row["status"] in (201, 403)
+        or row["mime"] == "text/plain"
+        or (not row["omit_length"] and row["bytes"] > 8192)
+    )
+    assert rejected_headers or (row["omit_length"] and received > 8192), failure
+    assert failure.get("canceled") is True and failure["errorText"] == "net::ERR_ABORTED", failure
+
+
 class _Page:
     def __init__(self, pipe, server, mode, script):
         self.pipe = pipe
@@ -662,7 +714,7 @@ class _Page:
         self.instrumented = bool(script)
         self.expected = {}
         self.paused = False
-        self.failures = set()
+        self.cancellations = {}
         self.activations = {}
         self.call = pipe.call
         version = self.call("Browser.getVersion", root=True)
@@ -736,14 +788,15 @@ class _Page:
                 return
         raise AssertionError(f"{self.pipe.action}: missing {label}")
 
-    def begin(self, action, *targets, failure=False):
+    def begin(self, action, *targets, cancel=None):
         assert action not in self.expected
         self.expected[action] = list(targets)
         self.pipe.action = action
         with self.server.lock:
             self.server.action = action
-        if failure:
-            self.failures.add(action)
+        if cancel is not None:
+            assert cancel.hold in ("headers", "body") and targets.count(CATALOG) == 1
+            self.cancellations[action] = cancel
 
     def catalog_request_id(self):
         [request] = [
@@ -753,9 +806,28 @@ class _Page:
         ]
         return request["requestId"]
 
+    def wait_for_prefix(self, held):
+        """Observe the exact flushed prefix in Chromium before truncation or cancellation."""
+        assert held.hold == "body" and held.reached.is_set() and not held.release.is_set()
+        rid = self.catalog_request_id()
+        size = len(held.body) // 2
+        self.wait(
+            lambda: (
+                sum(
+                    p["dataLength"]
+                    for p in self.events("Network.dataReceived")
+                    if p["requestId"] == rid
+                )
+                == size
+            ),
+            f"browser prefix {rid} ({size} bytes)",
+        )
+        print("Confirmed prefix", self.pipe.action, rid, size)
+
     def release_after_cancel(self, held):
         action = self.pipe.action
-        assert action in self.failures and held.reached.is_set() and not held.release.is_set()
+        assert self.cancellations[action] is held
+        assert held.reached.is_set() and not held.release.is_set()
         rid = self.catalog_request_id()
         self.wait(
             lambda: any(
@@ -993,7 +1065,7 @@ class _Page:
         if self.local:
             assert len(frames) == 1
         seen = {}
-        allowed_failures = set()
+        catalog_ids = {}
         network = []
         for action, method, p in self.pipe.events:
             if method != "Network.requestWillBeSent":
@@ -1006,8 +1078,9 @@ class _Page:
             url = request["url"]
             assert url.startswith(self.origin + "/"), url
             path = url[len(self.origin) :]
-            if action in self.failures and path == CATALOG:
-                allowed_failures.add(rid)
+            if path == CATALOG:
+                assert action not in catalog_ids
+                catalog_ids[action] = rid
             if path == "/favicon.ico":
                 assert p["type"] == "Other" and p["initiator"]["type"] == "other", p
             elif path in ("/", "/away") or path.startswith("/?"):
@@ -1033,9 +1106,9 @@ class _Page:
                 assert headers["cache-control"] == "no-store"
         for p in self.events("Network.loadingFailed"):
             rid = p["requestId"]
-            if p.get("blockedReason") or rid not in allowed_failures:
+            if p.get("blockedReason") or rid not in catalog_ids.values():
                 print("Terminal evidence", self._terminal_details(rid, rows))
-            assert not p.get("blockedReason") and rid in allowed_failures, p
+            assert not p.get("blockedReason") and rid in catalog_ids.values(), p
         wire = []
         for row in rows:
             assert row["method"] == "GET"
@@ -1062,7 +1135,7 @@ class _Page:
             if self.local:
                 assert Counter(actual) == Counter(expected)
             else:
-                assert actual == expected
+                assert actual == expected, (actual, expected)
         if self.instrumented:
             installed = set()
             attempts = []
@@ -1110,7 +1183,36 @@ class _Page:
             )
             served = Counter((r["action"], self.origin + r["target"], r["status"]) for r in rows)
             assert actual_status <= served
-            assert all("flush" in r or r["action"] in self.failures for r in rows)
+            failures = {p["requestId"]: p for p in self.events("Network.loadingFailed")}
+            for row in rows:
+                if row["target"] != CATALOG:
+                    assert "flush" in row, row
+                    continue
+                action = row["action"]
+                rid = catalog_ids[action]
+                statuses = [
+                    p["response"]["status"]
+                    for p in self.events("Network.responseReceived")
+                    if p["requestId"] == rid
+                ]
+                received = sum(
+                    p["dataLength"]
+                    for p in self.events("Network.dataReceived")
+                    if p["requestId"] == rid
+                )
+                cancel = self.cancellations.get(action)
+                try:
+                    _check_catalog_terminal(
+                        row,
+                        rid,
+                        statuses,
+                        received,
+                        failures.get(rid),
+                        cancel.hold if cancel else "",
+                    )
+                except AssertionError:
+                    print("Terminal evidence", self._terminal_details(rid, rows))
+                    raise
 
 
 @contextlib.contextmanager
@@ -1127,10 +1229,17 @@ def _serve(server):
 
 
 @contextlib.contextmanager
-def _scenario(mode="baseline"):
-    html, script = (LOCAL if mode == "local" else READER), ""
-    if mode not in ("baseline", "local"):
-        html, script = _instrument(mode)
+def _scenario(mode="baseline", *, unicode_parity=False):
+    browser = _browser_executable()
+    if unicode_parity:
+        assert unicodedata.unidata_version == "15.0.0", unicodedata.unidata_version
+    html, script = (LOCAL if mode == "local" else READER).read_bytes(), ""
+    if mode == "local":
+        assert hashlib.sha1(b"blob %d\0" % len(html) + html).hexdigest() == (
+            "aba3edcc6b2a83c83cad822dacc8fd9e9b900832"
+        )
+    elif mode != "baseline":
+        html, script = _instrument(mode, html)
     with (
         tempfile.TemporaryDirectory() as profile,
         tempfile.TemporaryFile() as diagnostics,
@@ -1139,7 +1248,7 @@ def _scenario(mode="baseline"):
     ):
         server.proxy = proxy
         proxy.preflight()
-        command = _browser_command(profile, server, proxy)
+        command = _browser_command(browser, profile, server, proxy)
         pipe = _Pipe(command, diagnostics.fileno())
         try:
             try:
@@ -1170,8 +1279,45 @@ def _scenario(mode="baseline"):
                 print("Browser history", page.trace())
             print("Events", [(a, m, p.get("requestId")) for a, m, p in pipe.events[-20:]])
             raise
-    # ThreadingHTTPServer joins its non-daemon handlers on close. Include late resets.
-    assert not server.errors, server.errors
+    # Both server_close calls have joined their non-daemon handlers. Only now are
+    # the proxy queue, request ledger and any disconnect records immutable.
+    assert proxy.attempts.empty(), ("late proxy request", list(proxy.attempts.queue))
+    page.audit(final=True)
+
+
+def test_no_browser_setup_without_opt_in(monkeypatch):
+    """Even loopback-only Linux must skip before reading the UI or binding sockets."""
+    monkeypatch.delenv("READER_SUPPLEMENTAL", raising=False)
+    monkeypatch.delenv("READER_LOOPBACK_ONLY", raising=False)
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(os, "listdir", lambda path: ["lo"])
+    monkeypatch.setattr(sys.modules[__name__], "LOCAL", None)
+    monkeypatch.setattr(sys.modules[__name__], "_Proxy", lambda: pytest.fail("proxy setup"))
+    with pytest.raises(pytest.skip.Exception, match="explicit loopback"), _scenario("local"):
+        pytest.fail("browser setup")
+
+
+@pytest.mark.parametrize("late", ["GET", "CONNECT", "wire"])
+def test_reject_observation_at_last_join(monkeypatch, late):
+    """Publish a synthetic observation only as the last server context exits."""
+    serve = _serve
+
+    @contextlib.contextmanager
+    def with_late_observation(server):
+        with serve(server):
+            yield server
+        if isinstance(server, _Proxy):
+            if late == "wire":
+                ledger = page.server.ledger
+                ledger.append({**ledger[-1], "target": "/late-wire"})
+            else:
+                server.attempts.put(f"{late} 127.0.0.1:1 HTTP/1.1".encode())
+
+    monkeypatch.setattr(sys.modules[__name__], "_serve", with_late_observation)
+    reason = "late-wire" if late == "wire" else "late proxy request"
+    with pytest.raises(AssertionError, match=reason), _scenario() as page:
+        page.begin("seed", "/away")
+        page.navigate("/away")
 
 
 def test_startup_refresh_reload():
@@ -1208,9 +1354,6 @@ def test_startup_refresh_reload():
 )
 def test_local_detector(case):
     """The known owner shell must trip the same monitor, even without the manager link."""
-    assert hashlib.sha1(b"blob %d\0" % len(LOCAL) + LOCAL).hexdigest() == (
-        "aba3edcc6b2a83c83cad822dacc8fd9e9b900832"
-    )
     with _scenario("local") as page:
         running = case == "operation"
         state = "preparing" if case == "transition" else "ready"
@@ -1383,7 +1526,7 @@ def test_denied_document(path):
 
 def test_unicode_and_fetch_contract():
     """Compare compact ranges for every code point, including unpaired surrogates."""
-    with _scenario("observe") as page:
+    with _scenario("observe", unicode_parity=True) as page:
         success = page.call("Network.setCookie", url=page.origin, name="sentinel", value="private")
         assert success["success"]
         page.server.enqueue(_Reply(_rows("Café")), _Reply(_rows("Café")))
@@ -1446,7 +1589,7 @@ def _invalid_cases():
     yield "denied", _Reply(b"{}", 403)
     yield "redirect", _Reply(b"", 302)
     yield "wrong status", _Reply(b"[]", 201)
-    yield "truncated", _Reply(_rows("title"), truncate=True)
+    yield "truncated", _Reply(_rows("title"), hold="body", truncate=True)
     yield "media", _Reply(b"[]", mime="text/plain")
     yield "utf8", _Reply(b'[{"id":"1","label":"\xff"}]')
     yield "stream limit", _Reply(b"[]".ljust(8193), omit_length=True)
@@ -1479,6 +1622,44 @@ def _invalid_cases():
         yield f"label {i}", _Reply(_json([first, {"id": "b", "label": bad}]))
 
 
+def test_complete_malformed_response_requires_successful_transport():
+    """Even all the bytes and HTTP 200 cannot substitute for loadingFinished."""
+    reply = dict(_invalid_cases())["id 0"]
+    size = len(reply.body)
+    row = dict(
+        bytes=size, status=reply.status, mime=reply.mime, truncate=False, omit_length=False, flush=1
+    )
+    abort = dict(requestId="r", canceled=True, errorText="net::ERR_ABORTED")
+    _check_catalog_terminal(row, "r", [200], size, None, "")
+    for statuses, received, failure in (
+        ([200], size, abort),
+        ([200], 0, abort),
+        ([403], size, None),
+        ([], size, None),
+        ([200], size - 1, None),
+    ):
+        with pytest.raises(AssertionError):
+            _check_catalog_terminal(row, "r", statuses, received, failure, "")
+
+
+def test_failures_must_match_their_catalog_case():
+    """Reject unrelated network errors, premature size failures and borrowed cancellations."""
+    row = dict(bytes=8193, status=200, mime="application/json", truncate=False, omit_length=True)
+    abort = dict(requestId="r", canceled=True, errorText="net::ERR_ABORTED")
+    reset = dict(requestId="r", canceled=False, errorText="net::ERR_CONNECTION_RESET")
+    with pytest.raises(AssertionError):
+        _check_catalog_terminal(dict(row, flush=1), "r", [200], 8192, abort, "")
+    with pytest.raises(AssertionError):
+        _check_catalog_terminal(dict(row, status=403, flush=1), "r", [403], 0, reset, "")
+    with pytest.raises(AssertionError):
+        _check_catalog_terminal(dict(row, truncate=True, prefix=1), "r", [200], 4096, reset, "")
+    with pytest.raises(AssertionError):
+        _check_catalog_terminal(dict(row, status=302, flush=1), "r", [], 0, abort, "")
+    held = dict(row, hold="headers", cancel_id="other")
+    with pytest.raises(AssertionError):
+        _check_catalog_terminal(held, "r", [], 0, abort, "headers")
+
+
 @pytest.mark.parametrize(
     ("case", "reply"), [pytest.param(case, reply, id=case) for case, reply in _invalid_cases()]
 )
@@ -1490,10 +1671,19 @@ def test_reject_entire_payload(case, reply):
         page.navigate()
         page.state(["Previous"])
         page.settle_requests()
-        page.begin(case, CATALOG, failure=True)
+        page.begin(case, CATALOG)
         page.click("#refresh")
+        if reply.truncate:
+            # Closing immediately can race CDP's dataReceived notification.
+            assert reply.reached.wait(TIMEOUT)
+            page.state(status="Loading")
+            page.wait_for_prefix(reply)
+            reply.release.set()
         page.state(status="Reader unavailable")
         page.settle_requests()
+        rid = page.catalog_request_id()
+        [request] = [r for r in page.trace() if r["id"] == rid]
+        print("Invalid refresh", case, rid, request.get("status"), request["result"])
         page.click("#refresh")
         page.state(status="Reader unavailable")
 
@@ -1516,7 +1706,7 @@ def test_real_back_navigation(deny):
 
         held = _Reply(_rows("B"), 403 if deny else 200, hold="headers")
         page.server.enqueue(held)
-        page.begin("back", CATALOG, failure=deny)
+        page.begin("back", CATALOG)
         page.call("Page.navigateToHistoryEntry", entryId=initial["id"])
         assert held.reached.wait(TIMEOUT)
         page.wait(lambda: page.events("Page.frameNavigated", "back"), "return navigation")
@@ -1568,19 +1758,12 @@ def test_native_deadline(stage):
         held = _Reply(_rows("Incomplete"), hold=stage)
         page.server.enqueue(held)
         page.pause()
-        page.begin("deadline", "/", CATALOG, failure=True)
+        page.begin("deadline", "/", CATALOG, cancel=held)
         page.navigate()
         assert held.reached.wait(TIMEOUT)
         page.state(status="Loading")
         if stage == "body":
-            rid = page.catalog_request_id()
-            page.wait(
-                lambda: any(
-                    p["requestId"] == rid and p["dataLength"] > 0
-                    for p in page.events("Network.dataReceived")
-                ),
-                "browser prefix",
-            )
+            page.wait_for_prefix(held)
         page.advance(5001)
         page.state(status="Reader unavailable")
         page.release_after_cancel(held)
@@ -1665,7 +1848,7 @@ def test_stale_cleanup_preserves_new_deadline():
         _report(page, "paused", stage="validated")
         _lifecycle(page, "pagehide")
         page.state(status="Reader unavailable")
-        page.begin("B", CATALOG, failure=True)
+        page.begin("B", CATALOG, cancel=second)
         _lifecycle(page, "pageshow")
         assert second.reached.wait(TIMEOUT)
         page.evaluate("probe.release(true)")

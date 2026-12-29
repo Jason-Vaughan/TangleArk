@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+import shlex
 import stat
 from collections.abc import Callable
 from contextlib import ExitStack
@@ -274,6 +275,138 @@ def read_settings_evidence(target: Target) -> SettingsEvidence | None:
         return _read_settings(target)
     except (OSError, ValueError, OverflowError):
         return None
+
+
+_REQUIRED = {
+    "COMPOSE_PROJECT",
+    "RELEASE_INSTALLED_AT",
+    "RUNTIME_MODE",
+    "ARCHIVE_PATH",
+    "STAGING_PATH",
+    "STATUS_PATH",
+    "DANGEROUS_BIND_ADDRESS_OVERRIDE",
+    "PORT",
+}
+# These setup fields never confer authority and must not reach the report.
+_OPTIONAL = {
+    "HOSTNAME",
+    "COMPOSE_COMMAND",
+    "BROWSER_CONTENT_ORIGIN",
+    "BROWSER_MANAGER_URL",
+    "CONTENT_HOSTNAME",
+    "MANAGER_ORIGIN",
+    "MANAGER_RELOAD_COMMAND",
+}
+
+
+@dataclass(frozen=True, repr=False)
+class DeploymentSettings:
+    """Private authorities only. The fingerprint binds them to the original read."""
+
+    fingerprint: str
+    project: str
+    installed_at: str
+    mode: str
+    archive: str
+    staging: str
+    status: str
+    address: str
+    port: int
+
+
+def _settings_fields(data: bytes) -> dict[str, str]:
+    if type(data) is not bytes or len(data) > _SETTINGS_LIMIT:
+        raise ValueError("Invalid settings size or type")
+    text = data.decode("utf-8")
+    values = {}
+    for line in text.split("\n"):
+        if len(line) > 4096 or not line.isprintable() or "\ufffd" in line:
+            raise ValueError("Invalid settings encoding or line")
+        if not line or line.startswith("#"):
+            continue
+        name, separator, value = line.partition("=")
+        if not separator:
+            raise ValueError("Missing settings separator")
+        key = name.removeprefix("TANGLEARK_")
+        if not name.startswith("TANGLEARK_") or key not in _REQUIRED | _OPTIONAL or key in values:
+            raise ValueError("Unexpected or duplicate deployment field")
+        quoted = len(value) >= 2 and value.startswith('"') and value.endswith('"')
+        if quoted:
+            value = value[1:-1]
+        elif " " in value or "#" in value or "'" in value:
+            raise ValueError("Ambiguous unquoted value")
+        if not value or value.strip() != value or any(c in value for c in '"\\$`;&|<>'):
+            raise ValueError("Invalid deployment value")
+        # Setup wraps paths containing literal apostrophes in double quotes.
+        # For ignored commands accept only whole tokens as encoded by shlex.join.
+        if "'" in value and key not in {"ARCHIVE_PATH", "STAGING_PATH", "STATUS_PATH"}:
+            if key not in {"COMPOSE_COMMAND", "MANAGER_RELOAD_COMMAND"}:
+                raise ValueError("Unexpected apostrophe")
+            tokens = shlex.split(value)
+            if not all(tokens) or shlex.join(tokens) != value:
+                raise ValueError("Ambiguous command quoting")
+        values[key] = value
+    if not _REQUIRED.issubset(values):
+        raise ValueError("Incomplete deployment settings")
+    return values
+
+
+def _storage_paths_valid(paths: tuple[str, ...]) -> bool:
+    seen: list[PurePosixPath] = []
+    for raw in paths:
+        if not _path(raw) or len(raw.encode()) >= 4096:
+            return False
+        path = PurePosixPath(raw)
+        if any(part.strip() != part or len(part.encode()) > 255 for part in path.parts):
+            return False
+        if any(path.is_relative_to(other) or other.is_relative_to(path) for other in seen):
+            return False
+        seen.append(path)
+    return True
+
+
+def parse_settings_evidence(evidence: SettingsEvidence) -> DeploymentSettings | None:
+    """Parse a bounded setup file as data. Never infer defaults or expose diagnostics.
+
+    The caller still needs independent filesystem, Compose and service checks.
+    Commands and browser settings are never returned or interpreted.
+    """
+    if (
+        type(evidence) is not SettingsEvidence
+        or type(evidence.fingerprint) is not str
+        or not re.fullmatch("[a-f0-9]{64}", evidence.fingerprint)
+    ):
+        return None
+    try:
+        values = _settings_fields(evidence.contents)
+        project = values["COMPOSE_PROJECT"]
+        mode = values["RUNTIME_MODE"]
+        stamp = values["RELEASE_INSTALLED_AT"]
+        address = values["DANGEROUS_BIND_ADDRESS_OVERRIDE"]
+        port = values["PORT"]
+        paths = (values["ARCHIVE_PATH"], values["STAGING_PATH"], values["STATUS_PATH"])
+        if (
+            not re.fullmatch("[a-z0-9][a-z0-9_-]{0,62}", project)
+            or mode not in ("online", "offline")
+            or not re.fullmatch(
+                r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}"
+                r"(?:\.[0-9]{1,6})?(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])",
+                stamp,
+            )
+            or datetime.fromisoformat(stamp).tzinfo is None
+            or not _storage_paths_valid(paths)
+            or "%" in address
+            # Observe existing publications only. No permission to bind is implied.
+            or _validated_bind(address, dangerous_bind_override=True) != address
+            or not re.fullmatch("[1-9][0-9]{0,4}", port)
+            or int(port) > 65535
+        ):
+            return None
+    except (ValueError, SetupError):
+        return None
+    return DeploymentSettings(
+        evidence.fingerprint, project, stamp, mode, *paths, address, int(port)
+    )
 
 
 def _installation_errors(target: Target, item: Installation) -> list[str]:

@@ -680,8 +680,12 @@ def _bindings(item: Installation, name: str) -> tuple[str, ...]:
     return (*common, item.status, _software_root(item.status), _role_paths(item)["key"])
 
 
+def _unit_source(item: Installation, name: str) -> str:
+    return item.target.config_root + "/tangleark-managed/" + name
+
+
 def _unit_errors(item: Installation, unit: Unit) -> list[str]:
-    source = item.target.config_root + "/tangleark-managed/" + unit.name
+    source = _unit_source(item, unit.name)
     errors = []
     if unit.direct_link_target != source or unit.fragment != source:
         errors.append(f"{unit.name} link or loaded fragment mismatch")
@@ -1107,7 +1111,7 @@ def _walk_roles(rows, item, paths, host_mounts, locations, binding):
         _require(not obj.mode & 0o022)
         if role.name in _TREES | _ANCHORS | {"settings"}:
             _require(obj.uid == item.target.uid)
-        if role.name == "checkout":
+        if role.name in _ANCHORS:
             _require_access(obj, item.target.uid, 0o5)
         if role.name in _MUTABLE:
             _require(mount.access == "rw")
@@ -1146,6 +1150,29 @@ def _walk_roles(rows, item, paths, host_mounts, locations, binding):
         )
         _require(all(PurePosixPath(p).is_relative_to(archive) for p in obj.locations))
     return leaves
+
+
+def _check_installation_files(item, paths, leaves, host_mounts):
+    # Each unit's direct target and loaded fragment must name the same file.
+    files = [
+        _physical_path(item.interpreter),
+        *(_physical_path(_unit_source(item, name)) for name in (MANAGER, HELPER, TIMER)),
+    ]
+    host_roles = {name: (None, PurePosixPath(path)) for name, path in paths.items()}
+    for roles, required in (
+        (host_roles, [(None, path) for path in files]),
+        (leaves, [_project(_cover(host_mounts, path), path) for path in files]),
+    ):
+        # A bind can hide a host conflict or introduce a backing conflict.
+        # Checkout and deploy can contain files but must remain directories.
+        occupied = list(roles.items())
+        for space, path in required:
+            for name, (other_space, other) in occupied:
+                if space == other_space:
+                    _require(not other.is_relative_to(path))
+                    if name not in _ANCHORS:
+                        _require(not path.is_relative_to(other))
+            occupied.append(("installation-file", (space, path)))
 
 
 def _check_consumers(snapshot, rows, leaves, paths, locations, mounts, host_mounts, host):
@@ -1220,6 +1247,7 @@ def _storage_snapshot(snapshot: Inventory):
     locations = _objects(evidence.objects, item.target.uid)
     mounts, host_mounts = _mount_graph(evidence.mounts, b.namespace, paths)
     leaves = _walk_roles(evidence.roles, item, paths, host_mounts, locations, b)
+    _check_installation_files(item, paths, leaves, host_mounts)
     _check_consumers(
         snapshot, evidence.consumers, leaves, paths, locations, mounts, host_mounts, b.namespace
     )

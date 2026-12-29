@@ -1397,6 +1397,20 @@ def test_backing_overlap(role, source):
     blocked(inventory(binds=((role, source),)))
 
 
+@pytest.mark.parametrize(
+    "required",
+    [PYTHON, *(TARGET.config_root + "/tangleark-managed/" + n for n in (MANAGER, HELPER, TIMER))],
+)
+def test_required_installation_files(required):
+    for conflict in (required, required + "/child", str(PurePosixPath(required).parent)):
+        blocked(inventory(archive=conflict))
+        blocked(inventory(binds=(("staging", conflict),)))
+    # The host conflict remains even when a bind redirects the entire tree.
+    blocked(inventory(archive=required, binds=(("archive", "/scratch/data"),)))
+    sibling = inventory(archive=required + "-archive", binds=(("staging", required + "-stage"),))
+    check_pair(sibling, sibling, allowed=True)
+
+
 def test_storage_links():
     good = inventory()
     locations = frozenset({ARCHIVE + "/data", ARCHIVE + "/active/data"})
@@ -1479,6 +1493,8 @@ def test_storage_object_trust_and_identity():
         (DEPLOY + "/.env", dict(inode=999)),
         (ROOT, dict(generation=5)),
         (ROOT, dict(mode=0o311)),
+        (DEPLOY, dict(mode=0o311)),
+        (DEPLOY, dict(mode=0o644)),
         (STAGING, dict(inode=good.storage.objects[index(ARCHIVE)].inode)),
     ):
         blocked(change_row(good, "objects", index(path), **mutation))

@@ -22,7 +22,7 @@ def _snapshot(root: Path) -> dict[Path, tuple[int, bytes | None]]:
     }
 
 
-@pytest.mark.parametrize("interruption", ["wrong-root", "failed-health"])
+@pytest.mark.parametrize("interruption", ["wrong-root", "failed-deploy", "failed-health"])
 def test_recovery_preserves_install_settings_and_independent_backup_on_retry(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, interruption: str
 ) -> None:
@@ -36,6 +36,9 @@ def test_recovery_preserves_install_settings_and_independent_backup_on_retry(
         directory.mkdir(parents=True, mode=0o700)
     (prior / "deploy/compose.yaml").write_bytes(b"services: {}\n")
     (prior / "collections.yaml").write_bytes(b"collections: []\n")
+    library = prior / "library"
+    library.mkdir()
+    (library / "book.epub").write_bytes(b"synthetic prior library content")
     env = config / "deploy.env"
     env.write_bytes(b"ARCHIVE_HOST=archive.invalid\n")
     env.chmod(0o600)
@@ -71,12 +74,20 @@ def test_recovery_preserves_install_settings_and_independent_backup_on_retry(
     }
     journal.write_text(json.dumps(record), encoding="utf-8")
 
+    evidence = (journal, anchor, unit_backup, target)
+    saved_evidence = [_snapshot(path) for path in evidence]
+
     deploy, health, timer = Mock(), Mock(), Mock()
     monkeypatch.setattr(upgrade, "_upgrade_tools", lambda: ("docker", "uv", "systemctl"))
     monkeypatch.setattr(upgrade, "user_systemd_unit", lambda: unit)
     monkeypatch.setattr(upgrade, "_deploy", deploy)
     monkeypatch.setattr(upgrade, "_health_check_release", health)
     monkeypatch.setattr(upgrade, "_restore_timer_state", timer)
+
+    def assert_pending():
+        timer.assert_not_called()
+        assert [_snapshot(path) for path in evidence] == saved_evidence
+        assert [_snapshot(root) for root in protected] == before
 
     if interruption == "wrong-root":
         with pytest.raises(upgrade.UpgradeError, match="journal is invalid"):
@@ -86,28 +97,30 @@ def test_recovery_preserves_install_settings_and_independent_backup_on_retry(
         assert current.readlink() == target
         assert unit.read_bytes() == b"interrupted manager"
     else:
-        health.side_effect = upgrade.UpgradeError("prior health failed")
-        with pytest.raises(upgrade.UpgradeError, match="prior health failed"):
+        failed_step = deploy if interruption == "failed-deploy" else health
+        failed_step.side_effect = upgrade.UpgradeError(interruption)
+        with pytest.raises(upgrade.UpgradeError, match=interruption):
             upgrade.recover_archive_upgrade(software, prior)
-        health.side_effect = None
+        deploy.assert_called_once()
+        assert deploy.call_args.args[0] == prior
+        assert deploy.call_args.kwargs["env_path"] == env
+        if failed_step is deploy:
+            health.assert_not_called()
+        else:
+            health.assert_called_once()
+        failed_step.side_effect = None
         assert unit.read_bytes() == b"prior manager"
         assert not current.is_symlink()
 
-    timer.assert_not_called()
-    assert journal.is_file() and anchor.is_file() and unit_backup.is_dir()
-    assert target.is_dir()
-    assert [_snapshot(root) for root in protected] == before
+    assert_pending()
 
-    # A failed health check already called both mocks. Prove this retry
-    # redeploys and validates before retiring the recovery evidence.
+    # Count only calls made by the fresh recovery attempt.
     deploy.reset_mock()
     health.reset_mock()
 
     def verify_retry(*args, **kwargs):
         deploy.assert_called_once()
-        timer.assert_not_called()
-        assert journal.is_file() and anchor.is_file() and unit_backup.is_dir()
-        assert target.is_dir()
+        assert_pending()
 
     health.side_effect = verify_retry
     assert upgrade.recover_archive_upgrade(software, prior) == {
@@ -124,6 +137,6 @@ def test_recovery_preserves_install_settings_and_independent_backup_on_retry(
     timer.assert_called_once()
     assert unit.read_bytes() == b"prior manager"
     assert not current.is_symlink()
-    assert not any(path.exists() for path in (journal, anchor, unit_backup, target))
+    assert not any(path.exists() for path in evidence)
     assert upgrade.recover_archive_upgrade(software, prior) is None
     assert [_snapshot(root) for root in protected] == before

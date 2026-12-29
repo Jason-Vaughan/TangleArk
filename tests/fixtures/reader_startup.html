@@ -189,13 +189,17 @@
       const reader = response.body.getReader();
       const buffer = new Uint8Array(8192);
       let length = 0;
-      for (;;) {
-        const {value, done} = await reader.read();
-        if (!current()) return;
-        if (done) break;
-        if (length + value.length > buffer.length) throw Error();
-        buffer.set(value, length);
-        length += value.length;
+      try {
+        for (;;) {
+          const {value, done} = await reader.read();
+          if (!current()) return;
+          if (done) break;
+          if (length + value.length > buffer.length) throw Error();
+          buffer.set(value, length);
+          length += value.length;
+        }
+      } finally {
+        reader.releaseLock();
       }
       const text = new TextDecoder("utf-8", {fatal: true}).decode(buffer.subarray(0, length));
       const items = validate(JSON.parse(text));

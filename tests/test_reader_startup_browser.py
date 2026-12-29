@@ -215,6 +215,7 @@ class _Handler(BaseHTTPRequestHandler):
             if reply is None:
                 server.errors.append(f"unexpected request {row}")
                 reply = _Reply(b"{}", 403)
+            row["bytes"] = len(reply.body)
             row["status"] = reply.status
             row["digest"] = _sha(reply.body)
             row["csp"] = _csp(reply.body) if reply.mime.startswith("text/html") else None
@@ -392,6 +393,7 @@ class _Pipe:
         self.thread.start()
         self.serial = 0
         self.events = []
+        self.arrivals = []
         self.session = None
         self.action = "blank"
 
@@ -402,7 +404,9 @@ class _Pipe:
                 buf.extend(block)
                 while (end := buf.find(0)) >= 0:
                     assert end <= MAX_FRAME
-                    self.messages.put(json.loads(buf[:end]))
+                    msg = json.loads(buf[:end])
+                    msg["arrival"] = time.monotonic()
+                    self.messages.put(msg)
                     del buf[: end + 1]
                 assert len(buf) <= MAX_FRAME
             assert not buf, "truncated CDP frame"
@@ -420,6 +424,7 @@ class _Pipe:
             raise msg
         if msg is not None and "method" in msg:
             assert msg.get("sessionId") in (None, self.session)
+            self.arrivals.append(msg["arrival"])
             self.events.append((self.action, msg["method"], msg.get("params", {})))
         return msg
 
@@ -495,7 +500,7 @@ _RECORDER = r"""
     expireOld() { timeout(); },
     check: () => pause("validated"),
     settled: id => queueMicrotask(() => send("settled", {id})),
-    read: () => send("read")
+    mark: (event, id) => send(event, {id})
   };
   window.addEventListener("securitypolicyviolation", e => send("blocked", {uri:e.blockedURI}));
   window.fetch = (input, options) => {
@@ -519,7 +524,11 @@ _RECORDER = r"""
           response.body.getReader = () => {
             const reader = get();
             const read = reader.read.bind(reader);
-            probe.drain = async () => { while (!(await read()).done) {} };
+            probe.drain = async () => {
+              const remaining = get();
+              try { while (!(await remaining.read()).done) {} }
+              finally { remaining.releaseLock(); }
+            };
             reader.read = async () => {
               const part = await read();
               await pause("body");
@@ -549,8 +558,12 @@ def _instrument(mode):
         ),
         "pending = request;": "pending = request; request.id = ++probe.sequence;",
         "const activation =": "probe.sequence = 0; const activation =",
-        "    } finally {": "    } finally {\n      probe.settled(request.id);",
-        "length += value.length;": "length += value.length; probe.read();",
+        "\n    } finally {": "\n    } finally {\n      probe.settled(request.id);",
+        "if (done) break;": 'if (done) { probe.mark("eof", request.id); break; }',
+        "const old = pending;": 'const old = pending; probe.mark("retire", old?.id);',
+        "request.timer = setTimeout(() => {": (
+            'request.timer = setTimeout(() => { probe.mark("deadline", request.id);'
+        ),
     }
     if mode == "validated":
         marker = "const items = validate(JSON.parse(text));"
@@ -775,6 +788,48 @@ class _Page:
                 active[rid]["result"] = "finished"
         return history
 
+    def _terminal_details(self, rid, rows):
+        """Compare host receipt order. A complete byte count alone cannot prove JS EOF."""
+        [request] = [r for r in self.trace() if r["id"] == rid]
+        path = request["url"].removeprefix(self.origin)
+        matching = [r for r in rows if (r["action"], r["target"]) == (request["action"], path)]
+        timeline = []
+        received = 0
+        for i in range(request["sequence"], len(self.pipe.events)):
+            _, method, event = self.pipe.events[i]
+            if method == "Runtime.bindingCalled":
+                report = json.loads(event["payload"])
+                timeline.append((i, report["event"], report.get("id")))
+            if method in (
+                "Page.frameStartedNavigating",
+                "Page.frameNavigated",
+                "Emulation.virtualTimeBudgetExpired",
+            ):
+                timeline.append((i, method))
+            if event.get("requestId") != rid:
+                continue
+            if method == "Network.dataReceived":
+                received += event["dataLength"]
+                timeline.append((i, "data", received))
+            if method == "Network.loadingFailed":
+                timeline.append((i, event["errorText"]))
+                arrival = self.pipe.arrivals[i]
+                return {
+                    "id": rid,
+                    "path": path,
+                    "action": request["action"],
+                    "wire": [
+                        (
+                            r["bytes"],
+                            r.get("flush", float("inf")) <= arrival,
+                            r.get("finish", float("inf")) <= arrival,
+                        )
+                        for r in matching
+                    ],
+                    "timeline": timeline,
+                }
+        raise AssertionError(f"missing failure event for {rid}")
+
     def audit(self, final=False):
         """Compare individual actions and cumulative histories without clearing any observations."""
         with self.server.lock:
@@ -846,6 +901,11 @@ class _Page:
                 assert headers["content-security-policy"] == document["csp"]
                 assert headers["cache-control"] == "no-store"
         for p in self.events("Network.loadingFailed"):
+            if p.get("blockedReason") or seen[p["requestId"]] not in self.failures:
+                print(
+                    "Terminal evidence (bytes, flushed, finished)",
+                    self._terminal_details(p["requestId"], rows),
+                )
             assert not p.get("blockedReason") and seen[p["requestId"]] in self.failures, p
         wire = []
         for row in rows:

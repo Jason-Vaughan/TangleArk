@@ -187,6 +187,15 @@ def test_complete_repeatable_inventory(mode, overlay, monkeypatch):
         assert preserved in " ".join(result.retained)
 
 
+@pytest.mark.parametrize("field", ["archive", "staging", "status"])
+@pytest.mark.parametrize("prefix", ["/storage", "/alternate"])
+def test_preview_rejects_software_storage_overlap(field, prefix):
+    first = inventory()
+    overrides = {"status": prefix + "/status", field: prefix + "/software"}
+    item = replace(first.installation, **overrides)
+    refused(replace(first, installation=item), "Unsafe or mismatched installation paths")
+
+
 def test_caddy_network_order_can_change_between_reads():
     # Compose declares edge first. A collector can enumerate archive first.
     first = inventory()
@@ -900,6 +909,26 @@ def test_require_exactly_one_authority(key):
 def test_refuse_invalid_authorities(key, invalid):
     for value in invalid:
         assert parse_settings_evidence(_evidence({**_AUTHORITIES, key: value})) is None
+
+
+@pytest.mark.parametrize(
+    ("field", "path"),
+    [
+        ("ARCHIVE_PATH", "/srv/software"),
+        ("ARCHIVE_PATH", "/srv/software/data"),
+        ("STAGING_PATH", "/srv/software"),
+        ("STAGING_PATH", "/srv/software/partial"),
+        ("STATUS_PATH", "/srv/software"),
+    ],
+)
+def test_settings_refuse_overlap_with_derived_software_root(field, path):
+    values = {**_AUTHORITIES, "STATUS_PATH": "/srv/status", field: path}
+    assert parse_settings_evidence(_evidence(values)) is None
+
+
+def test_software_prefix_is_not_a_path_collision():
+    values = {**_AUTHORITIES, "ARCHIVE_PATH": "/storage/software-archive"}
+    assert parse_settings_evidence(_evidence(values)) is not None
 
 
 @pytest.mark.parametrize(

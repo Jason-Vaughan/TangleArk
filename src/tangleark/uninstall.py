@@ -369,9 +369,14 @@ def _settings_fields(data: bytes) -> dict[str, str]:
     return values
 
 
-def _storage_paths_valid(paths: tuple[str, ...]) -> bool:
+def _software_root(status: str) -> str:
+    return str(PurePosixPath(status).parent / "software")
+
+
+def _storage_paths_valid(archive: str, staging: str, status: str) -> bool:
+    """Reject lexical overlap. Physical identity still requires independent evidence."""
     seen: list[PurePosixPath] = []
-    for raw in paths:
+    for raw in (archive, staging, status, _software_root(status)):
         if not _path(raw) or len(raw.encode()) >= 4096:
             return False
         path = PurePosixPath(raw)
@@ -412,7 +417,7 @@ def parse_settings_evidence(evidence: SettingsEvidence) -> DeploymentSettings | 
                 stamp,
             )
             or datetime.fromisoformat(stamp).tzinfo is None
-            or not _storage_paths_valid(paths)
+            or not _storage_paths_valid(*paths)
             or "%" in address
             # Observe existing publications only. No permission to bind is implied.
             or _validated_bind(address, dangerous_bind_override=True) != address
@@ -443,6 +448,7 @@ def _installation_errors(target: Target, item: Installation) -> list[str]:
         or target.uid < 0
         or type(item.target.uid) is not int
         or not all(map(_path, paths))
+        or not _storage_paths_valid(item.archive, item.staging, item.status)
         or item.safe_paths is not True
         or not re.fullmatch("[a-f0-9]{64}", item.fingerprint)
     ):
@@ -565,7 +571,7 @@ def _bindings(item: Installation, name: str) -> tuple[str, ...]:
             item.status,
             item.mode,
         )
-    return (*common, item.status, str(PurePosixPath(item.status).parent / "software"))
+    return (*common, item.status, _software_root(item.status))
 
 
 def _unit_errors(item: Installation, unit: Unit) -> list[str]:

@@ -145,6 +145,9 @@ def test_after_failure_keeps_evidence(url, bad):
     [
         results(PATH),
         html("No results"),
+        html(f'<ul class="results"></ul><a href="{PATH}" href="/help">Stray hit</a>'),
+        html('<ul class="other" class="results"></ul>'),
+        html('<ol CLASS="results" class="results"></ol>'),
         html('<ul class="results"/>'),
         html('<ul class="results"><img src="x"></ul>'),
         html(f'<ul class="results"></ul><a href="{PATH}">Stray hit</a>'),
@@ -158,5 +161,17 @@ def test_after_failure_keeps_evidence(url, bad):
 def test_negative_requires_well_formed_empty_results(bad):
     after = Transcript()
     after.negative = bad
+    evidence = []
     with pytest.raises(ReaderError, match="after"):
-        verify(8844, Transcript(), after, [])
+        verify(8844, Transcript(), after, evidence)
+    assert evidence[-1].phase == "after"
+    assert evidence[-1].url == after.urls[-1]
+    assert evidence[-1].sha256 == hashlib.sha256(bad.body).hexdigest()
+
+
+@pytest.mark.parametrize("port", [True, 8844.0, "8844", None, 0, 65536])
+def test_invalid_port_rejected_before_request(port):
+    transcript = Transcript()
+    with pytest.raises(ReaderError, match="invalid port"):
+        verify(port, transcript, transcript, [])
+    assert transcript.urls == []

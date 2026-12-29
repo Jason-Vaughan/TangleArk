@@ -32,6 +32,8 @@ VOID = {
 
 @dataclass(frozen=True)
 class Response:
+    """One injected HTTP response without automatic redirect handling."""
+
     status: int
     body: bytes = b""
     content_type: str = ""
@@ -40,6 +42,8 @@ class Response:
 
 @dataclass(frozen=True)
 class Observation:
+    """Metadata and body digest captured before checking a synthetic response."""
+
     phase: str
     timestamp: str
     url: str
@@ -98,6 +102,9 @@ class Page(HTMLParser):
             self.body_seen = True
         if "body" not in self.stack or "template" in self.stack:
             return
+        # Preserve ambiguity as a failure rather than choosing a duplicate value.
+        if len({name for name, _ in attrs}) != len(attrs):
+            raise ReaderError("duplicate HTML attribute")
         attributes = dict(attrs)
         if tag == "a" and not self.result_depth and "content/" in (attributes.get("href") or ""):
             self.unlisted_article = True
@@ -111,10 +118,10 @@ class Page(HTMLParser):
             if tag == "li":
                 self.items += 1
             if tag == "a":
-                hrefs = [value for key, value in attrs if key == "href"]
-                if "li" not in self.stack[self.result_depth :] or len(hrefs) != 1 or not hrefs[0]:
+                href = attributes.get("href")
+                if "li" not in self.stack[self.result_depth :] or not href:
                     raise ReaderError("invalid result anchor")
-                self.href = hrefs[0]
+                self.href = href
         if tag in ("h1", "p") or (tag == "a" and self.result_depth):
             if self.capture:
                 raise ReaderError("ambiguous nested text")
@@ -147,6 +154,7 @@ class Page(HTMLParser):
 
 
 def result_url(search: str, href: str, content: str) -> str:
+    """Resolve the fixture link only on the expected app or content origin."""
     # Check the raw fixture path before urljoin can collapse dot segments.
     # This fixed ASCII filename needs no escaped path characters.
     if (
@@ -177,7 +185,7 @@ def verify_reader(
     evidence: list[Observation],
 ) -> None:
     """Run both injected phases. Success provides no evidence of process restart."""
-    if not 1 <= port <= 65535:
+    if type(port) is not int or not 1 <= port <= 65535:
         raise ReaderError("invalid port")
     for phase, request in (("before", before), ("after", after)):
         try:

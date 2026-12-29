@@ -13,7 +13,7 @@ import shlex
 import stat
 from collections.abc import Callable
 from contextlib import ExitStack
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import PurePosixPath
 from typing import TextIO
@@ -75,6 +75,9 @@ class Installation:
     commit: str
     overlay_selected: bool
     compose_digests: tuple[str, ...]
+    # Pinned by the settings read, independently of the storage walk.
+    checkout_object: tuple[str, int, int] | None = field(default=None, repr=False)
+    settings_object: tuple[str, int, int] | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True)
@@ -125,6 +128,78 @@ class Unit:
     bindings: tuple[str, ...]
 
 
+@dataclass(frozen=True, repr=False)
+class StorageBinding:
+    target: Target
+    checkout: str
+    settings: str
+    fingerprint: str
+    project: str
+    release: tuple[str, str]
+    endpoints: tuple[str, str, str]
+    namespace: str
+    before: str
+    after: str
+    coverage: frozenset[str]
+
+
+@dataclass(frozen=True, repr=False)
+class StorageObject:
+    key: str
+    space: str  # Stable filesystem and subvolume identity
+    inode: int
+    generation: int
+    kind: str
+    uid: int
+    mode: int
+    writers: frozenset[int]
+    change: str
+    links: int
+    locations: frozenset[str]  # Paths within space, including original bind sources
+
+
+@dataclass(frozen=True, repr=False)
+class Mount:
+    namespace: str
+    key: str
+    parent: str | None
+    point: str
+    space: str
+    origin: str
+    access: str
+    propagation: str
+
+
+@dataclass(frozen=True, repr=False)
+class StorageRole:
+    name: str
+    path: str
+    walk: tuple[tuple[str, str], ...]  # Object and mount from / through leaf or parent
+    recheck: tuple[tuple[str, str], ...]
+    absent_name: str | None = None  # Only a positive ENOENT under this pinned parent
+
+
+@dataclass(frozen=True, repr=False)
+class Consumer:
+    resource: str
+    state: str
+    role: str
+    destination: str
+    access: str
+    source: str
+    # Namespace and covering mount for an active view, positively inactive otherwise.
+    view: tuple[str, str] | None
+
+
+@dataclass(frozen=True, repr=False)
+class StorageEvidence:
+    binding: StorageBinding
+    objects: tuple[StorageObject, ...]
+    mounts: tuple[Mount, ...]
+    roles: tuple[StorageRole, ...]
+    consumers: tuple[Consumer, ...]
+
+
 @dataclass(frozen=True)
 class Inventory:
     installation: Installation | None
@@ -137,6 +212,7 @@ class Inventory:
     no_conflicting_consumers: bool
     no_legacy_or_backup_links: bool
     transactions_idle: bool
+    storage: StorageEvidence | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True)
@@ -615,7 +691,7 @@ def _unit_errors(item: Installation, unit: Unit) -> list[str]:
     return errors
 
 
-def _classify(target: Target, first: Inventory) -> Preview:
+def _classify(target: Target, first: Inventory):
     errors = []
     facts = []
     candidates = []
@@ -690,15 +766,20 @@ def _classify(target: Target, first: Inventory) -> Preview:
         c.service not in _IMAGES for c in first.containers
     ):
         errors.append("Unexpected unit or Compose service")
+    storage = None
+    try:
+        storage = _storage_snapshot(first)
+    except (AttributeError, IndexError, KeyError, StopIteration, TypeError, ValueError):
+        errors.append("Physical storage or consumer evidence unverified")
     return Preview(
         tuple(facts),
         tuple(errors),
         () if errors else tuple(candidates),
         tuple(warnings),
-        "Verify root, local context and unit links, then repeat the full inventory when stable."
+        "Verify root, local context and unit links, then repeat both inventory reads when stable."
         if errors
         else "",
-    )
+    ), storage
 
 
 def classify_preview(target: Target, first: Inventory | None, last: Inventory | None) -> Preview:
@@ -706,11 +787,15 @@ def classify_preview(target: Target, first: Inventory | None, last: Inventory | 
     if not isinstance(first, Inventory) or not isinstance(target, Target):
         return Preview((), ("Incomplete observation",), (), (), "Repeat both inventory reads.")
     try:
-        initial = _classify(target, first)
+        initial, before = _classify(target, first)
         # Validate both snapshots even when equal. Python equates True and 1.
-        if isinstance(last, Inventory) and first == last:
-            checked = _classify(target, last)
-            if checked == initial:
+        if isinstance(last, Inventory):
+            checked, after = _classify(target, last)
+            if (
+                checked == initial
+                and before == after
+                and replace(first, storage=None) == replace(last, storage=None)
+            ):
                 return initial
         return Preview(
             initial.observed,
@@ -801,3 +886,295 @@ def write_preview(
         return 130
     except (OSError, ValueError):
         return 1
+
+
+def _require(condition: bool) -> None:
+    if not condition:
+        raise ValueError
+
+
+def _token(value: str) -> bool:
+    return (
+        type(value) is str and 0 < len(value) <= 256 and value.isprintable() and bool(value.strip())
+    )
+
+
+def _physical_path(value: str) -> PurePosixPath:
+    _require(type(value) is str and len(value) < 4096 and (value == "/" or _path(value)))
+    path = PurePosixPath(value)
+    _require(len(path.parts) <= 129 and all(len(p.encode()) <= 255 for p in path.parts))
+    return path
+
+
+def _role_paths(item: Installation) -> dict[str, str]:
+    root = item.target.root
+    deploy = root + "/deploy"
+    trust = str(PurePosixPath(item.status).parent / "trust")
+    paths = {
+        "checkout": root,
+        "deploy": deploy,
+        "settings": deploy + "/.env",
+        "archive": item.archive,
+        "staging": item.staging,
+        "status": item.status,
+        "software": _software_root(item.status),
+        "trust": trust,
+        "key": trust + "/release-signing-key.asc",
+        "signing": root + "/.github/release-signing-key.asc",
+        "collections": root + "/collections.yaml",
+        "compose": deploy + "/compose.yaml",
+        "overlay": deploy + "/compose.offline.yaml",
+        "caddy": deploy + "/Caddyfile",
+        "ui": deploy + "/ui/index.html",
+    }
+    if trust != deploy + "/trust":
+        paths["deploy-trust"] = deploy + "/trust"
+    return paths
+
+
+_TREES = {"archive", "staging", "status", "software", "trust", "deploy-trust"}
+_ANCHORS = {"checkout", "deploy"}
+
+
+def _objects(rows, uid):
+    locations = {}
+    keys = set()
+    inodes = set()
+    for obj in rows:
+        _require(type(obj) is StorageObject)
+        _require(all(_token(v) for v in (obj.key, obj.space, obj.change)))
+        _require(
+            all(
+                type(v) is int and 0 <= v < 2**64
+                for v in (obj.uid, obj.mode, obj.inode, obj.generation, obj.links)
+            )
+        )
+        _require(obj.uid in (0, uid) and obj.mode <= 0o7777 and obj.inode > 0)
+        _require(
+            type(obj.writers) is frozenset
+            and len(obj.writers) <= 2
+            and all(type(w) is int and w in (0, uid) for w in obj.writers)
+        )
+        _require(type(obj.locations) is frozenset and 0 < len(obj.locations) <= 64)
+        _require(obj.key not in keys and (obj.space, obj.inode) not in inodes)
+        keys.add(obj.key)
+        inodes.add((obj.space, obj.inode))
+        if obj.kind == "directory":
+            _require(len(obj.locations) == 1 and obj.links > 0)
+            _require(not obj.mode & 0o022 or (obj.uid == 0 and bool(obj.mode & stat.S_ISVTX)))
+        else:
+            _require(
+                obj.kind == "file" and obj.links == len(obj.locations) and not obj.mode & 0o022
+            )
+        _require(len(locations) + len(obj.locations) <= 1024)
+        for location in obj.locations:
+            origin = obj.space, _physical_path(location)
+            _require(origin not in locations)
+            locations[origin] = obj
+    return locations
+
+
+def _cover(mounts, path):
+    return next(mounts[p] for p in (path, *path.parents) if p in mounts)
+
+
+def _project(mount, path):
+    return mount.space, PurePosixPath(mount.origin) / path.relative_to(mount.point)
+
+
+def _mount_graph(rows, host, paths):
+    # Host mounts form one tree. Other namespaces contain only the exact
+    # effective bind roots (complete subtree coverage required separately).
+    mounts = {}
+    host_mounts = {}
+    roots = {}
+    for m in rows:
+        _require(type(m) is Mount and all(_token(v) for v in (m.namespace, m.key, m.space)))
+        _require(m.propagation == "private" and m.access in ("ro", "rw"))
+        point = _physical_path(m.point)
+        _physical_path(m.origin)
+        identity = m.namespace, m.key
+        _require(identity not in mounts)
+        mounts[identity] = m
+        if m.namespace != host:
+            _require(m.parent is None and m.access == "ro")
+            continue
+        _require(point not in host_mounts)
+        host_mounts[point] = m
+        if m.origin == "/":
+            _require(m.space not in roots)
+            roots[m.space] = point
+    root = host_mounts[PurePosixPath("/")]
+    _require(root.parent is None and root.origin == "/")
+    for point, m in host_mounts.items():
+        if m == root:
+            continue
+        _require(m.parent == _cover(host_mounts, point.parent).key)
+        # No nested, file or unaccounted mounts. Dedicated filesystems may
+        # cover a shared ancestor. Bind sources must remain directly visible.
+        _require(any(PurePosixPath(p).is_relative_to(point) for p in paths.values()))
+        for name, path in paths.items():
+            if name not in _ANCHORS and point.is_relative_to(path):
+                _require(name in _TREES and point == PurePosixPath(path))
+        if m.origin != "/":
+            _require(any(paths[n] == m.point for n in _TREES & paths.keys()))
+            source = roots[m.space] / m.origin[1:]
+            _require(_cover(host_mounts, source).point == str(roots[m.space]))
+            _require(not any(p.is_relative_to(source) for p in host_mounts))
+    return mounts, host_mounts
+
+
+def _matches_pin(obj: StorageObject, pin: tuple[str, int, int] | None) -> bool:
+    return (
+        type(pin) is tuple
+        and len(pin) == 3
+        and type(pin[1]) is int
+        and type(pin[2]) is int
+        and pin == (obj.space, obj.inode, obj.generation)
+    )
+
+
+def _walk_roles(rows, item, paths, host_mounts, locations, binding):
+    leaves = {}
+    used = set()
+    optional = {"deploy-trust"}
+    if not item.overlay_selected:
+        optional.add("overlay")
+    for role in rows:
+        _require(type(role) is StorageRole and role.name not in leaves)
+        _require(role.path == paths[role.name])
+        path = _physical_path(role.path)
+        absent = role.absent_name is not None
+        if absent:
+            _require(
+                role.name in optional and role.absent_name == path.name and path not in host_mounts
+            )
+            _require(_project(_cover(host_mounts, path), path) not in locations)
+            path = path.parent
+        _require(type(role.walk) is tuple and len(role.walk) == len(path.parts))
+        _require(type(role.recheck) is tuple and role.walk == role.recheck)
+        for current, ref in zip((*reversed(path.parents), path), role.walk, strict=True):
+            mount = _cover(host_mounts, current)
+            origin = _project(mount, current)
+            obj = locations[origin]
+            _require(ref == (obj.key, mount.key))
+            used.add(origin)
+            if current != path or absent or role.name in _TREES | _ANCHORS:
+                _require(obj.kind == "directory")
+            else:
+                _require(obj.kind == "file" and obj.links == 1)
+            # Include hidden backing ancestry above the root of a bind.
+            if current == PurePosixPath(mount.point):
+                for parent in origin[1].parents:
+                    ancestor = origin[0], parent
+                    _require(locations[ancestor].kind == "directory")
+                    used.add(ancestor)
+        _require(not obj.mode & 0o022)
+        if role.name in _TREES | _ANCHORS | {"settings"}:
+            _require(obj.uid == item.target.uid)
+        if role.name == "settings":
+            _require(
+                obj.mode == 0o600
+                and obj.key == binding.settings
+                and _matches_pin(obj, item.settings_object)
+            )
+        if role.name == "checkout":
+            _require(obj.key == binding.checkout and _matches_pin(obj, item.checkout_object))
+        leaves[role.name] = _project(mount, PurePosixPath(role.path))
+    _require(leaves.keys() == paths.keys())
+    _require(leaves["archive"][0] == leaves["staging"][0])
+    trust_space, trust_path = leaves["trust"]
+    _require(leaves["key"] == (trust_space, trust_path / "release-signing-key.asc"))
+    for name, (space, path) in leaves.items():
+        if name in _ANCHORS:
+            continue
+        for other, (other_space, other_path) in leaves.items():
+            if name == other or space != other_space:
+                continue
+            if name == "trust" and other == "key":
+                continue
+            _require(not other_path.is_relative_to(path))
+    # Only fully accounted archive-internal hard links may supplement the walks.
+    space, archive = leaves["archive"]
+    for origin in locations.keys() - used:
+        obj = locations[origin]
+        _require(
+            obj.kind == "file"
+            and obj.links > 1
+            and origin[0] == space
+            and origin[1].is_relative_to(archive)
+        )
+        _require(all(PurePosixPath(p).is_relative_to(archive) for p in obj.locations))
+    return leaves
+
+
+def _check_consumers(snapshot, rows, leaves, paths, locations, mounts, host_mounts, host):
+    expected = {}
+    for container in snapshot.containers:
+        names = ("archive", "ui") if container.service == "kiwix" else ("caddy", "status")
+        for name, (source, dest, readonly) in zip(names, container.binds, strict=True):
+            _require(source == paths[name] and readonly is True)
+            expected[container.identifier, name] = container.state, dest, "ro"
+    for unit in snapshot.units:
+        if unit.name == TIMER:
+            continue
+        names = ("checkout", "settings", "status")
+        names += ("collections", "archive", "staging") if unit.name == MANAGER else ("software",)
+        for name in names:
+            access = "rw" if name in {"archive", "staging", "status", "software"} else "ro"
+            expected[unit.name, name] = unit.state, paths[name], access
+
+    namespaces = {}
+    unused = {key for key in mounts if key[0] != host}
+    for row in rows:
+        _require(type(row) is Consumer)
+        state, dest, access = expected.pop((row.resource, row.role))
+        _require((row.state, row.destination, row.access) == (state, dest, access))
+        origin = leaves[row.role]
+        _require(row.source == locations[origin].key)
+        if state in ("inactive", "exited", "created"):
+            _require(row.view is None)
+            continue
+        _require(type(row.view) is tuple and len(row.view) == 2)
+        mount = mounts[row.view]
+        if state == "active":
+            _require(mount == _cover(host_mounts, PurePosixPath(dest)))
+            _require(access == "ro" or mount.access == "rw")
+        else:
+            unused.remove(row.view)
+            _require(namespaces.setdefault(row.resource, mount.namespace) == mount.namespace)
+            _require(mount.point == dest and (mount.space, PurePosixPath(mount.origin)) == origin)
+    _require(not unused and not expected and len(set(namespaces.values())) == len(namespaces))
+
+
+def _storage_snapshot(snapshot: Inventory):
+    """Validate one bounded observation before discarding enumeration order."""
+    evidence = snapshot.storage
+    item = snapshot.installation
+    _require(type(evidence) is StorageEvidence and item is not None)
+    b = evidence.binding
+    _require(type(b) is StorageBinding and type(b.target) is Target and type(b.target.uid) is int)
+    _require(
+        b.target == item.target and b.project == item.project and b.fingerprint == item.fingerprint
+    )
+    _require(b.release == (item.version, item.commit))
+    _require(
+        b.endpoints == (snapshot.docker.owner, snapshot.user_bus.owner, snapshot.systemd.owner)
+    )
+    _require(_token(b.namespace) and _token(b.before) and b.before == b.after)
+    _require(
+        type(b.coverage) is frozenset
+        and b.coverage
+        == {"walks", "mounts", "aliases", "links", "consumers", "subtrees", "budget", "pins"}
+    )
+    tables = (evidence.objects, evidence.mounts, evidence.roles, evidence.consumers)
+    for rows, limit in zip(tables, (512, 128, 32, 64), strict=True):
+        _require(type(rows) is tuple and 0 < len(rows) <= limit)
+    paths = _role_paths(item)
+    locations = _objects(evidence.objects, item.target.uid)
+    mounts, host_mounts = _mount_graph(evidence.mounts, b.namespace, paths)
+    leaves = _walk_roles(evidence.roles, item, paths, host_mounts, locations, b)
+    _check_consumers(
+        snapshot, evidence.consumers, leaves, paths, locations, mounts, host_mounts, b.namespace
+    )
+    return b, tuple(frozenset(rows) for rows in tables)

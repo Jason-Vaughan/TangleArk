@@ -710,7 +710,7 @@ class _Page:
         self.server = server
         self.mode = mode
         self.origin = server.origin
-        self.local = mode == "local"
+        self.is_local = mode == "local"
         self.instrumented = bool(script)
         self.expected = {}
         self.paused = False
@@ -863,14 +863,14 @@ class _Page:
     def advance(self, ms):
         # Keep the detector's network tasks and timer callbacks on separate
         # clock turns. Observe every budget barrier, including the final slice.
-        while self.local and ms > 250:
+        while self.is_local and ms > 250:
             self._budget(250)
             ms -= 250
         self._budget(ms)
 
     def _budget(self, ms):
         before = len(self.events("Emulation.virtualTimeBudgetExpired"))
-        policy = "pauseIfNetworkFetchesPending" if self.local else "advance"
+        policy = "pauseIfNetworkFetchesPending" if self.is_local else "advance"
         self.call("Emulation.setVirtualTimePolicy", policy=policy, budget=ms)
         self.wait(
             lambda: len(self.events("Emulation.virtualTimeBudgetExpired")) == before + 1,
@@ -1057,12 +1057,14 @@ class _Page:
                 continue
             assert target["targetId"] == self.target, target
         frames = {p["frameId"] for p in self.events("Page.frameAttached")}
-        assert len(frames) <= int(self.local)
+        assert len(frames) <= int(self.is_local)
         for p in self.events("Page.frameNavigated"):
             frame = p["frame"]
             if frame["id"] != self.frame:
-                assert self.local and frame["id"] in frames and frame["url"] == "about:blank", frame
-        if self.local:
+                assert self.is_local and frame["id"] in frames and frame["url"] == "about:blank", (
+                    frame
+                )
+        if self.is_local:
             assert len(frames) == 1
         seen = {}
         catalog_ids = {}
@@ -1132,7 +1134,7 @@ class _Page:
         expected = [(a, t) for a, targets in self.expected.items() for t in targets]
         for ledger in (network, wire):
             actual = [(a, t) for a, t in ledger if t != "/favicon.ico"]
-            if self.local:
+            if self.is_local:
                 assert Counter(actual) == Counter(expected)
             else:
                 assert actual == expected, (actual, expected)

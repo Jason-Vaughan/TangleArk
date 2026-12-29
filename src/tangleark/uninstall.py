@@ -1,14 +1,18 @@
 """Read-only uninstall preview reporting over two independent, normalized observations.
 
-No discovery or execution. A collector must supply positive evidence for each proof,
+No service discovery or execution. A collector must supply positive evidence for each proof,
 including safe reads and complete enumeration. Missing evidence is never absence.
 """
 
 from __future__ import annotations
 
+import hashlib
+import os
 import re
+import stat
 from collections.abc import Callable
-from dataclasses import dataclass
+from contextlib import ExitStack
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import PurePosixPath
 from typing import TextIO
@@ -157,6 +161,119 @@ def _path(value: str) -> bool:
         and ".." not in value.split("/")
         and str(PurePosixPath(value)) == value
     )
+
+
+_SETTINGS_LIMIT = 64 * 1024
+
+
+@dataclass(frozen=True)
+class SettingsEvidence:
+    """Private file evidence for later parsing. Never include this in preview output."""
+
+    fingerprint: str
+    contents: bytes = field(repr=False)
+
+
+def _identity(info: os.stat_result) -> tuple[int, ...]:
+    """Track metadata that must stay stable while reading the private file."""
+    return (
+        info.st_dev,
+        info.st_ino,
+        info.st_mode,
+        info.st_uid,
+        info.st_gid,
+        info.st_nlink,
+        info.st_size,
+        info.st_mtime_ns,
+        info.st_ctime_ns,
+    )
+
+
+def _read_settings(target: Target) -> SettingsEvidence:
+    """Pin the absolute path and verify every named entry again after the read."""
+    if (
+        type(target.uid) is not int
+        or target.uid != os.getuid()
+        or type(target.root) is not str
+        or len(target.root) > 4096
+        or not _path(target.root)
+    ):
+        raise ValueError
+    close_failed = False
+
+    def close_once(descriptor: int) -> None:
+        """Defer close errors so cleanup cannot mask a pending interruption."""
+        nonlocal close_failed
+        try:
+            os.close(descriptor)
+        except OSError:
+            close_failed = True
+
+    flags = os.O_RDONLY | os.O_NOFOLLOW
+    with ExitStack() as stack:
+        parent = os.open("/", flags | os.O_DIRECTORY)
+        stack.callback(close_once, parent)
+        entries = []
+        components = (*PurePosixPath(target.root).parts[1:], "deploy")
+        if len(components) > 128:
+            raise ValueError
+        for index, name in enumerate(components):
+            child = os.open(name, flags | os.O_DIRECTORY, dir_fd=parent)
+            stack.callback(close_once, child)
+            info = os.fstat(child)
+            selected = index >= len(components) - 2
+            if selected and (info.st_uid != target.uid or info.st_mode & 0o022):
+                raise ValueError
+            entries.append((parent, name, info))
+            parent = child
+
+        before = os.stat(".env", dir_fd=parent, follow_symlinks=False)
+        if (
+            not stat.S_ISREG(before.st_mode)
+            or before.st_uid != target.uid
+            or before.st_nlink != 1
+            or stat.S_IMODE(before.st_mode) != 0o600
+            or not 0 < before.st_size <= _SETTINGS_LIMIT
+        ):
+            raise ValueError
+        fd = os.open(".env", flags | os.O_NONBLOCK | os.O_NOCTTY, dir_fd=parent)
+        stack.callback(close_once, fd)
+        if _identity(os.fstat(fd)) != _identity(before):
+            raise ValueError
+        contents = os.read(fd, before.st_size + 1)
+        if len(contents) != before.st_size or _identity(os.fstat(fd)) != _identity(before):
+            raise ValueError
+        if _identity(os.stat(".env", dir_fd=parent, follow_symlinks=False)) != _identity(before):
+            raise ValueError
+        # Ancestors such as /tmp can change independently of this installation.
+        # Check the path binding without hashing unrelated directory timestamps.
+        chain = []
+        for directory, name, original in reversed(entries):
+            current = os.stat(name, dir_fd=directory, follow_symlinks=False)
+            if (
+                not os.path.samestat(current, original)
+                or current.st_mode != original.st_mode
+                or current.st_uid != original.st_uid
+            ):
+                raise ValueError
+            chain.append((original.st_dev, original.st_ino, original.st_uid, original.st_mode))
+        digest = hashlib.sha256(repr((target.root, chain, _identity(before))).encode())
+        digest.update(contents)
+    if close_failed:
+        raise ValueError
+    return SettingsEvidence(digest.hexdigest(), contents)
+
+
+def read_settings_evidence(target: Target) -> SettingsEvidence | None:
+    """Read only deploy/.env. Refuse unsafe or incomplete reads without diagnostics.
+
+    The caller must still validate the settings, other authorities and a fresh
+    second inventory. This fingerprint covers only the settings and path binding.
+    """
+    try:
+        return _read_settings(target)
+    except (OSError, ValueError, OverflowError):
+        return None
 
 
 def _installation_errors(target: Target, item: Installation) -> list[str]:

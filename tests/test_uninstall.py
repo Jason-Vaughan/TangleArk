@@ -1,5 +1,6 @@
-"""Synthetic, normalized evidence only. No Docker, systemd or filesystem fixtures."""
+"""Synthetic evidence and isolated temporary files. No Docker or systemd."""
 
+import os
 from dataclasses import replace
 from functools import partial
 from io import StringIO
@@ -19,6 +20,7 @@ from tangleark.uninstall import (
     Target,
     Unit,
     classify_preview,
+    read_settings_evidence,
     write_preview,
 )
 
@@ -517,3 +519,149 @@ def test_cancel_during_report_construction_keeps_output_empty(monkeypatch):
         assert write_preview(TARGET, lambda _: inventory(), out) == 130
     assert out.getvalue() == ""
     assert write_preview(TARGET, lambda _: inventory(), out) == 0
+
+
+@pytest.fixture
+def settings_tree(tmp_path):
+    """A private deployment with deliberately sensitive synthetic bytes."""
+    root = tmp_path.resolve() / "ark"
+    deploy = root / "deploy"
+    deploy.mkdir(parents=True)
+    root.chmod(0o700)
+    deploy.chmod(0o700)
+    path = deploy / ".env"
+    path.write_bytes(b"PRIVATE=do-not-print\n")
+    path.chmod(0o600)
+    return replace(TARGET, root=str(root), uid=os.getuid()), path
+
+
+def test_settings_fingerprint_and_redaction(settings_tree):
+    target, path = settings_tree
+    original = path.read_bytes()
+    first = read_settings_evidence(target)
+    assert first is not None and first.contents == original
+    assert "do-not-print" not in repr(first)
+    assert read_settings_evidence(target) == first
+    assert path.read_bytes() == original
+    path.rename(path.with_name("backup"))
+    path.write_bytes(original)
+    path.chmod(0o600)
+    second = read_settings_evidence(target)
+    assert second is not None and second.fingerprint != first.fingerprint
+    path.write_bytes(b"PRIVATE=changed\n")
+    third = read_settings_evidence(target)
+    assert third is not None and third.fingerprint != second.fingerprint
+
+
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "missing",
+        "empty",
+        "oversize",
+        "link",
+        "hardlink",
+        "fifo",
+        "directory",
+        "public",
+        "deploy",
+        "root",
+        "uid",
+        "dotdot",
+    ],
+)
+def test_settings_refuse_unsafe_inputs(settings_tree, kind):
+    target, path = settings_tree
+    if kind in ("missing", "link", "fifo", "directory"):
+        path.rename(path.with_name("saved"))
+    if kind == "empty":
+        path.write_bytes(b"")
+    elif kind == "oversize":
+        path.write_bytes(b"x" * 65537)
+    elif kind == "link":
+        path.symlink_to("saved")
+    elif kind == "hardlink":
+        os.link(path, path.with_name("alias"))
+    elif kind == "fifo":
+        os.mkfifo(path, 0o600)
+    elif kind == "directory":
+        path.mkdir()
+    elif kind == "public":
+        path.chmod(0o644)
+    elif kind == "deploy":
+        path.parent.chmod(0o777)
+    elif kind == "root":
+        path.parent.parent.chmod(0o770)
+    elif kind == "uid":
+        target = replace(target, uid=target.uid + 1)
+    elif kind == "dotdot":
+        target = replace(target, root=target.root + "/../ark")
+    assert read_settings_evidence(target) is None
+
+
+@pytest.mark.parametrize("depth", [0, 1, 2])
+def test_settings_refuse_linked_directories(settings_tree, depth):
+    target, path = settings_tree
+    directory = path.parents[depth]
+    if depth == 2:
+        alias = directory / "alias"
+        alias.symlink_to(directory, target_is_directory=True)
+        target = replace(target, root=str(alias / "ark"))
+    else:
+        saved = directory.rename(directory.with_name("saved"))
+        directory.symlink_to(saved, target_is_directory=True)
+    assert read_settings_evidence(target) is None
+
+
+@pytest.mark.parametrize(
+    "event",
+    ["replace", "root", "deploy", "short", "interrupt", "error", "close", "interrupt-close"],
+)
+def test_settings_races_release_every_descriptor(settings_tree, monkeypatch, event, capsys):
+    target, path = settings_tree
+    original_open, original_read, original_close = os.open, os.read, os.close
+    live = set()
+    failed_close = False
+
+    def track(*args, **kwargs):
+        fd = original_open(*args, **kwargs)
+        live.add(fd)
+        return fd
+
+    def close(fd):
+        nonlocal failed_close
+        live.remove(fd)
+        original_close(fd)
+        if event in ("close", "interrupt-close") and not failed_close:
+            failed_close = True
+            raise OSError(SECRET)
+
+    def race(fd, size):
+        data = original_read(fd, size)
+        if event == "close":
+            return data
+        if event == "short":
+            return data[:-1]
+        if event in ("interrupt", "interrupt-close"):
+            raise KeyboardInterrupt
+        if event == "error":
+            raise OSError(SECRET)
+        node = {"replace": path, "root": path.parents[1], "deploy": path.parent}[event]
+        saved = node.rename(node.with_name("saved"))
+        node.symlink_to(saved)
+        return data
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "open", track)
+        patch.setattr(os, "close", close)
+        patch.setattr(os, "read", race)
+        if event in ("interrupt", "interrupt-close"):
+            with pytest.raises(KeyboardInterrupt):
+                read_settings_evidence(target)
+        else:
+            assert read_settings_evidence(target) is None
+    assert not live
+    if event in ("close", "interrupt-close"):
+        assert failed_close
+        assert capsys.readouterr() == ("", "")
+        assert read_settings_evidence(target) is not None

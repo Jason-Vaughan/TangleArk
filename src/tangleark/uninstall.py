@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+import shlex
 import stat
 from collections.abc import Callable
 from contextlib import ExitStack
@@ -323,17 +324,27 @@ def _settings_fields(data: bytes) -> dict[str, str]:
             raise ValueError("Invalid settings encoding or line")
         if not line or line.startswith("#"):
             continue
-        name, _, value = line.partition("=")
+        name, separator, value = line.partition("=")
+        if not separator:
+            raise ValueError("Missing settings separator")
         key = name.removeprefix("TANGLEARK_")
         if not name.startswith("TANGLEARK_") or key not in _REQUIRED | _OPTIONAL or key in values:
             raise ValueError("Unexpected or duplicate deployment field")
-        # Only the simple quoting emitted by setup. No escapes or interpolation.
-        if len(value) >= 2 and value.startswith('"') and value.endswith('"'):
+        quoted = len(value) >= 2 and value.startswith('"') and value.endswith('"')
+        if quoted:
             value = value[1:-1]
-        elif " " in value or "#" in value:
+        elif " " in value or "#" in value or "'" in value:
             raise ValueError("Ambiguous unquoted value")
-        if not value or value.strip() != value or any(c in value for c in "'\"\\$`;&|<>"):
+        if not value or value.strip() != value or any(c in value for c in '"\\$`;&|<>'):
             raise ValueError("Invalid deployment value")
+        # Setup wraps paths containing literal apostrophes in double quotes.
+        # For ignored commands accept only whole tokens as encoded by shlex.join.
+        if "'" in value and key not in {"ARCHIVE_PATH", "STAGING_PATH", "STATUS_PATH"}:
+            if key not in {"COMPOSE_COMMAND", "MANAGER_RELOAD_COMMAND"}:
+                raise ValueError("Unexpected apostrophe")
+            tokens = shlex.split(value)
+            if not all(tokens) or shlex.join(tokens) != value:
+                raise ValueError("Ambiguous command quoting")
         values[key] = value
     if not _REQUIRED.issubset(values):
         raise ValueError("Incomplete deployment settings")
@@ -385,7 +396,8 @@ def parse_settings_evidence(evidence: SettingsEvidence) -> DeploymentSettings | 
             or datetime.fromisoformat(stamp).tzinfo is None
             or not _storage_paths_valid(paths)
             or "%" in address
-            or _validated_bind(address, dangerous_bind_override=False) != address
+            # Observe existing publications only. No permission to bind is implied.
+            or _validated_bind(address, dangerous_bind_override=True) != address
             or not re.fullmatch("[1-9][0-9]{0,4}", port)
             or int(port) > 65535
         ):

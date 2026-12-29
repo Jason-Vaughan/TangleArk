@@ -8,6 +8,7 @@ from subprocess import TimeoutExpired
 
 import pytest
 
+from tangleark import setup
 from tangleark.setup import SetupError
 from tangleark.uninstall import (
     HELPER,
@@ -777,6 +778,8 @@ def test_require_exactly_one_authority(key):
                 "/storage",
                 STATUS,
                 STAGING + "/nested",
+                "/mnt/Pat's",
+                '"/mnt/Pat\'s $HOME"',
                 "/a$HOME",
                 "/a\\b",
                 "/" + "x" * 256,
@@ -788,10 +791,10 @@ def test_require_exactly_one_authority(key):
             "DANGEROUS_BIND_ADDRESS_OVERRIDE",
             [
                 "localhost",
-                "::",
-                "0.0.0.0",
+                "0:0:0:0:0:0:0:1",
+                "127.0.00.1",
                 "224.0.0.1",
-                "8.8.8.8",
+                "255.255.255.255",
                 "::ffff:127.0.0.1",
                 "fe80::1%dev",
             ],
@@ -836,3 +839,100 @@ def test_refuse_invalid_evidence():
     assert parse_settings_evidence(None) is None
     assert parse_settings_evidence(replace(_evidence(), fingerprint="do-not-print")) is None
     assert parse_settings_evidence(replace(_evidence(), contents=bytearray())) is None
+
+
+@pytest.mark.parametrize(
+    ("mode", "hostname", "port", "address"),
+    [
+        ("online", "localhost", 8080, "127.0.0.1"),
+        ("offline", "ark.example.test", 9123, "0.0.0.0"),
+        ("online", "ark.example.test", 9443, "::"),
+        ("offline", "localhost", 8181, "8.8.8.8"),
+    ],
+)
+def test_setup_settings_round_trip(
+    settings_tree, monkeypatch, capsys, mode, hostname, port, address
+):
+    target, path = settings_tree
+    root = path.parents[1]
+    (path.parent / "compose.yaml").write_text("services: {}\n")
+    if mode == "online":
+        path.unlink()  # A fresh setup defaults to online.
+    else:
+        path.write_text("TANGLEARK_RUNTIME_MODE=offline\nTANGLEARK_COMPOSE_PROJECT=ark-1\n")
+    plan = setup.SetupPlan(
+        project_root=root,
+        archive_root=root / "mnt" / "Pat's Library",
+        staging_root=root / "mnt" / "staging",
+        status_root=path.parent / "status",
+        bind_address=address,
+        port=port,
+        architecture="x86_64",
+        free_bytes=0,
+        docker="/opt/Private Docker/bin/docker",
+        systemctl="/unused/systemctl",
+    )
+
+    def deny(*args, **kwargs):
+        pytest.fail("unexpected host operation")
+
+    # The serving fixture is unrelated to the deployment settings writer.
+    monkeypatch.setattr(setup, "install_fixture", lambda plan: None)
+    for name in ("os.system", "subprocess.Popen", "socket.socket"):
+        monkeypatch.setattr(name, deny)
+    assert setup.configure(plan, hostname=hostname) == path
+    evidence = read_settings_evidence(target)
+    assert evidence is not None
+    assert b"TANGLEARK_HOSTNAME=" + hostname.encode() + b"\n" in evidence.contents
+    assert b"'/opt/Private Docker/bin/docker' compose" in evidence.contents
+    parsed = parse_settings_evidence(evidence)
+    assert parsed is not None
+    assert (parsed.mode, parsed.port, parsed.address) == (mode, port, address)
+    assert (
+        parsed.project == "ark-1" if mode == "offline" else parsed.project.startswith("tangleark-")
+    )
+    assert (parsed.archive, parsed.staging, parsed.status) == (
+        str(plan.archive_root),
+        str(plan.staging_root),
+        str(plan.status_root),
+    )
+    assert parsed.fingerprint == evidence.fingerprint
+    assert read_settings_evidence(target) == evidence
+    for private in ("Pat's Library", "Private Docker", address, hostname):
+        assert private not in repr(parsed) + repr(evidence)
+    assert capsys.readouterr() == ("", "")
+
+
+def test_literal_apostrophes_and_quoted_command_tokens():
+    fields = dict(
+        _AUTHORITIES,
+        ARCHIVE_PATH='"' + "/mnt/Pat's Library" + '"',
+        STAGING_PATH='"/mnt/Pat\'s Staging"',
+        STATUS_PATH='"/mnt/Pat\'s Status"',
+        MANAGER_RELOAD_COMMAND="\"sudo -n '/opt/Docker Tools/docker' compose restart kiwix\"",
+    )
+    parsed = parse_settings_evidence(_evidence(fields))
+    assert parsed is not None
+    assert parsed.archive == "/mnt/Pat's Library"
+    assert parsed.staging == "/mnt/Pat's Staging"
+    assert parsed.status == "/mnt/Pat's Status"
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        b"TANGLEARK_HOSTNAME",
+        b'TANGLEARK_HOSTNAME="Pat\'s"',
+        b"TANGLEARK_COMPOSE_COMMAND='/opt/Docker Tools/docker'",
+        b'TANGLEARK_COMPOSE_COMMAND="\'/opt/Docker Tools/docker compose"',
+        b"TANGLEARK_COMPOSE_COMMAND=\"'/opt/Docker Tools/docker'x compose\"",
+        b"TANGLEARK_COMPOSE_COMMAND=\"'' compose\"",
+        b"TANGLEARK_COMPOSE_COMMAND=\"'/opt/$HOME/docker' compose\"",
+        b"TANGLEARK_COMPOSE_COMMAND=\"'/opt/$(id)/docker' compose\"",
+        b"TANGLEARK_COMPOSE_COMMAND=\"'/opt/Bad\\ Path/docker' compose\"",
+        b"TANGLEARK_MANAGER_RELOAD_COMMAND=\"'/opt/Bad; Path/docker' compose\"",
+    ],
+)
+def test_reject_malformed_command_and_optional_fields(extra, capsys):
+    assert parse_settings_evidence(_evidence(extra=extra)) is None
+    assert capsys.readouterr() == ("", "")

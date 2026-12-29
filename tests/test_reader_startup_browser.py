@@ -681,6 +681,14 @@ class _Page:
         self.paused = True
 
     def advance(self, ms):
+        # Keep the detector's network tasks and timer callbacks on separate
+        # clock turns. Observe every budget barrier, including the final slice.
+        while self.local and ms > 250:
+            self._budget(250)
+            ms -= 250
+        self._budget(ms)
+
+    def _budget(self, ms):
         before = len(self.events("Emulation.virtualTimeBudgetExpired"))
         policy = "pauseIfNetworkFetchesPending" if self.local else "advance"
         self.call("Emulation.setVirtualTimePolicy", policy=policy, budget=ms)

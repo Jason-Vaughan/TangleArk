@@ -1097,7 +1097,9 @@ def _walk_roles(rows, item, paths, host_mounts, locations, binding):
             used.add(origin)
             if current != path or absent or role.name in _TREES | _ANCHORS:
                 _require(obj.kind == "directory")
-                _require_access(obj, item.target.uid, 0o1)
+                # _read_settings opens every directory from / through deploy read-only.
+                required = 0o5 if role.name == "settings" else 0o1
+                _require_access(obj, item.target.uid, required)
             else:
                 _require(obj.kind == "file" and obj.links == 1)
                 _require_access(obj, item.target.uid, 0o4)

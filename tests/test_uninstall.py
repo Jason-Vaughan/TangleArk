@@ -1485,6 +1485,8 @@ def test_storage_object_trust_and_identity():
 
     for path, mutation in (
         ("/example", dict(kind="symlink")),
+        ("/example", dict(mode=0o311)),
+        ("/", dict(uid=0, mode=0o711, writers=frozenset({0}))),
         (ARCHIVE, dict(kind="magic")),
         (STAGING, dict(uid=0)),
         (STATUS, dict(writers=frozenset({1001, 2000}))),
@@ -1500,6 +1502,8 @@ def test_storage_object_trust_and_identity():
         blocked(change_row(good, "objects", index(path), **mutation))
     other = inventory(settings_id="other")
     blocked(replace(good, storage=replace(other.storage, binding=good.storage.binding)))
+    search_only = change_row(good, "objects", index("/storage"), mode=0o311)
+    check_pair(search_only, search_only, allowed=True)
     sticky = change_row(good, "objects", index("/example"), uid=0, mode=0o1777)
     check_pair(sticky, sticky, allowed=True)
     blocked(change_row(good, "objects", index(ARCHIVE), uid=0, mode=0o1777))

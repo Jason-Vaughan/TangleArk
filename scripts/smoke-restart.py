@@ -1,4 +1,4 @@
-"""Check two synthetic reader transcripts. No transport or restart is performed."""
+"""Simulate a reader restart with injected adapters only. No live transport or processes."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from html.parser import HTMLParser
+from typing import Protocol
 from urllib.parse import urlencode, urljoin, urlsplit
 
 ARTICLE = "/content/tangleark_fixture/index.html"
@@ -243,6 +244,150 @@ def _verify_phase(
     _, negative = search(secrets.token_hex(16))
     if negative.links:
         raise ReaderError("unexpected negative search hit")
+
+
+@dataclass(frozen=True)
+class Serving:
+    """Immutable simulated process identity and mounted archive fingerprint."""
+
+    owner: str
+    identity: str
+    archive: str
+
+
+class Simulation(Protocol):
+    """In-memory lifecycle contract. Each call is one synchronous simulation step."""
+
+    def archive(self) -> str:
+        """Return a fingerprint covering archive identity and contents."""
+        ...
+
+    def start(self, owner: str, archive: str) -> None:
+        """Create a serving instance tagged with the fresh ownership token."""
+        ...
+
+    def current(self) -> Serving | None:
+        """Return the active instance, or None when fully stopped."""
+        ...
+
+    def ready(self, instance: Serving) -> bool:
+        """Poll once without waiting."""
+        ...
+
+    def stop(self, instance: Serving) -> None:
+        """Compare and stop only the exact owned instance or raise."""
+        ...
+
+
+def _nonblank(value: object) -> bool:
+    return type(value) is str and bool(value.strip())
+
+
+def _owned(value: object, owner: str) -> bool:
+    return (
+        type(value) is Serving
+        and _nonblank(value.owner)
+        and value.owner == owner
+        and _nonblank(value.identity)
+        and _nonblank(value.archive)
+    )
+
+
+def _archive_matches(process: Simulation, expected: str) -> bool:
+    observed = process.archive()
+    return _nonblank(observed) and observed == expected
+
+
+def simulate_restart(
+    port: int,
+    process: Simulation,
+    request: Callable[[Serving, str], Response],
+    evidence: list[Observation],
+    *,
+    attempts: int = 120,
+) -> None:
+    """Verify both synthetic phases within a finite poll budget per start."""
+    if type(port) is not int or not 1 <= port <= 65535:
+        raise ReaderError("invalid port")
+    if type(attempts) is not int or not 1 <= attempts <= 120:
+        raise ReaderError("invalid poll budget")
+    archive = process.archive()
+    if not _nonblank(archive):
+        raise ReaderError("missing archive")
+
+    previous = None
+    for phase in ("before", "after"):
+        previous = _serve_phase(
+            port, phase, process, request, evidence, attempts, archive, previous
+        )
+
+
+def _serve_phase(
+    port: int,
+    phase: str,
+    process: Simulation,
+    request: Callable[[Serving, str], Response],
+    evidence: list[Observation],
+    attempts: int,
+    archive: str,
+    previous: str | None,
+) -> str:
+    if process.current() is not None:
+        raise ReaderError(f"{phase}: occupied service")
+    owner = secrets.token_hex(16)
+    instance = None
+    try:
+        process.start(owner, archive)
+        instance = process.current()
+        if not _owned(instance, owner):
+            raise ReaderError("missing or unowned serving identity")
+        if instance.identity == previous:
+            raise ReaderError("serving identity reused")
+
+        def check() -> None:
+            current = process.current()
+            if not _owned(current, owner) or current != instance:
+                raise ReaderError("serving instance changed")
+            if instance.archive != archive or not _archive_matches(process, archive):
+                raise ReaderError("archive changed")
+
+        for _ in range(attempts):
+            check()
+            if process.ready(instance) is True:
+                break
+        else:
+            raise ReaderError("readiness exhausted")
+
+        def get(url: str) -> Response:
+            check()
+            return request(instance, url)
+
+        _verify_phase(port, phase, get, evidence)
+        check()
+    except Exception as error:
+        raise ReaderError(f"{phase}: {error}") from error
+    finally:
+        # A failed start may still have created an instance under this token.
+        current = process.current()
+        if current is None and instance is not None:
+            raise ReaderError(f"{phase}: instance disappeared before stop")
+        if current is not None:
+            if (
+                not _owned(current, owner)
+                or (instance is None and current.archive != archive)
+                or (instance is not None and not _owned(instance, owner))
+                or (instance is not None and current != instance)
+            ):
+                raise ReaderError(f"{phase}: refusing cleanup of unexpected instance")
+            try:
+                process.stop(current)
+            except Exception as error:
+                raise ReaderError(f"{phase}: stop failed: {error}") from error
+            if process.current() is not None:
+                raise ReaderError(f"{phase}: stop unconfirmed")
+    if not _archive_matches(process, archive):
+        raise ReaderError(f"{phase}: archive changed during stop")
+    return instance.identity
 
 
 if __name__ == "__main__":

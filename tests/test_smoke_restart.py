@@ -175,3 +175,261 @@ def test_invalid_port_rejected_before_request(port):
     with pytest.raises(ReaderError, match="invalid port"):
         verify(port, transcript, transcript, [])
     assert transcript.urls == []
+
+
+Serving = reader["Serving"]
+simulate = reader["simulate_restart"]
+
+
+class FakeProcess:
+    def __init__(self):
+        self.active = None
+        self.fingerprint = "fixture-v1"
+        self.identities = iter(["first", "second"])
+        self.events = []
+        self.polls = 0
+        self.transcripts = {"first": Transcript(), "second": Transcript()}
+
+    def archive(self):
+        return self.fingerprint
+
+    def current(self):
+        return self.active
+
+    def start(self, owner, archive):
+        assert self.active is None
+        self.active = Serving(owner, next(self.identities), archive)
+        self.events.append(("start", self.active))
+        self.polls = 0
+
+    def ready(self, instance):
+        assert instance == self.active
+        self.polls += 1
+        self.events.append(("poll", instance))
+        return self.polls == 2
+
+    def request(self, instance, url):
+        assert self.active == instance and self.polls == 2
+        self.events.append(("request", instance))
+        return self.transcripts[instance.identity](url)
+
+    def stop(self, instance):
+        assert self.active == instance
+        self.events.append(("stop", instance))
+        self.active = None
+
+
+def test_simulated_restart_sequence():
+    process = FakeProcess()
+    evidence = []
+    simulate(8844, process, process.request, evidence, attempts=2)
+    first, second = [instance for event, instance in process.events if event == "start"]
+    assert first.owner != second.owner
+    assert first.archive == second.archive == "fixture-v1"
+    assert [first.identity, second.identity] == ["first", "second"]
+    assert process.events == [
+        (event, instance)
+        for instance in (first, second)
+        for event in ["start", "poll", "poll", *(["request"] * 6), "stop"]
+    ]
+    assert process.active is None
+    assert [item.phase for item in evidence] == ["before"] * 6 + ["after"] * 6
+    assert [item.url for item in evidence].count(SEARCH) == 2
+    assert evidence[5].url != evidence[11].url
+
+
+@pytest.mark.parametrize("budget", [0, -1, 121, True, 1.5])
+def test_invalid_budget_never_starts(budget):
+    process = FakeProcess()
+    with pytest.raises(ReaderError, match="budget"):
+        simulate(8844, process, process.request, [], attempts=budget)
+    assert not process.events
+
+
+def test_readiness_failure_stops_before_requests():
+    process = FakeProcess()
+    with pytest.raises(ReaderError, match="before: readiness"):
+        simulate(8844, process, process.request, [], attempts=1)
+    assert [event for event, _ in process.events] == ["start", "poll", "stop"]
+
+
+@pytest.mark.parametrize(
+    ("identity", "phase", "count"), [("first", "before", 3), ("second", "after", 9)]
+)
+def test_reader_failure_retains_evidence_and_stops(identity, phase, count):
+    process = FakeProcess()
+    process.transcripts[identity].responses[SEARCH] = EMPTY
+    evidence = []
+    with pytest.raises(ReaderError, match=f"{phase}: missing unique"):
+        simulate(8844, process, process.request, evidence)
+    assert len(evidence) == count
+    assert evidence[-1].url == SEARCH
+    assert process.events[-1][0] == "stop"
+    assert process.active is None
+
+
+def test_reused_identity_rejected_before_second_request():
+    process = FakeProcess()
+    process.identities = iter(["first", "first"])
+    with pytest.raises(ReaderError, match="after: serving identity reused"):
+        simulate(8844, process, process.request, [])
+    assert len(process.transcripts["first"].urls) == 6
+    assert process.active is None
+
+
+@pytest.mark.parametrize("when", ["initial", "during"])
+def test_never_stops_foreign_instance(when):
+    process = FakeProcess()
+    foreign = Serving("elsewhere", "first", "fixture-v1")
+    if when == "initial":
+        process.active = foreign
+
+    def replace(instance, url):
+        process.active = foreign
+        return Response(500)
+
+    with pytest.raises(ReaderError, match=r"occupied|refusing cleanup"):
+        simulate(8844, process, replace, [])
+    assert process.active == foreign
+    assert not any(event == "stop" for event, _ in process.events)
+
+
+@pytest.mark.parametrize("value", [bytearray(b"v1"), True, "", "  "])
+def test_invalid_baseline_prevents_start(value):
+    process = FakeProcess()
+    process.fingerprint = value
+    with pytest.raises(ReaderError, match="missing archive"):
+        simulate(8844, process, process.request, [])
+    assert not process.events
+
+
+@pytest.mark.parametrize("partial", [False, True])
+@pytest.mark.parametrize("identity", ["", "  ", True, bytearray(b"first")])
+def test_invalid_identity_refuses_cleanup(identity, partial):
+    process = FakeProcess()
+    process.identities = iter([identity])
+    start = process.start
+
+    def launch(owner, archive):
+        start(owner, archive)
+        if partial:
+            raise RuntimeError("partial start")
+
+    process.start = launch
+    with pytest.raises(ReaderError, match="before: refusing cleanup"):
+        simulate(8844, process, process.request, [])
+    assert [event for event, _ in process.events] == ["start"]
+    assert process.active is not None
+
+
+def test_partial_start_cleanup():
+    process = FakeProcess()
+    start = process.start
+
+    def fail(owner, archive):
+        start(owner, archive)
+        raise RuntimeError("partial start")
+
+    process.start = fail
+    with pytest.raises(ReaderError, match="before: partial start"):
+        simulate(8844, process, process.request, [])
+    assert [event for event, _ in process.events] == ["start", "stop"]
+
+
+class StringAlias(str):
+    pass
+
+
+@pytest.mark.parametrize("when", ["request", "stop"])
+def test_equal_non_plain_fingerprint_rejected(when):
+    process = FakeProcess()
+    original = getattr(process, when)
+
+    def replace(*args):
+        process.fingerprint = StringAlias(process.fingerprint)
+        return original(*args)
+
+    setattr(process, when, replace)
+    with pytest.raises(ReaderError, match="before: archive changed"):
+        simulate(8844, process, process.request, [])
+    assert process.active is None
+    assert not process.transcripts["second"].urls
+
+
+@pytest.mark.parametrize("field", ["owner", "identity", "archive"])
+def test_equal_replacement_requires_valid_fields(field):
+    process = FakeProcess()
+
+    def replace(instance, url):
+        values = vars(instance).copy()
+        values[field] = StringAlias(values[field])
+        process.active = Serving(**values)
+        return process.request(instance, url)
+
+    with pytest.raises(ReaderError, match="before: refusing cleanup"):
+        simulate(8844, process, replace, [])
+    assert len(process.transcripts["first"].urls) == 1
+    assert not any(event == "stop" for event, _ in process.events)
+
+
+@pytest.mark.parametrize("when", ["mount", "request", "stop"])
+def test_archive_drift_blocks_restart(when):
+    process = FakeProcess()
+    if when == "mount":
+        start = process.start
+        process.start = lambda owner, archive: start(owner, "wrong")
+
+    def request(instance, url):
+        if when == "request":
+            process.fingerprint = "changed"
+        return process.request(instance, url)
+
+    def stop(instance):
+        process.active = None
+        process.fingerprint = "changed"
+
+    if when == "stop":
+        process.stop = stop
+    with pytest.raises(ReaderError, match="before: archive changed"):
+        simulate(8844, process, request, [])
+    assert process.active is None
+    assert not process.transcripts["second"].urls
+
+
+@pytest.mark.parametrize("identity", ["first", "second"])
+def test_unconfirmed_stop_blocks_pass(identity):
+    process = FakeProcess()
+    stop = process.stop
+    process.stop = lambda instance: None if instance.identity == identity else stop(instance)
+    with pytest.raises(ReaderError, match="stop unconfirmed"):
+        simulate(8844, process, process.request, [])
+    assert process.active.identity == identity
+
+
+def test_stop_error_preserves_reader_failure():
+    process = FakeProcess()
+    process.transcripts["first"].negative = results(PATH)
+
+    def stop(instance):
+        raise RuntimeError("adapter failure")
+
+    process.stop = stop
+    with pytest.raises(ReaderError, match="before: stop failed: adapter failure") as failure:
+        simulate(8844, process, process.request, [])
+    assert "negative search hit" in str(failure.value.__cause__.__context__)
+    assert not process.transcripts["second"].urls
+
+
+def test_second_start_has_independent_poll_limit():
+    process = FakeProcess()
+    ready = process.ready
+
+    def poll(instance):
+        return ready(instance) and instance.identity == "first"
+
+    process.ready = poll
+    with pytest.raises(ReaderError, match="after: readiness exhausted"):
+        simulate(8844, process, process.request, [], attempts=3)
+    assert process.polls == 3
+    assert not process.transcripts["second"].urls
+    assert process.active is None

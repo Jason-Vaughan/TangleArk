@@ -190,11 +190,26 @@ def _identity(info: os.stat_result) -> tuple[int, ...]:
     )
 
 
+def _trusted_directory(info: os.stat_result, uid: int, *, selected: bool) -> bool:
+    """Only root or the selected user may control a path component."""
+    if not stat.S_ISDIR(info.st_mode):
+        return False
+    if selected:
+        return info.st_uid == uid and not info.st_mode & 0o022
+    # A root-owned sticky directory (e.g. /tmp) protects an existing
+    # trusted child from replacement. Check that child's owner in turn.
+    if info.st_mode & 0o022:
+        return info.st_uid == 0 and bool(info.st_mode & stat.S_ISVTX)
+    return info.st_uid in (0, uid)
+
+
 def _read_settings(target: Target) -> SettingsEvidence:
     """Pin the absolute path and verify every named entry again after the read."""
     if (
-        type(target.uid) is not int
+        type(target) is not Target
+        or type(target.uid) is not int
         or target.uid != os.getuid()
+        or target.uid != os.geteuid()
         or type(target.root) is not str
         or len(target.root) > 4096
         or not _path(target.root)
@@ -214,7 +229,10 @@ def _read_settings(target: Target) -> SettingsEvidence:
     with ExitStack() as stack:
         parent = os.open("/", flags | os.O_DIRECTORY)
         stack.callback(close_once, parent)
-        entries = []
+        root = os.fstat(parent)
+        if not _trusted_directory(root, target.uid, selected=False):
+            raise ValueError
+        entries = [(parent, ".", root)]
         components = (*PurePosixPath(target.root).parts[1:], "deploy")
         if len(components) > 128:
             raise ValueError
@@ -223,7 +241,7 @@ def _read_settings(target: Target) -> SettingsEvidence:
             stack.callback(close_once, child)
             info = os.fstat(child)
             selected = index >= len(components) - 2
-            if selected and (info.st_uid != target.uid or info.st_mode & 0o022):
+            if not _trusted_directory(info, target.uid, selected=selected):
                 raise ValueError
             entries.append((parent, name, info))
             parent = child

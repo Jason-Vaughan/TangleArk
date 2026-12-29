@@ -1399,7 +1399,13 @@ def test_backing_overlap(role, source):
 
 @pytest.mark.parametrize(
     "required",
-    [PYTHON, *(TARGET.config_root + "/tangleark-managed/" + n for n in (MANAGER, HELPER, TIMER))],
+    [
+        PYTHON,
+        *(TARGET.config_root + "/tangleark-managed/" + n for n in (MANAGER, HELPER, TIMER)),
+        *(TARGET.config_root + "/systemd/user/" + n for n in (MANAGER, HELPER, TIMER)),
+        TARGET.config_root + "/systemd/user/default.target.wants/" + MANAGER,
+        TARGET.config_root + "/systemd/user/timers.target.wants/" + TIMER,
+    ],
 )
 def test_required_installation_files(required):
     for conflict in (required, required + "/child", str(PurePosixPath(required).parent)):
@@ -1409,6 +1415,22 @@ def test_required_installation_files(required):
     blocked(inventory(archive=required, binds=(("archive", "/scratch/data"),)))
     sibling = inventory(archive=required + "-archive", binds=(("staging", required + "-stage"),))
     check_pair(sibling, sibling, allowed=True)
+
+
+@pytest.mark.parametrize("name, target", [(MANAGER, "default"), (TIMER, "timers")])
+def test_disabled_unit_retains_only_direct_link(name, target):
+    user = TARGET.config_root + "/systemd/user/"
+
+    def disabled(snapshot):
+        units = tuple(replace(u, enabled=False) if u.name == name else u for u in snapshot.units)
+        return replace(snapshot, units=units)
+
+    blocked(disabled(inventory(archive=user + name)))
+    blocked(disabled(inventory(binds=(("staging", user + name),))))
+    unused = user + target + ".target.wants/" + name
+    for snapshot in (inventory(archive=unused), inventory(binds=(("staging", unused),))):
+        first = disabled(snapshot)
+        assert classify_preview(TARGET, first, first).exit_code == 0
 
 
 def test_storage_links():

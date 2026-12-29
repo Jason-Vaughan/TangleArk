@@ -1154,12 +1154,17 @@ def _walk_roles(rows, item, paths, host_mounts, locations, binding):
     return leaves
 
 
-def _check_installation_files(item, paths, leaves, host_mounts):
-    # Each unit's direct target and loaded fragment must name the same file.
-    files = [
-        _physical_path(item.interpreter),
-        *(_physical_path(_unit_source(item, name)) for name in (MANAGER, HELPER, TIMER)),
-    ]
+def _check_installation_files(item, units, paths, leaves, host_mounts):
+    # Reserve the link entries themselves without following them to their sources.
+    user = item.target.config_root + "/systemd/user/"
+    wants = {MANAGER: "default.target.wants", TIMER: "timers.target.wants"}
+    _require(len(units) == 3)
+    files = [_physical_path(item.interpreter)]
+    for unit in units:
+        files.append(_physical_path(_unit_source(item, unit.name)))
+        files.append(_physical_path(user + unit.name))
+        if unit.enabled and unit.name in wants:
+            files.append(_physical_path(user + wants[unit.name] + "/" + unit.name))
     host_roles = {name: (None, PurePosixPath(path)) for name, path in paths.items()}
     for roles, required in (
         (host_roles, [(None, path) for path in files]),
@@ -1249,7 +1254,7 @@ def _storage_snapshot(snapshot: Inventory):
     locations = _objects(evidence.objects, item.target.uid)
     mounts, host_mounts = _mount_graph(evidence.mounts, b.namespace, paths)
     leaves = _walk_roles(evidence.roles, item, paths, host_mounts, locations, b)
-    _check_installation_files(item, paths, leaves, host_mounts)
+    _check_installation_files(item, snapshot.units, paths, leaves, host_mounts)
     _check_consumers(
         snapshot, evidence.consumers, leaves, paths, locations, mounts, host_mounts, b.namespace
     )

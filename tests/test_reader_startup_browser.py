@@ -155,6 +155,7 @@ class _Server(ThreadingHTTPServer):
 
     def __init__(self, html, local):
         self.lock = threading.Lock()
+        self.connections = itertools.count(1)
         self.ledger = []
         self.errors = []
         self.holds = []
@@ -174,7 +175,8 @@ class _Server(ThreadingHTTPServer):
             self.holds.extend(reply for reply in replies if reply.hold)
 
     def handle_error(self, request, client_address):
-        self.errors.append(repr(sys.exception()))
+        with self.lock:
+            self.errors.append((client_address, repr(sys.exception())))
 
     def get_request(self):
         sock, addr = super().get_request()
@@ -190,15 +192,61 @@ class _Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
+    def setup(self):
+        super().setup()
+        with self.server.lock:
+            self.connection_id = next(self.server.connections)
+        self.row = None
+
+    def _disconnect(self, error):
+        self.close_connection = True
+        with self.server.lock:
+            row = self.row
+            detail = {
+                "connection": self.connection_id,
+                "stage": self.stage,
+                "error": repr(error),
+                "time": time.monotonic(),
+            }
+            if row is not None:
+                row["disconnect"] = detail["time"]
+                detail.update(
+                    (key, row.get(key)) for key in ("ordinal", "action", "target", "cancel_id")
+                )
+            # Only a held response released after its own CDP cancellation may reset.
+            # No generic exception for a negative test, a previous request or teardown.
+            if not detail.get("cancel_id") or self.stage not in ("headers", "body", "close"):
+                self.server.errors.append(detail)
+            print("Server disconnect", detail)
+
+    def handle_one_request(self):
+        self.stage = "keep-alive read" if self.row is not None else "request line"
+        try:
+            super().handle_one_request()
+        except (BrokenPipeError, ConnectionResetError) as error:
+            self._disconnect(error)
+
+    def finish(self):
+        # A failed buffered write can fail again when the stream closes.
+        self.stage = "close"
+        try:
+            super().finish()
+        except (BrokenPipeError, ConnectionResetError) as error:
+            self._disconnect(error)
+            self.rfile.close()
+
     def parse_request(self):
+        self.stage = "request headers"
+        self.row = None
         if not super().parse_request():
             self.server.errors.append("malformed HTTP request")
             return False
         server = self.server
         target = self.requestline.split()[1]
         with server.lock:
-            row = {
+            self.row = row = {
                 "ordinal": len(server.ledger),
+                "connection": self.connection_id,
                 "action": server.action,
                 "target": target,
                 "method": self.command,
@@ -216,14 +264,14 @@ class _Handler(BaseHTTPRequestHandler):
                 server.errors.append(f"unexpected request {row}")
                 reply = _Reply(b"{}", 403)
             row["bytes"] = len(reply.body)
+            row["hold"] = reply.hold
             row["status"] = reply.status
             row["digest"] = _sha(reply.body)
             row["csp"] = _csp(reply.body) if reply.mime.startswith("text/html") else None
         try:
             self._serve(reply, row)
-        except (BrokenPipeError, ConnectionResetError):
-            with server.lock:
-                row["disconnect"] = time.monotonic()
+        except (BrokenPipeError, ConnectionResetError) as error:
+            self._disconnect(error)
         finally:
             with server.lock:
                 row["finish"] = time.monotonic()
@@ -231,9 +279,13 @@ class _Handler(BaseHTTPRequestHandler):
         return False
 
     def _serve(self, reply, row):
+        close = bool(reply.hold or reply.omit_length or reply.truncate)
+        if close:
+            self.close_connection = True
         reply.barrier("headers")
+        self.stage = "headers"
         self.send_response(reply.status)
-        if reply.omit_length or reply.truncate:
+        if close:
             self.send_header("Connection", "close")
         self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Type", reply.mime)
@@ -246,14 +298,14 @@ class _Handler(BaseHTTPRequestHandler):
         self.end_headers()
         cut = len(reply.body) // 2 if reply.hold == "body" or reply.truncate else 0
         if cut:
+            self.stage = "prefix"
             self.wfile.write(reply.body[:cut])
             self.wfile.flush()
             with self.server.lock:
                 row["prefix"] = time.monotonic()
             reply.barrier("body")
-        if reply.truncate:
-            self.close_connection = True
-        else:
+        if not reply.truncate:
+            self.stage = "body"
             self.wfile.write(reply.body[cut:])
             self.wfile.flush()
             with self.server.lock:
@@ -656,6 +708,21 @@ class _Page:
         assert "exceptionDetails" not in result, result
         return result["result"].get("value")
 
+    def owner_snapshot(self):
+        """Read the unmodified control before closing the browser, even on audit failure."""
+        dom = self.evaluate("""({
+            status: document.querySelector('#library-catalog-status')?.textContent,
+            disabled: document.querySelector('#library-check-updates')?.disabled,
+            searchHidden: document.querySelector('#library-catalog-search')?.hidden,
+            open: document.querySelector('#library-menu')?.open
+        })""")
+        requests = {
+            r["id"]: (r["url"].removeprefix(self.origin), r["result"])
+            for r in self.trace()
+            if r["action"] == self.pipe.action
+        }
+        print("Owner DOM", self.pipe.action, dom, requests)
+
     def wait(self, condition, label):
         deadline = time.monotonic() + TIMEOUT
         while time.monotonic() < deadline:
@@ -677,6 +744,34 @@ class _Page:
             self.server.action = action
         if failure:
             self.failures.add(action)
+
+    def catalog_request_id(self):
+        [request] = [
+            p
+            for p in self.events("Network.requestWillBeSent", self.pipe.action)
+            if p["type"] == "Fetch" and p["request"]["url"] == self.origin + CATALOG
+        ]
+        return request["requestId"]
+
+    def release_after_cancel(self, held):
+        action = self.pipe.action
+        assert action in self.failures and held.reached.is_set() and not held.release.is_set()
+        rid = self.catalog_request_id()
+        self.wait(
+            lambda: any(
+                p["requestId"] == rid and p.get("canceled") is True and not p.get("blockedReason")
+                for p in self.events("Network.loadingFailed")
+            ),
+            f"native cancellation of {action} {rid}",
+        )
+        with self.server.lock:
+            [row] = [
+                r for r in self.server.ledger if r["action"] == action and r["target"] == CATALOG
+            ]
+            assert row["hold"] == held.hold and "finish" not in row
+            row["cancel_id"] = rid
+            print("Confirmed cancellation", action, rid, row["connection"], row["ordinal"])
+        held.release.set()
 
     def navigate(self, path="/"):
         result = self.call("Page.navigate", url=self.origin + path)
@@ -788,47 +883,80 @@ class _Page:
                 active[rid]["result"] = "finished"
         return history
 
+    def _event_detail(self, index):
+        action, method, event = self.pipe.events[index]
+        detail = {
+            "sequence": index,
+            "arrival": self.pipe.arrivals[index],
+            "action": action,
+            "method": method,
+        }
+        for key in (
+            "requestId",
+            "type",
+            "timestamp",
+            "dataLength",
+            "encodedDataLength",
+            "errorText",
+            "canceled",
+            "blockedReason",
+        ):
+            if key in event:
+                detail[key] = event[key]
+        if method == "Network.responseReceived":
+            response = event["response"]
+            for key in ("status", "connectionId", "connectionReused", "encodedDataLength"):
+                detail[key] = response.get(key)
+        if method == "Runtime.bindingCalled":
+            report = json.loads(event["payload"])
+            detail.update(report=report["event"], id=report.get("id"))
+        return detail
+
     def _terminal_details(self, rid, rows):
         """Compare host receipt order. A complete byte count alone cannot prove JS EOF."""
         [request] = [r for r in self.trace() if r["id"] == rid]
         path = request["url"].removeprefix(self.origin)
         matching = [r for r in rows if (r["action"], r["target"]) == (request["action"], path)]
+        terminal = ("Network.loadingFinished", "Network.loadingFailed")
+        [end] = [
+            i
+            for i, (_, method, event) in enumerate(self.pipe.events)
+            if event.get("requestId") == rid and method in terminal
+        ]
+        arrival = self.pipe.arrivals[end]
         timeline = []
         received = 0
-        for i in range(request["sequence"], len(self.pipe.events)):
-            _, method, event = self.pipe.events[i]
-            if method == "Runtime.bindingCalled":
-                report = json.loads(event["payload"])
-                timeline.append((i, report["event"], report.get("id")))
-            if method in (
+        for i, (action, method, event) in enumerate(self.pipe.events):
+            same = event.get("requestId") == rid
+            if same and method == "Network.dataReceived":
+                received += event["dataLength"]
+            milestone = method in (
+                "Runtime.bindingCalled",
                 "Page.frameStartedNavigating",
                 "Page.frameNavigated",
                 "Emulation.virtualTimeBudgetExpired",
-            ):
-                timeline.append((i, method))
-            if event.get("requestId") != rid:
-                continue
-            if method == "Network.dataReceived":
-                received += event["dataLength"]
-                timeline.append((i, "data", received))
-            if method == "Network.loadingFailed":
-                timeline.append((i, event["errorText"]))
-                arrival = self.pipe.arrivals[i]
-                return {
-                    "id": rid,
-                    "path": path,
-                    "action": request["action"],
-                    "wire": [
-                        (
-                            r["bytes"],
-                            r.get("flush", float("inf")) <= arrival,
-                            r.get("finish", float("inf")) <= arrival,
-                        )
-                        for r in matching
-                    ],
-                    "timeline": timeline,
+            )
+            sibling = action == request["action"] and method in terminal
+            during = request["sequence"] <= i <= end
+            if same or sibling or abs(i - end) <= 5 or (milestone and during):
+                timeline.append(self._event_detail(i))
+        return {
+            "id": rid,
+            "path": path,
+            "action": request["action"],
+            "received": received,
+            "wire": [
+                {
+                    "ordinal": r["ordinal"],
+                    "connection": r["connection"],
+                    "bytes": r["bytes"],
+                    "flushed_before_terminal": r.get("flush", float("inf")) <= arrival,
+                    "finished_before_terminal": r.get("finish", float("inf")) <= arrival,
                 }
-        raise AssertionError(f"missing failure event for {rid}")
+                for r in matching
+            ],
+            "timeline": timeline,
+        }
 
     def audit(self, final=False):
         """Compare individual actions and cumulative histories without clearing any observations."""
@@ -865,6 +993,7 @@ class _Page:
         if self.local:
             assert len(frames) == 1
         seen = {}
+        allowed_failures = set()
         network = []
         for action, method, p in self.pipe.events:
             if method != "Network.requestWillBeSent":
@@ -877,6 +1006,8 @@ class _Page:
             url = request["url"]
             assert url.startswith(self.origin + "/"), url
             path = url[len(self.origin) :]
+            if action in self.failures and path == CATALOG:
+                allowed_failures.add(rid)
             if path == "/favicon.ico":
                 assert p["type"] == "Other" and p["initiator"]["type"] == "other", p
             elif path in ("/", "/away") or path.startswith("/?"):
@@ -901,12 +1032,10 @@ class _Page:
                 assert headers["content-security-policy"] == document["csp"]
                 assert headers["cache-control"] == "no-store"
         for p in self.events("Network.loadingFailed"):
-            if p.get("blockedReason") or seen[p["requestId"]] not in self.failures:
-                print(
-                    "Terminal evidence (bytes, flushed, finished)",
-                    self._terminal_details(p["requestId"], rows),
-                )
-            assert not p.get("blockedReason") and seen[p["requestId"]] in self.failures, p
+            rid = p["requestId"]
+            if p.get("blockedReason") or rid not in allowed_failures:
+                print("Terminal evidence", self._terminal_details(rid, rows))
+            assert not p.get("blockedReason") and rid in allowed_failures, p
         wire = []
         for row in rows:
             assert row["method"] == "GET"
@@ -1019,12 +1148,19 @@ def _scenario(mode="baseline"):
                 yield page
                 page.settle_requests()
                 assert not server.catalog
+            except Exception as error:
+                if mode == "local" and "page" in locals():
+                    try:
+                        page.owner_snapshot()
+                    except Exception as diagnostic:
+                        error.add_note(f"Owner DOM unavailable: {diagnostic!r}")
+                raise
             finally:
                 for reply in server.holds:
                     reply.release.set()
                 pipe.shutdown()
                 assert proxy.attempts.empty(), list(proxy.attempts.queue)
-            assert not server.errors
+            assert not server.errors, server.errors
             page.audit(final=True)
         except Exception:
             diagnostics.seek(0)
@@ -1034,6 +1170,8 @@ def _scenario(mode="baseline"):
                 print("Browser history", page.trace())
             print("Events", [(a, m, p.get("requestId")) for a, m, p in pipe.events[-20:]])
             raise
+    # ThreadingHTTPServer joins its non-daemon handlers on close. Include late resets.
+    assert not server.errors, server.errors
 
 
 def test_startup_refresh_reload():
@@ -1065,7 +1203,9 @@ def test_startup_refresh_reload():
         page.state(["C"])
 
 
-@pytest.mark.parametrize("case", ["ready", "transition", "operation", "drawer", "plans"])
+@pytest.mark.parametrize(
+    "case", ["ready", "transition", "operation", "drawer", "drawer-real", "plans"]
+)
 def test_local_detector(case):
     """The known owner shell must trip the same monitor, even without the manager link."""
     assert hashlib.sha1(b"blob %d\0" % len(LOCAL) + LOCAL).hexdigest() == (
@@ -1075,7 +1215,14 @@ def test_local_detector(case):
         running = case == "operation"
         state = "preparing" if case == "transition" else "ready"
         page.server.routes.update(_owner_responses(state, running))
-        page.pause()
+        # Keep the real-time arm off the virtual clock through the entire drawer fetch.
+        real = case == "drawer-real"
+        print("Detector case", case)
+        if real:
+            case = "drawer"
+        else:
+            page.pause()
+        start = time.monotonic()
         page.begin("plain", "/", *STARTUP)
         page.navigate()
 
@@ -1107,7 +1254,8 @@ def test_local_detector(case):
         if case == "drawer":
             page.begin("open", *PROTECTED)
             page.click("#library-menu-label")
-            page.advance(50)
+            if not real:
+                page.advance(50)
             page.wait(
                 lambda: page.evaluate("document.querySelector('#library-menu').open"),
                 "drawer opened",
@@ -1117,6 +1265,18 @@ def test_local_detector(case):
                 lambda: page.evaluate("!document.querySelector('#library-check-updates').disabled"),
                 "idle inventory",
             )
+            if real:
+                page.pause()
+                assert time.monotonic() - start < 5, "real-time arm crossed first poll boundary"
+            page.owner_snapshot()
+            [projection] = [
+                r
+                for r in page.trace()
+                if r["action"] == "open" and r["url"] == page.origin + PROJECTION
+            ]
+            with page.server.lock:
+                rows = [dict(row) for row in page.server.ledger]
+            print("Drawer projection", page._terminal_details(projection["id"], rows))
         if case == "plans":
             page.begin("help", PLANS)
             page.navigate("/#help-plans")
@@ -1412,9 +1572,8 @@ def test_native_deadline(stage):
         page.navigate()
         assert held.reached.wait(TIMEOUT)
         page.state(status="Loading")
-        [request] = [p for p in page.events("Network.requestWillBeSent") if p["type"] == "Fetch"]
-        rid = request["requestId"]
         if stage == "body":
+            rid = page.catalog_request_id()
             page.wait(
                 lambda: any(
                     p["requestId"] == rid and p["dataLength"] > 0
@@ -1424,14 +1583,7 @@ def test_native_deadline(stage):
             )
         page.advance(5001)
         page.state(status="Reader unavailable")
-        page.wait(
-            lambda: any(
-                p["requestId"] == rid and p.get("canceled")
-                for p in page.events("Network.loadingFailed")
-            ),
-            "native cancellation",
-        )
-        held.release.set()
+        page.release_after_cancel(held)
         page.settle_requests()
         page.begin("no retry")
         page.advance(61_000)
@@ -1524,4 +1676,4 @@ def test_stale_cleanup_preserves_new_deadline():
         _report(page, "aborted", id=2)
         _report(page, "settled", id=2)
         page.state(status="Reader unavailable", count=2, persisted=True)
-        second.release.set()
+        page.release_after_cancel(second)

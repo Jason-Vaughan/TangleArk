@@ -173,6 +173,7 @@ class SettingsEvidence:
 
     fingerprint: str
     contents: bytes = field(repr=False)
+    root: str = field(repr=False)
 
 
 def _identity(info: os.stat_result) -> tuple[int, ...]:
@@ -280,7 +281,7 @@ def _read_settings(target: Target) -> SettingsEvidence:
         digest.update(contents)
     if close_failed:
         raise ValueError
-    return SettingsEvidence(digest.hexdigest(), contents)
+    return SettingsEvidence(digest.hexdigest(), contents, target.root)
 
 
 def read_settings_evidence(target: Target) -> SettingsEvidence | None:
@@ -373,10 +374,27 @@ def _software_root(status: str) -> str:
     return str(PurePosixPath(status).parent / "software")
 
 
-def _storage_paths_valid(archive: str, staging: str, status: str) -> bool:
+def _storage_paths_valid(root: str, archive: str, staging: str, status: str) -> bool:
     """Reject lexical overlap. Physical identity still requires independent evidence."""
-    seen: list[PurePosixPath] = []
-    for raw in (archive, staging, status, _software_root(status)):
+    if type(root) is not str or not _path(root):
+        return False
+    # Setup puts status, software and trust below deploy. Reserve individual
+    # inputs so their siblings remain usable, even with an external status path.
+    project = PurePosixPath(root)
+    deploy = project / "deploy"
+    trust = PurePosixPath(status).parent / "trust"
+    seen = [
+        project / ".github/release-signing-key.asc",
+        project / "collections.yaml",
+        deploy / ".env",
+        deploy / "compose.yaml",
+        deploy / "compose.offline.yaml",
+        deploy / "Caddyfile",
+        deploy / "ui/index.html",
+    ]
+    if trust != deploy / "trust":
+        seen.append(deploy / "trust")
+    for raw in (archive, staging, status, _software_root(status), str(trust)):
         if not _path(raw) or len(raw.encode()) >= 4096:
             return False
         path = PurePosixPath(raw)
@@ -417,7 +435,7 @@ def parse_settings_evidence(evidence: SettingsEvidence) -> DeploymentSettings | 
                 stamp,
             )
             or datetime.fromisoformat(stamp).tzinfo is None
-            or not _storage_paths_valid(*paths)
+            or not _storage_paths_valid(evidence.root, *paths)
             or "%" in address
             # Observe existing publications only. No permission to bind is implied.
             or _validated_bind(address, dangerous_bind_override=True) != address
@@ -448,7 +466,7 @@ def _installation_errors(target: Target, item: Installation) -> list[str]:
         or target.uid < 0
         or type(item.target.uid) is not int
         or not all(map(_path, paths))
-        or not _storage_paths_valid(item.archive, item.staging, item.status)
+        or not _storage_paths_valid(target.root, item.archive, item.staging, item.status)
         or item.safe_paths is not True
         or not re.fullmatch("[a-f0-9]{64}", item.fingerprint)
     ):

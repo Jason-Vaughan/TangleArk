@@ -789,7 +789,7 @@ _AUTHORITIES = {
 def _evidence(fields=None, extra=b""):
     fields = _AUTHORITIES if fields is None else fields
     data = "".join(f"TANGLEARK_{key}={value}\n" for key, value in fields.items())
-    return SettingsEvidence("c" * 64, data.encode() + extra)
+    return SettingsEvidence("c" * 64, data.encode() + extra, ROOT)
 
 
 def test_parse_private_settings(monkeypatch, capsys):
@@ -924,6 +924,62 @@ def test_refuse_invalid_authorities(key, invalid):
 def test_settings_refuse_overlap_with_derived_software_root(field, path):
     values = {**_AUTHORITIES, "STATUS_PATH": "/srv/status", field: path}
     assert parse_settings_evidence(_evidence(values)) is None
+
+
+@pytest.mark.parametrize("field", ["archive", "staging", "status"])
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/storage/trust",
+        DEPLOY + "/trust/release-signing-key.asc",
+        ROOT + "/.github/release-signing-key.asc",
+        ROOT + "/collections.yaml",
+        ROOT,
+        DEPLOY,
+        DEPLOY + "/.env",
+        DEPLOY + "/compose.yaml",
+        DEPLOY + "/compose.offline.yaml",
+        DEPLOY + "/Caddyfile/child",
+        DEPLOY + "/ui",
+        DEPLOY + "/ui/index.html",
+    ],
+)
+def test_protected_paths_refused_by_parser_and_preview(field, path):
+    values = {**_AUTHORITIES, field.upper() + "_PATH": path}
+    assert parse_settings_evidence(_evidence(values)) is None
+    first = inventory()
+    item = replace(first.installation, **{field: path})
+    refused(replace(first, installation=item), "Unsafe or mismatched installation paths")
+
+
+@pytest.mark.parametrize("field", ["ARCHIVE_PATH", "STAGING_PATH"])
+def test_signing_trust_follows_external_status(field):
+    values = {
+        **_AUTHORITIES,
+        "STATUS_PATH": "/external/status",
+        field: "/external/trust/release-signing-key.asc",
+    }
+    assert parse_settings_evidence(_evidence(values)) is None
+
+
+def test_reader_binds_deploy_checks_to_selected_root(settings_tree):
+    target, path = settings_tree
+    values = {**_AUTHORITIES, "ARCHIVE_PATH": str(path.parent / "compose.yaml")}
+    path.write_bytes(_evidence(values).contents)
+    evidence = read_settings_evidence(target)
+    assert evidence is not None
+    assert evidence.root == target.root and target.root not in repr(evidence)
+    assert parse_settings_evidence(evidence) is None
+
+
+def test_deploy_siblings_and_similar_names_remain_valid():
+    values = {
+        **_AUTHORITIES,
+        "ARCHIVE_PATH": DEPLOY + "/trust-archive",
+        "STAGING_PATH": DEPLOY + "/.env-staging",
+        "STATUS_PATH": DEPLOY + "/status",
+    }
+    assert parse_settings_evidence(_evidence(values)) is not None
 
 
 def test_software_prefix_is_not_a_path_collision():

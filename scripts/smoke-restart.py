@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import re
 import secrets
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -179,6 +180,99 @@ def result_url(search: str, href: str, content: str) -> str:
     return target
 
 
+@dataclass(frozen=True)
+class CapturedExchange:
+    """A recorded request and its single-hop response at a UTC timestamp."""
+
+    url: str
+    response: Response
+    timestamp: str
+
+
+@dataclass(frozen=True)
+class ReaderCapture:
+    """Ordered exchanges and the independently recorded negative search term."""
+
+    absent_term: str
+    exchanges: tuple[CapturedExchange, ...]
+
+
+def _check_port(port: int) -> None:
+    if type(port) is not int or not 1 <= port <= 65535:
+        raise ReaderError("invalid port")
+
+
+def _validate_exchange(exchange: CapturedExchange, url: str) -> None:
+    if type(exchange) is not CapturedExchange or type(exchange.url) is not str:
+        raise ReaderError("invalid exchange")
+    if exchange.url != url:
+        raise ReaderError("unexpected request URL")
+    response = exchange.response
+    if (
+        type(response) is not Response
+        or type(response.status) is not int
+        or type(response.body) is not bytes
+        or type(response.content_type) is not str
+        or (response.location is not None and type(response.location) is not str)
+    ):
+        raise ReaderError("invalid recorded response")
+    stamp = exchange.timestamp
+    if type(stamp) is not str or not re.fullmatch(
+        r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:[.][0-9]+)?(?:Z|[+]00:00)",
+        stamp,
+    ):
+        raise ReaderError("expected UTC timestamp")
+    datetime.fromisoformat(stamp)  # Check calendar and time ranges.
+
+
+def replay_reader(
+    port: int, before: ReaderCapture, after: ReaderCapture, evidence: list[Observation]
+) -> None:
+    """Verify synthetic exchanges in order. Replay cannot establish a restart."""
+    _check_port(port)
+    _replay_phase(port, "before", before, evidence, None)
+    _replay_phase(port, "after", after, evidence, before.absent_term)
+
+
+def _replay_phase(
+    port: int,
+    phase: str,
+    capture: ReaderCapture,
+    evidence: list[Observation],
+    previous_term: str | None,
+) -> None:
+    position = 0
+
+    def request(url: str) -> Response:
+        nonlocal position
+        position += 1
+        if position > len(capture.exchanges):
+            raise ReaderError("missing exchange")
+        exchange = capture.exchanges[position - 1]
+        _validate_exchange(exchange, url)
+        return exchange.response
+
+    try:
+        if type(capture) is not ReaderCapture or type(capture.exchanges) is not tuple:
+            raise ReaderError("invalid capture")
+        term = capture.absent_term
+        if type(term) is not str or not re.fullmatch("[0-9a-f]{32}", term) or term == previous_term:
+            raise ReaderError("invalid or reused negative search term")
+        _verify_phase(
+            port,
+            phase,
+            request,
+            evidence,
+            absent_term=term,
+            timestamp=lambda: capture.exchanges[position - 1].timestamp,
+        )
+        if position != len(capture.exchanges):
+            position += 1
+            raise ReaderError("surplus exchange")
+    except ValueError as error:
+        raise ReaderError(f"{phase}: exchange {position or 1}: {error}") from error
+
+
 def verify_reader(
     port: int,
     before: Callable[[str], Response],
@@ -186,8 +280,7 @@ def verify_reader(
     evidence: list[Observation],
 ) -> None:
     """Run both injected phases. Success provides no evidence of process restart."""
-    if type(port) is not int or not 1 <= port <= 65535:
-        raise ReaderError("invalid port")
+    _check_port(port)
     for phase, request in (("before", before), ("after", after)):
         try:
             _verify_phase(port, phase, request, evidence)
@@ -196,7 +289,13 @@ def verify_reader(
 
 
 def _verify_phase(
-    port: int, phase: str, request: Callable[[str], Response], evidence: list[Observation]
+    port: int,
+    phase: str,
+    request: Callable[[str], Response],
+    evidence: list[Observation],
+    *,
+    absent_term: str | None = None,
+    timestamp: Callable[[], str] = lambda: datetime.now(UTC).isoformat(),
 ) -> None:
     app = f"http://localhost:{port}"
     content = f"http://content.localhost:{port}"
@@ -206,7 +305,7 @@ def _verify_phase(
         evidence.append(
             Observation(
                 phase,
-                datetime.now(UTC).isoformat(),
+                timestamp(),
                 url,
                 response.status,
                 response.location,
@@ -241,7 +340,7 @@ def _verify_phase(
     if len(results.links) != 1 or results.links[0][0] != TITLE:
         raise ReaderError("missing unique fixture result")
     article(result_url(url, results.links[0][1], content))
-    _, negative = search(secrets.token_hex(16))
+    _, negative = search(secrets.token_hex(16) if absent_term is None else absent_term)
     if negative.links:
         raise ReaderError("unexpected negative search hit")
 

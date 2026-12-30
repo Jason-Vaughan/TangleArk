@@ -302,6 +302,81 @@ class _AnchorSample:
     settings: tuple[int, ...]
 
 
+def _fixture_supported(fd: int, uid: int) -> bool:
+    """Require an unprivileged Linux caller and descriptor-relative no-follow operations."""
+    return (
+        sys.platform == "linux"
+        and type(fd) is int
+        and fd >= 0
+        and type(uid) is int
+        and uid > 0
+        and uid == os.getuid() == os.geteuid()
+        and os.open in os.supports_dir_fd
+        and os.stat in os.supports_dir_fd
+        and os.stat in os.supports_follow_symlinks
+        and all((os.O_PATH, os.O_NOFOLLOW, os.O_CLOEXEC, os.O_DIRECTORY))
+    )
+
+
+def _fixture_directory(info: os.stat_result, uid: int) -> bool:
+    """Require selected user ownership and owner read/search permission."""
+    return _trusted_directory(info, uid, selected=True) and info.st_mode & 0o500 == 0o500
+
+
+def _sample_named_checkout(parent_fd: int, uid: int) -> _AnchorSample | None:
+    """Borrow a pinned parent in a private, mount-free disposable Linux fixture.
+
+    Only the literal checkout entry is sampled. The caller keeps the parent stable.
+    Matching observations give no guarantee about later use or intervening changes.
+    """
+    close_failed = False
+
+    def close_once(fd: int) -> None:
+        """Reject uncertain cleanup without retrying a possibly recycled descriptor."""
+        nonlocal close_failed
+        try:
+            os.close(fd)
+        except OSError:
+            close_failed = True
+
+    try:
+        if not _fixture_supported(parent_fd, uid):
+            return None
+        with ExitStack() as stack:
+            parent = os.dup(parent_fd)
+            stack.callback(close_once, parent)
+            base = os.fstat(parent)
+            if not _fixture_directory(base, uid):
+                return None
+            named = os.stat("checkout", dir_fd=parent, follow_symlinks=False)
+            if (
+                not _fixture_directory(named, uid)
+                or named.st_dev != base.st_dev
+                or named.st_ino == base.st_ino
+            ):
+                return None
+            expected = _identity(named)
+            flags = os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+            checkout = os.open("checkout", flags, dir_fd=parent)
+            stack.callback(close_once, checkout)
+
+            def matches() -> bool:
+                """Compare the current name and retained descriptor to the first observation."""
+                current = os.stat("checkout", dir_fd=parent, follow_symlinks=False)
+                return _identity(current) == expected and _identity(os.fstat(checkout)) == expected
+
+            if not matches():
+                return None
+            sample = _sample_anchors(checkout, uid)
+            if sample is None or sample.checkout != expected or not matches():
+                return None
+            if _identity(os.fstat(parent)) != _identity(base):
+                return None
+        return None if close_failed else sample
+    except (AttributeError, NotImplementedError, OSError, OverflowError, TypeError, ValueError):
+        return None
+
+
 def _sample_anchors(checkout_fd: int, uid: int) -> _AnchorSample | None:
     """Borrow a stable checkout fd in a private, mount-free Linux fixture."""
     close_failed = False
@@ -313,35 +388,20 @@ def _sample_anchors(checkout_fd: int, uid: int) -> _AnchorSample | None:
         except OSError:
             close_failed = True
 
-    def directory(info: os.stat_result) -> bool:
-        return _trusted_directory(info, uid, selected=True) and info.st_mode & 0o500 == 0o500
-
     try:
-        if (
-            sys.platform != "linux"
-            or type(checkout_fd) is not int
-            or checkout_fd < 0
-            or type(uid) is not int
-            or uid <= 0
-            or uid != os.getuid()
-            or uid != os.geteuid()
-            or os.open not in os.supports_dir_fd
-            or os.stat not in os.supports_dir_fd
-            or os.stat not in os.supports_follow_symlinks
-            or not all((os.O_PATH, os.O_NOFOLLOW, os.O_CLOEXEC, os.O_DIRECTORY))
-        ):
+        if not _fixture_supported(checkout_fd, uid):
             return None
         flags = os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC
         with ExitStack() as stack:
             root = os.dup(checkout_fd)
             stack.callback(close_once, root)
             checkout = os.fstat(root)
-            if not directory(checkout):
+            if not _fixture_directory(checkout, uid):
                 return None
 
             deploy = os.stat("deploy", dir_fd=root, follow_symlinks=False)
             if (
-                not directory(deploy)
+                not _fixture_directory(deploy, uid)
                 or deploy.st_dev != checkout.st_dev
                 or deploy.st_ino == checkout.st_ino
             ):

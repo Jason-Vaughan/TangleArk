@@ -1726,105 +1726,113 @@ def test_unified_libraries_drawer_runs_direct_actions_and_gates_capabilities() -
     </feed>"""
     probe = """<script>
       window.confirm = () => true;
-      setTimeout(() => {
+      (async () => {
+        const data = document.body.dataset;
         const menu = document.querySelector("#library-menu");
-        menu.open = true;
-        setTimeout(() => {
-          const drawer = document.querySelector("#library-drawer");
-          const close = document.querySelector("#library-menu-close");
-          drawer.scrollTop = drawer.scrollHeight;
-          const bounds = drawer.getBoundingClientRect();
-          const button = close.getBoundingClientRect();
-          document.body.dataset.closePinned = String(drawer.scrollTop > 0
-            && button.top >= bounds.top && button.bottom <= bounds.bottom);
-          drawer.querySelector("h2").click();
-          document.body.dataset.insideOpen = String(menu.open);
-          close.click();
-          document.body.dataset.closeButton = String(!menu.open
-            && document.activeElement.id === "library-menu-label");
-          menu.open = true;
-          document.querySelector("#search-input").click();
-          document.body.dataset.outsideClosed = String(!menu.open);
-          menu.open = true;
-          drawer.scrollTop = 0;
-          document.body.dataset.drawerPill = document.querySelector(
-            "#library-menu-label"
-          ).textContent;
-          document.body.dataset.drawerExpanded = document.querySelector(
-            "#library-menu-label"
-          ).getAttribute("aria-expanded");
-          document.querySelector('button[data-book-id^="first_aid_"]').click();
-          document.body.dataset.drawerSwitched = document.querySelector(
-            "#archive-status"
-          ).textContent;
-          menu.open = true;
-          const search = document.querySelector("#library-catalog-search");
-          search.value = "Cooking";
-          search.dispatchEvent(new Event("input", {bubbles: true}));
-          document.body.dataset.drawerCards = String(
-            document.querySelectorAll(".library-card").length
-          );
-          const cooking = document.querySelector('[data-library-id="practical_cooking"]');
-          document.body.dataset.drawerMetadata = cooking.querySelector(
-            ".library-card-meta"
-          ).textContent;
-          // Observe the running render before another status poll can report success.
-          // A fixed virtual-time delay can miss it when HTTP responses arrive late.
-          const progress = document.querySelector("#library-operation-progress");
-          const running = new MutationObserver(() => {
-            if (progress.hidden) return;
-            running.disconnect();
-            document.body.dataset.drawerCredentialUi = String(Boolean(
-              document.querySelector('#library-auth, input[type="password"]')
-            ));
-            document.body.dataset.drawerLocalImport = String(
-              !document.querySelector("#local-install-form").hidden
-            );
-            document.body.dataset.drawerProgress = String(Boolean(
-              !document.querySelector("#library-operation-progress").hidden
-            ));
-            document.body.dataset.drawerProgressValue = document.querySelector(
-              "#library-operation-progress"
-            ).value;
-            document.body.dataset.drawerProgressName = document.querySelector(
-              "#library-operation-progress"
-            ).getAttribute("aria-label");
-            document.body.dataset.drawerCancel = String(Array.from(
-              document.querySelectorAll('[data-library-id="practical_cooking"] button')
-            ).some((button) => button.textContent === "Cancel"));
+        const label = document.querySelector("#library-menu-label");
+        const check = document.querySelector("#library-check-updates");
+        const status = document.querySelector("#library-catalog-status");
+        const detail = document.querySelector("#library-operation-detail");
+        const progress = document.querySelector("#library-operation-progress");
+
+        // Share one deadline across all phases, inside Chrome's 12 s DOM dump budget.
+        const deadline = performance.now() + 11000;
+        function waitFor(stage, ready) {
+          data.drawerStage = stage;
+          if (ready()) return;
+          return new Promise((resolve, reject) => {
+            const observer = new MutationObserver(() => {
+              if (!ready()) return;
+              observer.disconnect();
+              clearTimeout(timer);
+              resolve();
+            });
+            const timer = setTimeout(() => {
+              observer.disconnect();
+              reject(new Error(`${detail.textContent} / ${status.textContent}`));
+            }, deadline - performance.now());
+            observer.observe(menu, {subtree: true, childList: true, attributes: true});
           });
-          running.observe(progress, {attributes: true, attributeFilter: ["hidden"]});
-          Array.from(cooking.querySelectorAll("button"))
-            .find((button) => button.textContent === "Install").click();
-          // Wait for the install to finish before checking for new titles, then
-          // let that refresh finish before starting a second catalog mutation.
-          setTimeout(async () => {
-            const check = document.querySelector("#library-check-updates");
-            const waitFor = async (ready) => {
-              while (!ready()) await new Promise((resolve) => setTimeout(resolve, 50));
-            };
-            await waitFor(() => !check.disabled);
-            search.value = "";
-            search.dispatchEvent(new Event("input", {bubbles: true}));
-            check.click();
-            await waitFor(() => !check.disabled
-              && document.querySelector('[data-library-id="gardening"]'));
-            const wikipedia = document.querySelector('[data-library-id="wikipedia_en_all_maxi"]');
-            document.body.dataset.drawerUpdate = wikipedia.querySelector(
-              ".library-state"
-            ).textContent;
-            const remove = Array.from(wikipedia.querySelectorAll("button"))
-              .find((button) => button.textContent.startsWith("Remove"));
-            document.body.dataset.drawerRemove = String(Boolean(remove));
-            remove?.click();
-            menu.dispatchEvent(new KeyboardEvent("keydown", {key: "Escape", bubbles: true}));
-            setTimeout(() => {
-              document.body.dataset.drawerClosed = String(!menu.open);
-              document.body.dataset.drawerFocus = document.activeElement.id;
-            }, 50);
-          }, 3900);
-        }, 50);
-      }, 900);
+        }
+
+        // The toggle handler starts a catalog refresh. Let it settle before each action.
+        const closed = () => label.getAttribute("aria-expanded") === "false";
+        async function openDrawer() {
+          await waitFor("drawer close", closed);
+          menu.open = true;
+          await waitFor("drawer refresh", () =>
+            label.getAttribute("aria-expanded") === "true" && !check.disabled);
+        }
+
+        await waitFor("initial catalog", () => !check.disabled
+          && document.querySelector('button[data-book-id^="first_aid_"]'));
+        await openDrawer();
+        const drawer = document.querySelector("#library-drawer");
+        const close = document.querySelector("#library-menu-close");
+        drawer.scrollTop = drawer.scrollHeight;
+        const bounds = drawer.getBoundingClientRect();
+        const button = close.getBoundingClientRect();
+        data.closePinned = String(drawer.scrollTop > 0
+          && button.top >= bounds.top && button.bottom <= bounds.bottom);
+        drawer.querySelector("h2").click();
+        data.insideOpen = String(menu.open);
+        close.click();
+        data.closeButton = String(!menu.open && document.activeElement.id === "library-menu-label");
+        menu.open = true;
+        document.querySelector("#search-input").click();
+        data.outsideClosed = String(!menu.open);
+        await openDrawer();
+        drawer.scrollTop = 0;
+        data.drawerPill = label.textContent;
+        data.drawerExpanded = label.getAttribute("aria-expanded");
+        document.querySelector('button[data-book-id^="first_aid_"]').click();
+        data.drawerSwitched = document.querySelector("#archive-status").textContent;
+        await openDrawer();
+        const search = document.querySelector("#library-catalog-search");
+        search.value = "Cooking";
+        search.dispatchEvent(new Event("input", {bubbles: true}));
+        data.drawerCards = String(document.querySelectorAll(".library-card").length);
+        const cooking = document.querySelector('[data-library-id="practical_cooking"]');
+        data.drawerMetadata = cooking.querySelector(".library-card-meta").textContent;
+
+        // The check button can still be enabled while the install POST is in flight.
+        Array.from(cooking.querySelectorAll("button"))
+          .find((button) => button.textContent === "Install").click();
+        await waitFor("install running", () => !progress.hidden);
+        data.drawerCredentialUi = String(Boolean(
+          document.querySelector('#library-auth, input[type="password"]')
+        ));
+        data.drawerLocalImport = String(!document.querySelector("#local-install-form").hidden);
+        data.drawerProgress = String(!progress.hidden);
+        data.drawerProgressValue = progress.value;
+        data.drawerProgressName = progress.getAttribute("aria-label");
+        data.drawerCancel = String(Array.from(
+          document.querySelectorAll('[data-library-id="practical_cooking"] button')
+        ).some((button) => button.textContent === "Cancel"));
+
+        await waitFor("install complete", () => progress.hidden
+          && detail.textContent.includes(": succeeded") && !check.disabled);
+        search.value = "";
+        search.dispatchEvent(new Event("input", {bubbles: true}));
+        check.click();
+        // Only this check adds Garden. Sample Wikipedia once after the response renders.
+        await waitFor("update check", () => !check.disabled
+          && status.textContent === "1 content update available."
+          && document.querySelector('[data-library-id="gardening"]'));
+        const wikipedia = document.querySelector('[data-library-id="wikipedia_en_all_maxi"]');
+        data.drawerUpdate = wikipedia.querySelector(".library-state").textContent;
+        const remove = Array.from(wikipedia.querySelectorAll("button"))
+          .find((button) => button.textContent.startsWith("Remove"));
+        data.drawerRemove = String(Boolean(remove));
+        remove?.click();
+        menu.dispatchEvent(new KeyboardEvent("keydown", {key: "Escape", bubbles: true}));
+        await waitFor("Escape", closed);
+        data.drawerClosed = String(!menu.open);
+        data.drawerFocus = document.activeElement.id;
+        data.drawerStage = "complete";
+      })().catch((error) => {
+        document.body.dataset.drawerError = error.message;
+      });
     </script>"""
     instrumented = INDEX.replace("</body>", f"{probe}</body>").encode()
 
@@ -1987,6 +1995,8 @@ def test_unified_libraries_drawer_runs_direct_actions_and_gates_capabilities() -
                 "--disable-default-apps",
                 "--disable-extensions",
                 "--disable-sync",
+                "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
+                "--no-proxy-server",
                 "--no-first-run",
                 f"--user-data-dir={profile}",
                 "--virtual-time-budget=12000",
@@ -2000,6 +2010,11 @@ def test_unified_libraries_drawer_runs_direct_actions_and_gates_capabilities() -
         )
         expected_origin = f"http://127.0.0.1:{server.server_port}"
 
+    body_attributes = completed.stdout.partition("<body")[2].partition(">")[0]
+    assert 'data-drawer-stage="complete"' in body_attributes, (
+        body_attributes,
+        [request["path"] for request in requests],
+    )
     assert 'data-close-pinned="true"' in completed.stdout
     assert 'data-inside-open="true"' in completed.stdout
     assert 'data-close-button="true"' in completed.stdout
@@ -2020,18 +2035,18 @@ def test_unified_libraries_drawer_runs_direct_actions_and_gates_capabilities() -
     assert 'data-library-id="gardening"' in completed.stdout
     assert 'data-drawer-closed="true"' in completed.stdout
     assert 'data-drawer-focus="library-menu-label"' in completed.stdout
-    install = next(
-        request for request in requests if request["path"] == "/settings/api/libraries/install"
-    )
-    remove = next(
-        request for request in requests if request["path"] == "/settings/api/libraries/remove"
-    )
-    update_check = next(
-        request
-        for request in requests
-        if request["path"] == "/settings/api/libraries/check-updates"
-    )
+    assert [request["path"] for request in requests] == [
+        "/settings/api/libraries/install",
+        "/settings/api/libraries/check-updates",
+        "/settings/api/libraries/remove",
+    ]
+    install, update_check, remove = requests
     assert json.loads(install["body"]) == {"collection_id": "practical_cooking"}
+    assert json.loads(update_check["body"]) == {}
+    assert json.loads(remove["body"]) == {
+        "collection_id": "wikipedia_en_all_maxi",
+        "version": "2026-11",
+    }
     assert install["origin"] == expected_origin
     assert remove["origin"] == expected_origin
     assert update_check["origin"] == expected_origin

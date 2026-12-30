@@ -161,6 +161,7 @@ class _Server(ThreadingHTTPServer):
         self.holds = []
         self.catalog = deque()
         self.action = "blank"
+        self.close_plain = False
         self.routes = _owner_responses() if local else {"/away": _Reply(INERT, 200, "text/html")}
         self.routes["/"] = _Reply(html, 200, "text/html; charset=utf-8")
         self.routes["/favicon.ico"] = _Reply(b"", 204, "image/x-icon")
@@ -282,7 +283,10 @@ class _Handler(BaseHTTPRequestHandler):
         return False
 
     def _serve(self, reply, row):
-        close = bool(reply.hold or reply.omit_length or reply.truncate)
+        # Retire only the real drawer's startup sockets. The open still uses normal HTTP/1.1.
+        close = bool(reply.hold or reply.omit_length or reply.truncate) or (
+            self.server.close_plain and row["action"] == "plain"
+        )
         if close:
             self.close_connection = True
         reply.barrier("headers")
@@ -704,6 +708,37 @@ def _check_catalog_terminal(row, rid, statuses, received, failure, cancel_stage)
     assert failure.get("canceled") is True and failure["errorText"] == "net::ERR_ABORTED", failure
 
 
+def _previous_ordinals(rows, row):
+    return [
+        r["ordinal"]
+        for r in rows
+        if r["connection"] == row["connection"] and r["ordinal"] < row["ordinal"]
+    ]
+
+
+def _check_drawer_open(events, rows, origin):
+    """Require both CDP and the server ledger to show a fresh projection connection."""
+    url = origin + PROJECTION
+    [rid] = [
+        p["requestId"]
+        for a, m, p in events
+        if a == "open" and m == "Network.requestWillBeSent" and p["request"]["url"] == url
+    ]
+    [row] = [r for r in rows if r["action"] == "open" and r["target"] == PROJECTION]
+    previous = _previous_ordinals(rows, row)
+    assert not previous, (rid, row, previous)
+    same = [(method, p) for _, method, p in events if p.get("requestId") == rid]
+    [response] = [p["response"] for method, p in same if method == "Network.responseReceived"]
+    assert response["url"] == url and response["status"] == row["status"] == 200
+    assert response["connectionId"] > 0 and response["connectionReused"] is False, response
+    headers = {k.lower(): v for k, v in response["headers"].items()}
+    assert "connection" not in headers and headers["content-length"] == "163", headers
+    received = sum(p["dataLength"] for method, p in same if method == "Network.dataReceived")
+    assert received == row["bytes"] == 163, (rid, received, row)
+    ends = [m for m, _ in same if m in ("Network.loadingFinished", "Network.loadingFailed")]
+    assert ends == ["Network.loadingFinished"], (rid, ends)
+
+
 class _Page:
     def __init__(self, pipe, server, mode, script):
         self.pipe = pipe
@@ -1021,6 +1056,7 @@ class _Page:
                 {
                     "ordinal": r["ordinal"],
                     "connection": r["connection"],
+                    "previousOrdinals": _previous_ordinals(rows, r),
                     "bytes": r["bytes"],
                     "flushed_before_terminal": r.get("flush", float("inf")) <= arrival,
                     "finished_before_terminal": r.get("finish", float("inf")) <= arrival,
@@ -1093,6 +1129,9 @@ class _Page:
         for p in self.events("Network.responseReceived"):
             response = p["response"]
             assert p["requestId"] in seen
+            if self.server.close_plain and seen[p["requestId"]] == "plain":
+                headers = {k.lower(): v for k, v in response["headers"].items()}
+                assert headers["connection"].lower() == "close", headers
             assert not any(
                 response.get(k) for k in ("fromDiskCache", "fromServiceWorker", "fromPrefetchCache")
             )
@@ -1185,6 +1224,8 @@ class _Page:
             )
             served = Counter((r["action"], self.origin + r["target"], r["status"]) for r in rows)
             assert actual_status <= served
+            if self.server.close_plain and "open" in self.expected:
+                _check_drawer_open(self.pipe.events, rows, self.origin)
             failures = {p["requestId"]: p for p in self.events("Network.loadingFailed")}
             for row in rows:
                 if row["target"] != CATALOG:
@@ -1351,6 +1392,47 @@ def test_startup_refresh_reload():
         page.state(["C"])
 
 
+def test_drawer_open_requires_fresh_connection_and_own_terminal():
+    """Neither sibling success nor a complete aborted response proves a fresh open."""
+    origin = "http://127.0.0.1"
+    url = origin + PROJECTION
+    row = dict(action="open", target=PROJECTION, ordinal=1, connection=2, status=200, bytes=163)
+    startup = dict(action="plain", target=PROJECTION, ordinal=0, connection=1)
+    response = dict(
+        url=url,
+        status=200,
+        connectionId=17,
+        connectionReused=False,
+        headers={"Content-Length": "163"},
+    )
+
+    def event(name, rid="open-id", **fields):
+        return "open", "Network." + name, dict(requestId=rid, **fields)
+
+    request = event("requestWillBeSent", request={"url": url})
+    reply = event("responseReceived", response=response)
+    data = event("dataReceived", dataLength=163)
+    end = event("loadingFinished")
+    abort = event("loadingFailed")
+    rows = [startup, row]
+    events = [request, reply, data, end]
+    _check_drawer_open(events, rows, origin)
+    with pytest.raises(AssertionError):
+        _check_drawer_open(events, [startup, dict(row, connection=1)], origin)
+    for change in ({"connectionReused": True}, {"status": 403}):
+        changed = event("responseReceived", response={**response, **change})
+        with pytest.raises(AssertionError):
+            _check_drawer_open([request, changed, data, end], rows, origin)
+    for tail in (
+        [data, abort, event("loadingFinished", "sibling")],
+        [data, end, abort],
+        [event("dataReceived", "sibling", dataLength=163), end],
+        [event("dataReceived", dataLength=162), end],
+    ):
+        with pytest.raises(AssertionError):
+            _check_drawer_open([request, reply, *tail], rows, origin)
+
+
 @pytest.mark.parametrize(
     "case", ["ready", "transition", "operation", "drawer", "drawer-real", "plans"]
 )
@@ -1362,6 +1444,7 @@ def test_local_detector(case):
         page.server.routes.update(_owner_responses(state, running))
         # Keep the real-time arm off the virtual clock through the entire drawer fetch.
         real = case == "drawer-real"
+        page.server.close_plain = real
         print("Detector case", case)
         if real:
             case = "drawer"

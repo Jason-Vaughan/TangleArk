@@ -5,6 +5,7 @@ import stat
 from dataclasses import replace
 from functools import partial
 from io import StringIO
+from pathlib import PurePosixPath
 from subprocess import TimeoutExpired
 
 import pytest
@@ -15,11 +16,17 @@ from tangleark.uninstall import (
     HELPER,
     MANAGER,
     TIMER,
+    Consumer,
     Container,
     Endpoint,
     Installation,
     Inventory,
+    Mount,
     SettingsEvidence,
+    StorageBinding,
+    StorageEvidence,
+    StorageObject,
+    StorageRole,
     Target,
     Unit,
     _trusted_directory,
@@ -59,7 +66,16 @@ def unit(name, bindings, active):
     )
 
 
-def inventory(*, overlay=False, mode="online", running=True):
+def inventory(
+    *,
+    overlay=False,
+    mode="online",
+    running=True,
+    archive=ARCHIVE,
+    staging=STAGING,
+    status=STATUS,
+    **layout,
+):
     configs = (DEPLOY + "/compose.yaml",)
     digests = ("6a3427a51455af00e4996cf1ddc52b6d0e3ec571d349125f126966521c644989",)
     kiwix = (
@@ -83,9 +99,9 @@ def inventory(*, overlay=False, mode="online", running=True):
         "ark",
         STAMP,
         mode,
-        ARCHIVE,
-        STAGING,
-        STATUS,
+        archive,
+        staging,
+        status,
         "127.0.0.1",
         9123,
         PYTHON,
@@ -105,7 +121,7 @@ def inventory(*, overlay=False, mode="online", running=True):
             configs,
             kiwix,
             False,
-            ((ARCHIVE, "/data", True), (DEPLOY + "/ui/index.html", "/ui/index.html", True)),
+            ((archive, "/data", True), (DEPLOY + "/ui/index.html", "/ui/index.html", True)),
             True,
             ("ark_archive",),
             (),
@@ -120,7 +136,7 @@ def inventory(*, overlay=False, mode="online", running=True):
             configs,
             caddy,
             False,
-            ((DEPLOY + "/Caddyfile", "/etc/caddy/Caddyfile", True), (STATUS, "/srv/status", True)),
+            ((DEPLOY + "/Caddyfile", "/etc/caddy/Caddyfile", True), (status, "/srv/status", True)),
             True,
             ("ark_edge", "ark_archive"),
             PORTS,
@@ -129,12 +145,21 @@ def inventory(*, overlay=False, mode="online", running=True):
     )
     units = (
         unit(
-            MANAGER, (*COMMON, ROOT + "/collections.yaml", ARCHIVE, STAGING, STATUS, mode), running
+            MANAGER, (*COMMON, ROOT + "/collections.yaml", archive, staging, status, mode), running
         ),
-        unit(HELPER, (*COMMON, STATUS, "/storage/software"), False),
+        unit(
+            HELPER,
+            (
+                *COMMON,
+                status,
+                str(PurePosixPath(status).parent / "software"),
+                str(PurePosixPath(status).parent / "trust/release-signing-key.asc"),
+            ),
+            False,
+        ),
         unit(TIMER, (HELPER,), running),
     )
-    return Inventory(
+    snapshot = Inventory(
         installation,
         Endpoint("daemon", True, True, True, True),
         Endpoint("bus", True, True, True, True),
@@ -146,6 +171,8 @@ def inventory(*, overlay=False, mode="online", running=True):
         no_legacy_or_backup_links=True,
         transactions_idle=True,
     )
+
+    return physical(snapshot, **layout)
 
 
 def refused(first, reason):
@@ -212,7 +239,9 @@ def test_inactive_and_partial_stop_do_not_infer_removal():
     result = classify_preview(TARGET, stopped, stopped)
     assert result.exit_code == 0 and not result.candidates
     assert any(TIMER in w for w in result.warnings)
-    mixed = replace(stopped, containers=(inventory().containers[0], stopped.containers[1]))
+    mixed = physical(
+        replace(stopped, containers=(inventory().containers[0], stopped.containers[1]))
+    )
     result = classify_preview(TARGET, mixed, mixed)
     assert result.exit_code == 0 and result.candidates == ("1" * 64,)
     assert result.retained == classify_preview(TARGET, inventory(), inventory()).retained
@@ -390,7 +419,7 @@ def test_complete_report_has_two_reads_and_only_selected_fields():
 
     def observe(target):
         calls.append(target)
-        return replace(first, docker=replace(first.docker, owner="private-daemon-detail"))
+        return physical(replace(first, docker=replace(first.docker, owner="private-daemon-detail")))
 
     assert write_preview(TARGET, observe, result) == 0
     assert calls == [TARGET, TARGET]
@@ -1116,3 +1145,588 @@ def test_literal_apostrophes_and_quoted_command_tokens():
 def test_reject_malformed_command_and_optional_fields(extra, capsys):
     assert parse_settings_evidence(_evidence(extra=extra)) is None
     assert capsys.readouterr() == ("", "")
+
+
+def physical(
+    snapshot,
+    *,
+    binds=(),
+    dedicated=False,
+    filesystem=None,
+    private_manager=False,
+    absent=(),
+    namespace="host",
+    root_id="M0",
+    settings_id="settings-file",
+):
+    """Build a synthetic host and separate running views without consulting the classifier."""
+    item = snapshot.installation
+    parent = str(PurePosixPath(item.status).parent)
+    paths = {
+        "checkout": ROOT,
+        "deploy": DEPLOY,
+        "settings": DEPLOY + "/.env",
+        "archive": item.archive,
+        "staging": item.staging,
+        "status": item.status,
+        "software": parent + "/software",
+        "trust": parent + "/trust",
+        "key": parent + "/trust/release-signing-key.asc",
+        "signing": ROOT + "/.github/release-signing-key.asc",
+        "collections": ROOT + "/collections.yaml",
+        "compose": DEPLOY + "/compose.yaml",
+        "overlay": DEPLOY + "/compose.offline.yaml",
+        "caddy": DEPLOY + "/Caddyfile",
+        "ui": DEPLOY + "/ui/index.html",
+    }
+    if parent != DEPLOY:
+        paths["deploy-trust"] = DEPLOY + "/trust"
+    mounts = [Mount(namespace, root_id, None, "/", "F0", "/", "rw", "private")]
+    if dedicated:
+        mounts.append(Mount(namespace, "disk", root_id, "/storage", "F1", "/", "rw", "private"))
+    if filesystem:
+        mounts.append(Mount(namespace, "extra", root_id, filesystem, "F2", "/", "rw", "private"))
+    for name, source in binds:
+        mounts.append(Mount(namespace, name, root_id, paths[name], "F0", source, "rw", "private"))
+    objects = {}
+    roles = {}
+    leaves = {}
+
+    def add(space, path, kind, *, settings=False):
+        if (space, path) not in objects:
+            number = len(objects) + 1
+            if settings and settings_id != "settings-file":
+                number += 100
+            key = settings_id if settings else f"object-{number}"
+            objects[space, path] = StorageObject(
+                key,
+                space,
+                number,
+                1,
+                kind,
+                1001,
+                0o600 if kind == "file" else 0o755,
+                frozenset({1001}),
+                "stable",
+                1,
+                frozenset({path}),
+            )
+        return objects[space, path].key
+
+    for name, raw in paths.items():
+        path = PurePosixPath(raw)
+        missing = path.name if name in absent else None
+        if missing:
+            path = path.parent
+        refs = []
+        for component in (*reversed(path.parents), path):
+            m = next(m for m in reversed(mounts) if component.is_relative_to(m.point))
+            location = PurePosixPath(m.origin) / component.relative_to(m.point)
+            for ancestor in reversed(location.parents):
+                add(m.space, str(ancestor), "directory")
+            kind = "directory"
+            if (
+                component == path
+                and not missing
+                and name
+                in {
+                    "settings",
+                    "key",
+                    "signing",
+                    "collections",
+                    "compose",
+                    "overlay",
+                    "caddy",
+                    "ui",
+                }
+            ):
+                kind = "file"
+            is_settings = name == "settings" and component == path
+            key = add(m.space, str(location), kind, settings=is_settings)
+            refs.append((key, m.key))
+        roles[name] = StorageRole(name, raw, tuple(refs), tuple(refs), missing)
+        leaves[name] = m.space, str(location)
+
+    def leaf(name):
+        return roles[name].walk[-1][0]
+
+    def pin(name):
+        obj = objects[leaves[name]]
+        return (obj.space, obj.inode, obj.generation)
+
+    item = replace(
+        item,
+        checkout_object=pin("checkout"),
+        settings_object=pin("settings"),
+        fingerprint="c" * 64
+        if settings_id == "settings-file"
+        and (item.archive, item.staging, item.status) == (ARCHIVE, STAGING, STATUS)
+        else "d" * 64,
+    )
+    binding = StorageBinding(
+        TARGET,
+        leaf("checkout"),
+        settings_id,
+        item.fingerprint,
+        item.project,
+        (item.version, item.commit),
+        (snapshot.docker.owner, snapshot.user_bus.owner, snapshot.systemd.owner),
+        namespace,
+        "revision",
+        "revision",
+        frozenset(
+            {"walks", "mounts", "aliases", "links", "consumers", "subtrees", "budget", "pins"}
+        ),
+    )
+    consumers = []
+    for container in snapshot.containers:
+        for source, dest, _ in container.binds:
+            name = next(n for n, p in paths.items() if p == source)
+            view = None
+            if container.state == "running":
+                view = container.service, name
+                mounts.append(Mount(*view, None, dest, *leaves[name], "ro", "private"))
+            consumers.append(
+                Consumer(container.identifier, container.state, name, dest, "ro", leaf(name), view)
+            )
+    for service in snapshot.units[:2]:
+        for name in (
+            "checkout",
+            "settings",
+            "collections",
+            "status",
+            "software",
+            "key",
+            "archive",
+            "staging",
+        ):
+            if paths[name] in service.bindings:
+                view = (namespace, roles[name].walk[-1][1]) if service.state == "active" else None
+                access = "ro" if name in {"checkout", "settings", "collections", "key"} else "rw"
+                if private_manager and service.name == MANAGER and view:
+                    view = ("manager-ns", "mount-" + name)
+                    mounts.append(Mount(*view, None, paths[name], *leaves[name], access, "private"))
+                consumers.append(
+                    Consumer(
+                        service.name, service.state, name, paths[name], access, leaf(name), view
+                    )
+                )
+    return replace(
+        snapshot,
+        installation=item,
+        storage=StorageEvidence(
+            binding, tuple(objects.values()), tuple(mounts), tuple(roles.values()), tuple(consumers)
+        ),
+    )
+
+
+def storage_change(snapshot, **changes):
+    return replace(snapshot, storage=replace(snapshot.storage, **changes))
+
+
+def change_row(snapshot, table, index, **changes):
+    rows = list(getattr(snapshot.storage, table))
+    rows[index] = replace(rows[index], **changes)
+    return storage_change(snapshot, **{table: tuple(rows)})
+
+
+def check_pair(first, last, *, allowed=False):
+    preview = classify_preview(TARGET, first, last)
+    reads = iter((first, last))
+    output = StringIO()
+    code = write_preview(TARGET, lambda _: next(reads), output)
+    text = output.getvalue()
+    assert code == preview.exit_code == int(not allowed)
+    assert text.count("Preview complete. Nothing changed.") == int(allowed)
+    assert "do-not-print" not in text + repr(preview)
+    baseline = classify_preview(TARGET, inventory(), inventory())
+    assert preview.retained == baseline.retained
+    if allowed:
+        assert preview.candidates == baseline.candidates and preview.candidates
+        assert preview.warnings == baseline.warnings
+    else:
+        assert not preview.candidates and preview.retry and "No stops proposed" in text
+
+
+def blocked(snapshot):
+    good = inventory()
+    for first, last in ((snapshot, snapshot), (good, snapshot), (snapshot, good)):
+        check_pair(first, last)
+
+
+@pytest.mark.parametrize(
+    "layout",
+    [
+        {},
+        {"status": DEPLOY + "/status"},
+        {"filesystem": ROOT},
+        {"filesystem": DEPLOY + "/status", "status": DEPLOY + "/status"},
+        {"private_manager": True},
+        {"private_manager": True, "binds": (("staging", "/scratch/stage"),)},
+        {"dedicated": True, "archive": "/storage/my archive", "staging": "/storage/new items"},
+        {"binds": (("staging", "/scratch/stage"),)},
+        {"staging": ARCHIVE + "-old"},
+        {"absent": ("overlay", "deploy-trust")},
+    ],
+)
+def test_storage_layouts(layout):
+    first = inventory(**layout)
+    last = storage_change(
+        first,
+        **{
+            table: getattr(first.storage, table)[::-1]
+            for table in ("roles", "objects", "mounts", "consumers")
+        },
+    )
+    check_pair(first, last, allowed=True)
+
+
+@pytest.mark.parametrize(
+    ("role", "source"),
+    [
+        ("staging", ARCHIVE),
+        ("staging", ARCHIVE + "/partial"),
+        ("staging", "/storage"),
+        ("deploy-trust", "/storage/trust"),
+        ("software", STATUS),
+        ("archive", ROOT + "/.github"),
+        ("archive", DEPLOY + "/trust"),
+    ],
+)
+def test_backing_overlap(role, source):
+    blocked(inventory(binds=((role, source),)))
+
+
+@pytest.mark.parametrize(
+    "required",
+    [
+        PYTHON,
+        *(TARGET.config_root + "/tangleark-managed/" + n for n in (MANAGER, HELPER, TIMER)),
+        *(TARGET.config_root + "/systemd/user/" + n for n in (MANAGER, HELPER, TIMER)),
+        TARGET.config_root + "/systemd/user/default.target.wants/" + MANAGER,
+        TARGET.config_root + "/systemd/user/timers.target.wants/" + TIMER,
+    ],
+)
+def test_required_installation_files(required):
+    for conflict in (required, required + "/child", str(PurePosixPath(required).parent)):
+        blocked(inventory(archive=conflict))
+        blocked(inventory(binds=(("staging", conflict),)))
+    # The host conflict remains even when a bind redirects the entire tree.
+    blocked(inventory(archive=required, binds=(("archive", "/scratch/data"),)))
+    sibling = inventory(archive=required + "-archive", binds=(("staging", required + "-stage"),))
+    check_pair(sibling, sibling, allowed=True)
+
+
+@pytest.mark.parametrize("name, target", [(MANAGER, "default"), (TIMER, "timers")])
+def test_disabled_unit_retains_only_direct_link(name, target):
+    user = TARGET.config_root + "/systemd/user/"
+
+    def disabled(snapshot):
+        units = tuple(replace(u, enabled=False) if u.name == name else u for u in snapshot.units)
+        return replace(snapshot, units=units)
+
+    blocked(disabled(inventory(archive=user + name)))
+    blocked(disabled(inventory(binds=(("staging", user + name),))))
+    unused = user + target + ".target.wants/" + name
+    for snapshot in (inventory(archive=unused), inventory(binds=(("staging", unused),))):
+        first = disabled(snapshot)
+        assert classify_preview(TARGET, first, first).exit_code == 0
+
+
+def test_storage_links():
+    good = inventory()
+    locations = frozenset({ARCHIVE + "/data", ARCHIVE + "/active/data"})
+    link = StorageObject(
+        "linked", "F0", 500, 1, "file", 1001, 0o600, frozenset({1001}), "stable", 2, locations
+    )
+    linked = storage_change(good, objects=(*good.storage.objects, link))
+    check_pair(linked, linked, allowed=True)
+    blocked(change_row(linked, "objects", -1, links=3))
+    blocked(
+        change_row(
+            linked, "objects", -1, locations=frozenset({ARCHIVE + "/data", STAGING + "/data"})
+        )
+    )
+    blocked(
+        change_row(
+            good,
+            "objects",
+            next(i for i, o in enumerate(good.storage.objects) if o.key == "settings-file"),
+            links=2,
+            locations=frozenset({DEPLOY + "/.env", ARCHIVE + "/copy"}),
+        )
+    )
+
+
+def test_storage_requires_complete_consistent_rows():
+    good = inventory()
+    evidence = good.storage
+    blocked(replace(good, storage=None))
+    for table in ("roles", "objects", "mounts", "consumers"):
+        rows = getattr(evidence, table)
+        blocked(storage_change(good, **{table: rows[:-1]}))
+        blocked(storage_change(good, **{table: (*rows, rows[0])}))
+    for scope in evidence.binding.coverage:
+        blocked(
+            storage_change(
+                good,
+                binding=replace(evidence.binding, coverage=evidence.binding.coverage - {scope}),
+            )
+        )
+    for mutation in (
+        dict(after="drift"),
+        dict(namespace=SECRET),
+        dict(settings="replacement"),
+        dict(target=replace(TARGET, uid=True)),
+        dict(endpoints=("foreign", "bus", ":1.10")),
+    ):
+        blocked(storage_change(good, binding=replace(evidence.binding, **mutation)))
+    blocked(change_row(good, "roles", 0, recheck=()))
+    blocked(change_row(good, "roles", 0, path=SECRET))
+    blocked(change_row(good, "mounts", 0, origin=None))
+    blocked(change_row(good, "mounts", 0, parent="M0"))
+    blocked(change_row(good, "mounts", 0, propagation="shared"))
+    blocked(change_row(good, "objects", 0, inode=True))
+    blocked(change_row(good, "objects", 0, uid=True))
+    blocked(change_row(good, "objects", 0, change=SECRET))
+    blocked(storage_change(good, objects=evidence.objects * 30))
+    blocked(inventory(absent=("settings",)))
+    blocked(inventory(overlay=True, absent=("overlay",)))
+    blocked(inventory(absent=("trust",)))
+    missing = inventory(absent=("overlay",))
+    overlay = next(i for i, role in enumerate(missing.storage.roles) if role.name == "overlay")
+    blocked(change_row(missing, "roles", overlay, absent_name="denied"))
+    blocked(inventory(dedicated=True, staging="/scratch/staging"))
+
+
+def test_storage_object_trust_and_identity():
+    good = inventory()
+
+    def index(path):
+        return next(i for i, o in enumerate(good.storage.objects) if path in o.locations)
+
+    for path, mutation in (
+        ("/example", dict(kind="symlink")),
+        ("/example", dict(mode=0o311)),
+        ("/", dict(uid=0, mode=0o711, writers=frozenset({0}))),
+        (ARCHIVE, dict(kind="magic")),
+        (STAGING, dict(uid=0)),
+        (STATUS, dict(writers=frozenset({1001, 2000}))),
+        (DEPLOY, dict(mode=0o777)),
+        (DEPLOY + "/.env", dict(mode=0o644)),
+        (DEPLOY + "/.env", dict(inode=999)),
+        (ROOT, dict(generation=5)),
+        (ROOT, dict(mode=0o311)),
+        (DEPLOY, dict(mode=0o311)),
+        (DEPLOY, dict(mode=0o644)),
+        (STAGING, dict(inode=good.storage.objects[index(ARCHIVE)].inode)),
+    ):
+        blocked(change_row(good, "objects", index(path), **mutation))
+    other = inventory(settings_id="other")
+    blocked(replace(good, storage=replace(other.storage, binding=good.storage.binding)))
+    search_only = change_row(good, "objects", index("/storage"), mode=0o311)
+    check_pair(search_only, search_only, allowed=True)
+    sticky = change_row(good, "objects", index("/example"), uid=0, mode=0o1777)
+    check_pair(sticky, sticky, allowed=True)
+    blocked(change_row(good, "objects", index(ARCHIVE), uid=0, mode=0o1777))
+    blocked(inventory(staging=ARCHIVE + "/partial"))
+
+
+@pytest.mark.parametrize(
+    ("namespace", "point", "source", "access"),
+    [
+        ("host", ARCHIVE + "/nested", "/", "rw"),
+        ("host", STAGING + "/nested", "/other", "ro"),
+        ("host", DEPLOY + "/.env", "/private", "ro"),
+        ("host", "/foreign", ARCHIVE, "rw"),
+        ("kiwix", "/data/nested", "/other", "ro"),
+    ],
+)
+def test_unknown_mounts(namespace, point, source, access):
+    good = inventory()
+    mount = Mount(
+        namespace,
+        "extra",
+        "M0" if namespace == "host" else None,
+        point,
+        "F1" if source == "/" else "F0",
+        source,
+        access,
+        "private",
+    )
+    blocked(storage_change(good, mounts=(*good.storage.mounts, mount)))
+
+
+def test_effective_consumers_and_existing_blockers():
+    good = inventory()
+    for mutation in (
+        dict(source="stale"),
+        dict(access="rw"),
+        dict(resource="foreign"),
+        dict(view=None),
+        dict(destination="/elsewhere"),
+    ):
+        blocked(change_row(good, "consumers", 0, **mutation))
+    blocked(change_row(good, "mounts", 1, origin=STAGING))
+    blocked(change_row(good, "mounts", 1, access="rw"))
+    blocked(change_row(good, "consumers", -1, view=("host", "M0")))
+    blocked(change_row(inventory(running=False), "consumers", 0, view=("host", "M0")))
+    blocked(replace(good, docker=replace(good.docker, is_local=False)))
+    blocked(replace(good, units=(replace(good.units[0], no_overrides=False), *good.units[1:])))
+
+
+def test_individually_valid_observations_must_agree():
+    good = inventory()
+    for other in (
+        change_row(good, "objects", 0, generation=2),
+        change_row(good, "objects", 0, uid=0),
+        change_row(good, "objects", 0, mode=0o750),
+        inventory(root_id="other"),
+        inventory(namespace="other"),
+        inventory(settings_id="other"),
+        inventory(absent=("overlay",)),
+        inventory(binds=(("staging", "/other"),)),
+    ):
+        check_pair(other, other, allowed=True)
+        check_pair(good, other)
+        check_pair(other, good)
+
+
+@pytest.mark.parametrize("point", [ROOT + "/.github", DEPLOY, DEPLOY + "/ui"])
+def test_checkout_rejects_nested_filesystems(point):
+    """Even matching walks and consumer origins cannot authorize a split checkout."""
+    blocked(inventory(filesystem=point))
+
+
+def test_archive_file_cannot_be_an_ancestor():
+    """Check both names of one file and names supplied by different rows."""
+    good = inventory()
+
+    def linked(number, *names):
+        return StorageObject(
+            str(number),
+            "F0",
+            number,
+            1,
+            "file",
+            1001,
+            0o600,
+            frozenset({1001}),
+            "stable",
+            2,
+            frozenset(ARCHIVE + "/" + name for name in names),
+        )
+
+    objects = good.storage.objects
+    child = linked(500, "data/sub/child", "other")
+    sibling = linked(501, "database", "copy")
+    valid = storage_change(good, objects=(*objects, child, sibling))
+    check_pair(valid, valid, allowed=True)
+    blocked(storage_change(good, objects=(*objects, linked(500, "data", "data/child"))))
+    parent = linked(501, "data", "copy")
+    for pair in ((parent, child), (child, parent)):
+        blocked(storage_change(good, objects=(*objects, *pair)))
+
+
+@pytest.mark.parametrize("status", [STATUS, DEPLOY + "/status"])
+def test_helper_requires_retained_trust_key(status):
+    """Match the derived helper argument and the inactive pinned key together."""
+    good = inventory(status=status)
+    manager, helper, timer = good.units
+    key = str(PurePosixPath(status).parent / "trust/release-signing-key.asc")
+    assert helper.bindings[-1] == key
+    check_pair(good, good, allowed=True)
+    for suffix in ((), (ROOT + "/.github/release-signing-key.asc",)):
+        stale = replace(helper, bindings=helper.bindings[:-1] + suffix)
+        blocked(replace(good, units=(manager, stale, timer)))
+    rows = good.storage.consumers
+    i = next(i for i, c in enumerate(rows) if c.resource == HELPER and c.role == "key")
+    blocked(storage_change(good, consumers=rows[:i] + rows[i + 1 :]))
+    for changes in (
+        dict(access="rw"),
+        dict(view=("host", "M0")),
+        dict(source=good.storage.binding.settings),
+        dict(destination=STATUS),
+    ):
+        blocked(change_row(good, "consumers", i, **changes))
+
+
+@pytest.mark.parametrize("path", [ARCHIVE, STAGING, STATUS, "/storage/software"])
+def test_mutable_storage_requires_effective_access(path):
+    """Mode, effective writer set and host mount must all permit writes."""
+    good = inventory(private_manager=True)
+    i = next(i for i, o in enumerate(good.storage.objects) if path in o.locations)
+    private = change_row(good, "objects", i, mode=0o700)
+    check_pair(private, private, allowed=True)
+    for changes in (
+        dict(mode=0o555, writers=frozenset()),
+        dict(mode=0o555),
+        dict(mode=0o655),
+        dict(mode=0o355),
+        dict(writers=frozenset({0})),
+    ):
+        blocked(change_row(good, "objects", i, **changes))
+    disk = (
+        inventory(filesystem=path, private_manager=True)
+        if path not in (ARCHIVE, STAGING)
+        else inventory(dedicated=True, private_manager=True)
+    )
+    check_pair(disk, disk, allowed=True)
+    blocked(change_row(disk, "mounts", 1, access="ro"))
+
+
+def test_storage_traversal_and_read_access():
+    """Check host and hidden bind ancestry and root-owned public inputs."""
+    good = inventory(binds=(("staging", "/scratch/stage"),))
+    for path in ("/scratch", "/example", "/storage", "/storage/trust"):
+        i = next(i for i, o in enumerate(good.storage.objects) if path in o.locations)
+        blocked(change_row(good, "objects", i, mode=0o644))
+        blocked(change_row(good, "objects", i, uid=0, mode=0o700, writers=frozenset({0})))
+    i = next(
+        i
+        for i, o in enumerate(good.storage.objects)
+        if "/storage/trust/release-signing-key.asc" in o.locations
+    )
+    public = change_row(good, "objects", i, uid=0, mode=0o644, writers=frozenset({0}))
+    check_pair(public, public, allowed=True)
+    blocked(change_row(public, "objects", i, mode=0o600))
+
+
+def test_manager_namespace_requires_exact_effective_views():
+    """Reject mixed, shared, stale, writable-input and incomplete unit views."""
+    good = inventory(private_manager=True)
+    mounts = good.storage.mounts
+    rows = good.storage.consumers
+
+    def mount_index(role):
+        return next(i for i, m in enumerate(mounts) if m.key == "mount-" + role)
+
+    i = mount_index("archive")
+    for changes in (
+        dict(origin=STAGING),
+        dict(space="F2"),
+        dict(point=STATUS),
+        dict(access="ro"),
+        dict(parent="M0"),
+    ):
+        blocked(change_row(good, "mounts", i, **changes))
+    blocked(change_row(good, "mounts", mount_index("settings"), access="rw"))
+    extra = replace(mounts[i], key="extra", point=ARCHIVE + "/nested")
+    blocked(storage_change(good, mounts=(*mounts, extra)))
+    k = next(k for k, c in enumerate(rows) if c.resource == MANAGER and c.role == "archive")
+    for namespace in ("host", "different"):
+        view = (namespace, "M0" if namespace == "host" else mounts[i].key)
+        changed = change_row(good, "consumers", k, view=view)
+        other = () if namespace == "host" else (replace(mounts[i], namespace=namespace),)
+        blocked(storage_change(changed, mounts=mounts[:i] + other + mounts[i + 1 :]))
+    shared = storage_change(
+        good,
+        mounts=tuple(
+            replace(m, namespace="kiwix") if m.namespace == "manager-ns" else m for m in mounts
+        ),
+        consumers=tuple(
+            replace(c, view=("kiwix", c.view[1])) if c.resource == MANAGER else c for c in rows
+        ),
+    )
+    blocked(shared)
+    check_pair(good, inventory())

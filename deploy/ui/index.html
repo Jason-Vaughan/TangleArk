@@ -2389,7 +2389,7 @@
               if (next) showLibrary(next);
             }
             await loadLibraries();
-            await refreshProtectedLibraries();
+            if (!await refreshAfterLibraryAction()) throw new Error("Refresh Libraries to verify the change.");
             libraryChange.textContent = restore ? `${library.name} installed.` : `${library.name} removed. Choose Install to add it again.`;
           } catch (error) {
             libraryChange.textContent = error.message;

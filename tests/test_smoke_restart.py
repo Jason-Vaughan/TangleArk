@@ -632,3 +632,13 @@ def test_replay_checks_second_response_for_repeated_url():
     steps = list(capture(SECOND, direct=True).exchanges)
     steps[3] = dataclasses.replace(steps[3], response=Response(404))
     assert_failure(Capture(SECOND, tuple(steps)), 4, steps[:4], phase="after")
+
+
+def test_replay_redacts_invalid_result_url():
+    steps = list(capture(FIRST).exchanges)
+    href = "http://[private-body-token]/content/tangleark_fixture/index.html"
+    steps[2] = dataclasses.replace(steps[2], response=results(href))
+    error = assert_failure(Capture(FIRST, tuple(steps)), 3, steps[:3])
+    assert str(error) == "before: exchange 3: invalid capture data"
+    assert "private-body-token" not in str(error)
+    assert "private-body-token" not in "".join(traceback.format_exception(error))

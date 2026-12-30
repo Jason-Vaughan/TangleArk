@@ -274,8 +274,11 @@ def _replay_phase(
         if position != len(capture.exchanges):
             position += 1
             raise ReaderError("surplus exchange")
-    except ValueError as error:
+    except ReaderError as error:
         raise ReaderError(f"{phase}: exchange {position or 1}: {error}") from error
+    except ValueError:
+        # Parser diagnostics can quote captured data, including result URLs.
+        raise ReaderError(f"{phase}: exchange {position or 1}: invalid capture data") from None
 
 
 def verify_reader(

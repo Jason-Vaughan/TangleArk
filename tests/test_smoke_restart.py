@@ -4,6 +4,7 @@ import dataclasses
 import hashlib
 import re
 import runpy
+import traceback
 from pathlib import Path
 
 import pytest
@@ -509,9 +510,10 @@ def assert_failure(bad, position, prefix, *, phase="before"):
     before, after = (bad, capture(SECOND)) if phase == "before" else (capture(FIRST), bad)
     expected = [] if phase == "before" else observations("before", before.exchanges)
     evidence = []
-    with pytest.raises(ReaderError, match=rf"^{phase}: exchange {position}:"):
+    with pytest.raises(ReaderError, match=rf"^{phase}: exchange {position}:") as raised:
         replay(8844, before, after, evidence)
     assert evidence == expected + observations(phase, prefix)
+    return raised.value
 
 
 @pytest.mark.parametrize("term", [None, FIRST, "B" * 32, "g" * 32, "b" * 31, SECOND + "\n"])
@@ -581,6 +583,7 @@ def test_replay_requires_exact_recorded_request(index, url):
         (0, ARTICLE),
         (1, Response(307, location=CONTENT + PATH)),
         (1, Response(404)),
+        (1, Response(200, b"<![bogus]>", "text/html")),
         (1, Response(200, ARTICLE.body, "text/plain")),
         (1, Response(200, b"\xff", "text/html")),
         (1, html("<p>")),
@@ -604,7 +607,25 @@ def test_replay_requires_exact_recorded_request(index, url):
 def test_replay_keeps_failing_response(index, response):
     steps = list(capture(FIRST).exchanges)
     steps[index] = dataclasses.replace(steps[index], response=response)
-    assert_failure(Capture(FIRST, tuple(steps)), index + 1, steps[: index + 1])
+    error = assert_failure(Capture(FIRST, tuple(steps)), index + 1, steps[: index + 1])
+    if response.body == b"<![bogus]>":
+        assert str(error) in {
+            "before: exchange 2: malformed HTML",
+            "before: exchange 2: incomplete HTML body",
+        }
+        assert "bogus" not in "".join(traceback.format_exception(error))
+
+
+@pytest.mark.parametrize("method", ["feed", "close"])
+def test_replay_redacts_parser_assertion(monkeypatch, method):
+    def fail_parser(*args):
+        raise AssertionError("private-parser-token")
+
+    monkeypatch.setattr(reader["Page"], method, fail_parser)
+    before = capture(FIRST)
+    error = assert_failure(before, 2, before.exchanges[:2])
+    assert str(error) == "before: exchange 2: malformed HTML"
+    assert "private-parser-token" not in "".join(traceback.format_exception(error))
 
 
 def test_replay_checks_second_response_for_repeated_url():

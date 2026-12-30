@@ -80,8 +80,13 @@ class Page(HTMLParser):
         self.href = ""
         self.capture = ""
         self.text: list[str] = []
-        self.feed(response.body.decode("utf-8"))
-        self.close()
+        markup = response.body.decode("utf-8")
+        try:
+            self.feed(markup)
+            self.close()
+        except AssertionError:
+            # HTMLParser can assert on malformed marked sections.
+            raise ReaderError("malformed HTML") from None
         if self.stack or not self.body_seen:
             raise ReaderError("incomplete HTML body")
 

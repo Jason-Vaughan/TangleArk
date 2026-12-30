@@ -6,6 +6,7 @@ import hashlib
 import re
 import secrets
 from collections.abc import Callable
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from html.parser import HTMLParser
@@ -279,6 +280,92 @@ def _replay_phase(
     except ValueError:
         # Parser diagnostics can quote captured data, including result URLs.
         raise ReaderError(f"{phase}: exchange {position or 1}: invalid capture data") from None
+
+
+MAX_BODY_BYTES = 1024 * 1024
+HOP_TIMEOUT = 5.0
+
+
+class OfflineResponse(Protocol):
+    """An in-memory HTTP response with the actual request URL and raw metadata."""
+
+    url: str
+    status: int
+    content_type: str
+    location: str | None
+
+    def read(self, size: int) -> bytes:
+        """Return up to size bytes, or empty bytes only at EOF."""
+        ...
+
+    def close(self) -> None:
+        """Release the response."""
+        ...
+
+
+class OfflineTransport(Protocol):
+    """Injected fixture GET adapter. Honor the timeout and never follow redirects."""
+
+    def __call__(self, url: str, *, timeout: float, follow_redirects: bool) -> OfflineResponse:
+        """Open one synthetic exchange."""
+        ...
+
+
+def _read_body(stream: OfflineResponse) -> bytes:
+    body = bytearray()
+    while True:
+        # Probe one byte beyond the limit even after an exact-size read.
+        remaining = MAX_BODY_BYTES - len(body)
+        chunk = stream.read(remaining + 1)
+        if type(chunk) is not bytes or len(chunk) > remaining:
+            raise ReaderError("invalid or oversized response")
+        if not chunk:
+            return bytes(body)
+        body.extend(chunk)
+
+
+def capture_reader(
+    port: int, phase: str, transport: OfflineTransport, evidence: list[Observation]
+) -> ReaderCapture:
+    """Verify and record one offline phase for replay. No restart is performed."""
+    _check_port(port)
+    if type(phase) is not str or phase not in ("before", "after"):
+        raise ReaderError("invalid phase")
+    term = secrets.token_hex(16)
+    steps: list[CapturedExchange] = []
+
+    def request(url: str) -> Response:
+        # Only _verify_phase generates targets. It validates result links and
+        # constructs the expected content URL independently of Location.
+        try:
+            with closing(transport(url, timeout=HOP_TIMEOUT, follow_redirects=False)) as stream:
+                if type(stream.url) is not str or stream.url != url:
+                    raise ReaderError("unexpected response URL")
+                response = Response(
+                    stream.status, _read_body(stream), stream.content_type, stream.location
+                )
+                step = CapturedExchange(url, response, datetime.now(UTC).isoformat())
+                _validate_exchange(step, url)
+        except Exception:
+            # Even a ReaderError from an adapter can contain sensitive data.
+            raise ReaderError("offline exchange failed") from None
+        steps.append(step)
+        return response
+
+    try:
+        _verify_phase(
+            port,
+            phase,
+            request,
+            evidence,
+            absent_term=term,
+            timestamp=lambda: steps[-1].timestamp,
+        )
+    except ReaderError as error:
+        raise ReaderError(f"{phase}: {error}") from None
+    except ValueError:
+        raise ReaderError(f"{phase}: invalid capture data") from None
+    return ReaderCapture(term, tuple(steps))
 
 
 def verify_reader(

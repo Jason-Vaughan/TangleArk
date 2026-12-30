@@ -642,3 +642,153 @@ def test_replay_redacts_invalid_result_url():
     assert str(error) == "before: exchange 3: invalid capture data"
     assert "private-body-token" not in str(error)
     assert "private-body-token" not in "".join(traceback.format_exception(error))
+
+
+record = reader["capture_reader"]
+LIMIT = reader["MAX_BODY_BYTES"]
+
+
+class Stream:
+    """In-memory short reads with explicit close accounting."""
+
+    def __init__(self, url, response, fault=None):
+        self.url = url
+        self.status = response.status
+        self.content_type = response.content_type
+        self.location = response.location
+        self.body = response.body
+        self.fault = fault
+        self.sizes = []
+        self.closes = 0
+
+    def read(self, size):
+        self.sizes.append(size)
+        if self.fault == "read":
+            raise TimeoutError("private-token")
+        if self.fault == "type":
+            return bytearray()
+        count = min(64 * 1024, size)
+        data, self.body = self.body[:count], self.body[count:]
+        return data
+
+    def close(self):
+        self.closes += 1
+        if self.fault == "close":
+            raise ReaderError("private-token")
+
+
+class Transport:
+    """Record every attempted hop, including unexpected requests."""
+
+    def __init__(self, origin="", fault=None):
+        self.transcript = Transcript(origin)
+        self.fault = fault
+        self.calls = []
+        self.streams = []
+
+    def __call__(self, url, *, timeout, follow_redirects):
+        self.calls.append((url, timeout, follow_redirects))
+        if self.fault == "open":
+            raise OSError("private-token")
+        stream = Stream(url, self.transcript(url), self.fault)
+        if self.fault == "followed":
+            stream.url = CONTENT + PATH
+        self.streams.append(stream)
+        return stream
+
+
+def test_capture_reader_round_trip():
+    evidence = []
+    first = Transport()
+    second = Transport(CONTENT)
+    before = record(8844, "before", first, evidence)
+    after = record(8844, "after", second, evidence)
+    for transport, phase in ((first, before), (second, after)):
+        assert transport.calls == [(step.url, 5.0, False) for step in phase.exchanges]
+        assert all(stream.closes == 1 for stream in transport.streams)
+    assert len(before.exchanges) == 6
+    assert len(after.exchanges) == 5
+    repeated = []
+    replay(8844, before, after, repeated)
+    assert repeated == evidence
+
+
+@pytest.mark.parametrize("port, phase", [(True, "before"), (65536, "after"), (8844, "other")])
+def test_capture_rejects_bad_inputs_before_open(port, phase):
+    transport = Transport()
+    with pytest.raises(ReaderError):
+        record(port, phase, transport, [])
+    assert not transport.calls
+
+
+@pytest.mark.parametrize("fault", ["open", "read", "type", "close", "followed"])
+def test_capture_transport_failure(fault):
+    transport = Transport(fault=fault)
+    evidence = []
+    with pytest.raises(ReaderError, match=r"^after: offline exchange failed$") as caught:
+        record(8844, "after", transport, evidence)
+    assert "private-token" not in "".join(traceback.format_exception(caught.value))
+    assert transport.calls == [(APP + PATH, 5.0, False)]
+    assert [s.closes for s in transport.streams] == ([] if fault == "open" else [1])
+    assert evidence == []
+
+
+@pytest.mark.parametrize("extra", [0, 1])
+def test_capture_byte_limit_on_redirect(extra):
+    transport = Transport()
+    transport.transcript.responses[APP + PATH] = Response(
+        307, b"x" * (LIMIT + extra), location=CONTENT + PATH
+    )
+    evidence = []
+    if extra:
+        with pytest.raises(ReaderError, match="offline exchange failed"):
+            record(8844, "before", transport, evidence)
+        assert len(transport.calls) == 1
+        assert evidence == []
+    else:
+        assert len(record(8844, "before", transport, evidence).exchanges[0].response.body) == LIMIT
+    stream = transport.streams[0]
+    assert stream.closes == 1
+    assert stream.sizes[0] == LIMIT + 1
+    assert stream.sizes[-1] == 1
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        Response(302, location=CONTENT + PATH),
+        Response(307, location=CONTENT + PATH + "?private-token"),
+        Response(307, location="http://elsewhere.invalid" + PATH),
+        Response(307, location=123),
+    ],
+)
+def test_capture_never_follows_unverified_redirect(response):
+    transport = Transport()
+    transport.transcript.responses[APP + PATH] = response
+    with pytest.raises(ReaderError) as caught:
+        record(8844, "before", transport, [])
+    assert "private-token" not in str(caught.value)
+    assert transport.calls == [(APP + PATH, 5.0, False)]
+    assert transport.streams[0].closes == 1
+
+
+@pytest.mark.parametrize(
+    "href",
+    [
+        "http://localhost:8845" + PATH,
+        "http://user@localhost:8844" + PATH,
+        "http://[private-token]" + PATH,
+        CONTENT + "/other",
+        APP + "/../" + PATH[1:],
+    ],
+)
+def test_capture_rejects_result_before_next_request(href):
+    transport = Transport()
+    transport.transcript.responses[SEARCH] = results(href)
+    evidence = []
+    with pytest.raises(ReaderError) as caught:
+        record(8844, "before", transport, evidence)
+    assert "private-token" not in "".join(traceback.format_exception(caught.value))
+    assert [call[0] for call in transport.calls] == [APP + PATH, CONTENT + PATH, SEARCH]
+    assert len(evidence) == 3
+    assert all(stream.closes == 1 for stream in transport.streams)

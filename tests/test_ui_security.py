@@ -1622,12 +1622,8 @@ def test_download_runs_directly_without_settings_credentials() -> None:
     assert not any("/auth/" in str(request["path"]) for request in requests)
 
 
-@pytest.mark.skipif(
-    _chrome() is None,
-    reason="Chrome/Chromium unavailable for unified Libraries drawer proof",
-)
-def test_unified_libraries_drawer_runs_direct_actions_and_gates_capabilities() -> None:
-    """Exercise direct catalog actions, progress, removal and keyboard closure."""
+def _run_drawer_probe(actions: str, expected_posts: list[tuple[str, dict[str, str]]]) -> str:
+    """Drive the real drawer with a fresh synthetic manager and one shared deadline."""
     requests: list[dict[str, object]] = []
     operation = {
         "operation_id": None,
@@ -1728,6 +1724,7 @@ def test_unified_libraries_drawer_runs_direct_actions_and_gates_capabilities() -
     # Hold the load event so --dump-dom waits for the probe on a real clock.
     # A virtual timer can expire while the browser is still consuming a response.
     finished = threading.Event()
+    expect_remove = any(path == "/settings/api/libraries/remove" for path, _ in expected_posts)
     removed = threading.Event()
     released = threading.Event()
     probe = """<img hidden src="/test/wait-for-drawer" alt=""><script>
@@ -1773,73 +1770,15 @@ def test_unified_libraries_drawer_runs_direct_actions_and_gates_capabilities() -
         await waitFor("initial catalog", () => !check.disabled
           && document.querySelector('button[data-book-id^="first_aid_"]'));
         await openDrawer();
+        const search = document.querySelector("#library-catalog-search");
         const drawer = document.querySelector("#library-drawer");
         const close = document.querySelector("#library-menu-close");
-        drawer.scrollTop = drawer.scrollHeight;
-        const bounds = drawer.getBoundingClientRect();
-        const button = close.getBoundingClientRect();
-        data.closePinned = String(drawer.scrollTop > 0
-          && button.top >= bounds.top && button.bottom <= bounds.bottom);
-        drawer.querySelector("h2").click();
-        data.insideOpen = String(menu.open);
-        close.click();
-        data.closeButton = String(!menu.open && document.activeElement.id === "library-menu-label");
-        menu.open = true;
-        document.querySelector("#search-input").click();
-        data.outsideClosed = String(!menu.open);
-        await openDrawer();
-        drawer.scrollTop = 0;
-        data.drawerPill = label.textContent;
-        data.drawerExpanded = label.getAttribute("aria-expanded");
-        document.querySelector('button[data-book-id^="first_aid_"]').click();
-        data.drawerSwitched = document.querySelector("#archive-status").textContent;
-        await openDrawer();
-        const search = document.querySelector("#library-catalog-search");
-        search.value = "Cooking";
-        search.dispatchEvent(new Event("input", {bubbles: true}));
-        data.drawerCards = String(document.querySelectorAll(".library-card").length);
-        const cooking = document.querySelector('[data-library-id="practical_cooking"]');
-        data.drawerMetadata = cooking.querySelector(".library-card-meta").textContent;
-
-        // The check button can still be enabled while the install POST is in flight.
-        Array.from(cooking.querySelectorAll("button"))
-          .find((button) => button.textContent === "Install").click();
-        await waitFor("install running", () => !progress.hidden);
-        data.drawerCredentialUi = String(Boolean(
-          document.querySelector('#library-auth, input[type="password"]')
-        ));
-        data.drawerLocalImport = String(!document.querySelector("#local-install-form").hidden);
-        data.drawerProgress = String(!progress.hidden);
-        data.drawerProgressValue = progress.value;
-        data.drawerProgressName = progress.getAttribute("aria-label");
-        data.drawerCancel = String(Array.from(
-          document.querySelectorAll('[data-library-id="practical_cooking"] button')
-        ).some((button) => button.textContent === "Cancel"));
-
-        await waitFor("install complete", () => progress.hidden
-          && detail.textContent.includes(": succeeded") && !check.disabled);
-        search.value = "";
-        search.dispatchEvent(new Event("input", {bubbles: true}));
-        check.click();
-        // Only this check adds Garden. Sample Wikipedia once after the response renders.
-        await waitFor("update check", () => !check.disabled
-          && status.textContent === "1 content update available."
-          && document.querySelector('[data-library-id="gardening"]'));
-        const wikipedia = document.querySelector('[data-library-id="wikipedia_en_all_maxi"]');
-        data.drawerUpdate = wikipedia.querySelector(".library-state").textContent;
-        const remove = Array.from(wikipedia.querySelectorAll("button"))
-          .find((button) => button.textContent.startsWith("Remove"));
-        data.drawerRemove = String(Boolean(remove));
-        remove?.click();
-        menu.dispatchEvent(new KeyboardEvent("keydown", {key: "Escape", bubbles: true}));
-        await waitFor("Escape", closed);
-        data.drawerClosed = String(!menu.open);
-        data.drawerFocus = document.activeElement.id;
+        /* drawer actions */
         data.drawerStage = "complete";
       })().catch((error) => {
         document.body.dataset.drawerError = error.message;
       }).finally(() => fetch("/test/drawer-finished"));
-    </script>"""
+    </script>""".replace("/* drawer actions */", actions)
     instrumented = INDEX.replace("</body>", f"{probe}</body>").encode()
 
     class DrawerHandler(BaseHTTPRequestHandler):
@@ -1867,8 +1806,8 @@ def test_unified_libraries_drawer_runs_direct_actions_and_gates_capabilities() -
             elif path == "/test/wait-for-drawer":
                 # Escape can finish before the concurrent Remove POST reaches the server.
                 deadline = time.monotonic() + 12
-                if finished.wait(timeout=12) and removed.wait(
-                    timeout=max(0, deadline - time.monotonic())
+                if finished.wait(timeout=12) and (
+                    not expect_remove or removed.wait(timeout=max(0, deadline - time.monotonic()))
                 ):
                     released.set()
                 self.send_response(204 if released.is_set() else 504)
@@ -1956,7 +1895,7 @@ def test_unified_libraries_drawer_runs_direct_actions_and_gates_capabilities() -
             length = int(self.headers.get("Content-Length", "0"))
             body = self.rfile.read(length)
             record = {
-                "path": path,
+                "path": self.path,
                 "origin": self.headers.get("Origin"),
                 "body": body,
             }
@@ -2034,43 +1973,210 @@ def test_unified_libraries_drawer_runs_direct_actions_and_gates_capabilities() -
         body_attributes,
         [request["path"] for request in requests],
     )
-    assert released.is_set() and removed.is_set(), "Drawer load barrier or Remove did not finish"
-    assert 'data-close-pinned="true"' in completed.stdout
-    assert 'data-inside-open="true"' in completed.stdout
-    assert 'data-close-button="true"' in completed.stdout
-    assert 'data-outside-closed="true"' in completed.stdout
-    assert 'data-drawer-pill="Libraries"' in completed.stdout
-    assert 'data-drawer-expanded="true"' in completed.stdout
-    assert 'data-drawer-switched="Offline · First Aid · Nov 2026"' in completed.stdout
-    assert 'data-drawer-cards="1"' in completed.stdout
-    assert "23 MB" in completed.stdout
-    assert 'data-drawer-credential-ui="false"' in completed.stdout
-    assert 'data-drawer-local-import="true"' in completed.stdout
-    assert 'data-drawer-progress="true"' in completed.stdout
-    assert 'data-drawer-progress-value="42"' in completed.stdout
-    assert 'data-drawer-progress-name="Library download progress"' in completed.stdout
-    assert 'data-drawer-cancel="true"' in completed.stdout
-    assert 'data-drawer-update="Update available"' in completed.stdout
-    assert 'data-drawer-remove="true"' in completed.stdout
-    assert 'data-library-id="gardening"' in completed.stdout
-    assert 'data-drawer-closed="true"' in completed.stdout
-    assert 'data-drawer-focus="library-menu-label"' in completed.stdout
-    assert [request["path"] for request in requests] == [
-        "/settings/api/libraries/install",
-        "/settings/api/libraries/check-updates",
-        "/settings/api/libraries/remove",
-    ]
-    install, update_check, remove = requests
-    assert json.loads(install["body"]) == {"collection_id": "practical_cooking"}
-    assert json.loads(update_check["body"]) == {}
-    assert json.loads(remove["body"]) == {
-        "collection_id": "wikipedia_en_all_maxi",
-        "version": "2026-11",
-    }
-    assert install["origin"] == expected_origin
-    assert remove["origin"] == expected_origin
-    assert update_check["origin"] == expected_origin
+    assert released.is_set() and (not expect_remove or removed.is_set()), (
+        finished.is_set(),
+        removed.is_set(),
+        body_attributes,
+        [request["path"] for request in requests],
+    )
+    posts = [(request["path"], json.loads(request["body"])) for request in requests]
+    assert posts == expected_posts, body_attributes
+    assert all(request["origin"] == expected_origin for request in requests)
     assert not any("/auth/" in str(request["path"]) for request in requests)
+    return completed.stdout
+
+
+@pytest.mark.skipif(
+    _chrome() is None,
+    reason="Chrome/Chromium unavailable for unified Libraries drawer proof",
+)
+def test_unified_libraries_drawer_runs_direct_actions_and_gates_capabilities() -> None:
+    """Exercise direct catalog actions, progress, removal and keyboard closure."""
+    dom = _run_drawer_probe(
+        """
+        drawer.scrollTop = drawer.scrollHeight;
+        const bounds = drawer.getBoundingClientRect();
+        const button = close.getBoundingClientRect();
+        data.closePinned = String(drawer.scrollTop > 0
+          && button.top >= bounds.top && button.bottom <= bounds.bottom);
+        drawer.querySelector("h2").click();
+        data.insideOpen = String(menu.open);
+        close.click();
+        data.closeButton = String(!menu.open && document.activeElement.id === "library-menu-label");
+        menu.open = true;
+        document.querySelector("#search-input").click();
+        data.outsideClosed = String(!menu.open);
+        await openDrawer();
+        drawer.scrollTop = 0;
+        data.drawerPill = label.textContent;
+        data.drawerExpanded = label.getAttribute("aria-expanded");
+        document.querySelector('button[data-book-id^="first_aid_"]').click();
+        data.drawerSwitched = document.querySelector("#archive-status").textContent;
+        await openDrawer();
+        search.value = "Cooking";
+        search.dispatchEvent(new Event("input", {bubbles: true}));
+        data.drawerCards = String(document.querySelectorAll(".library-card").length);
+        const cooking = document.querySelector('[data-library-id="practical_cooking"]');
+        data.drawerMetadata = cooking.querySelector(".library-card-meta").textContent;
+
+        // The check button can still be enabled while the install POST is in flight.
+        Array.from(cooking.querySelectorAll("button"))
+          .find((button) => button.textContent === "Install").click();
+        await waitFor("install running", () => !progress.hidden);
+        data.drawerCredentialUi = String(Boolean(
+          document.querySelector('#library-auth, input[type="password"]')
+        ));
+        data.drawerLocalImport = String(!document.querySelector("#local-install-form").hidden);
+        data.drawerProgress = String(!progress.hidden);
+        data.drawerProgressValue = progress.value;
+        data.drawerProgressName = progress.getAttribute("aria-label");
+        data.drawerCancel = String(Array.from(
+          document.querySelectorAll('[data-library-id="practical_cooking"] button')
+        ).some((button) => button.textContent === "Cancel"));
+
+        await waitFor("install complete", () => progress.hidden
+          && detail.textContent.includes(": succeeded") && !check.disabled);
+        search.value = "";
+        search.dispatchEvent(new Event("input", {bubbles: true}));
+        check.click();
+        // Only this check adds Garden. Sample Wikipedia once after the response renders.
+        await waitFor("update check", () => !check.disabled
+          && status.textContent === "1 content update available."
+          && document.querySelector('[data-library-id="gardening"]'));
+        const wikipedia = document.querySelector('[data-library-id="wikipedia_en_all_maxi"]');
+        data.drawerUpdate = wikipedia.querySelector(".library-state").textContent;
+        const remove = Array.from(wikipedia.querySelectorAll("button"))
+          .find((button) => button.textContent.startsWith("Remove"));
+        data.drawerRemove = String(Boolean(remove));
+        remove?.click();
+        menu.dispatchEvent(new KeyboardEvent("keydown", {key: "Escape", bubbles: true}));
+        await waitFor("Escape", closed);
+        data.drawerClosed = String(!menu.open);
+        data.drawerFocus = document.activeElement.id;
+        """,
+        [
+            ("/settings/api/libraries/install", {"collection_id": "practical_cooking"}),
+            ("/settings/api/libraries/check-updates", {}),
+            (
+                "/settings/api/libraries/remove",
+                {"collection_id": "wikipedia_en_all_maxi", "version": "2026-11"},
+            ),
+        ],
+    )
+    assert 'data-close-pinned="true"' in dom
+    assert 'data-inside-open="true"' in dom
+    assert 'data-close-button="true"' in dom
+    assert 'data-outside-closed="true"' in dom
+    assert 'data-drawer-pill="Libraries"' in dom
+    assert 'data-drawer-expanded="true"' in dom
+    assert 'data-drawer-switched="Offline · First Aid · Nov 2026"' in dom
+    assert 'data-drawer-cards="1"' in dom
+    assert "23 MB" in dom
+    assert 'data-drawer-credential-ui="false"' in dom
+    assert 'data-drawer-local-import="true"' in dom
+    assert 'data-drawer-progress="true"' in dom
+    assert 'data-drawer-progress-value="42"' in dom
+    assert 'data-drawer-progress-name="Library download progress"' in dom
+    assert 'data-drawer-cancel="true"' in dom
+    assert 'data-drawer-update="Update available"' in dom
+    assert 'data-drawer-remove="true"' in dom
+    assert 'data-library-id="gardening"' in dom
+    assert 'data-drawer-closed="true"' in dom
+    assert 'data-drawer-focus="library-menu-label"' in dom
+
+
+@pytest.mark.skipif(_chrome() is None, reason="Chrome/Chromium unavailable for drawer refresh")
+def test_drawer_install_refreshes_after_overlapping_idle_read() -> None:
+    """An idle snapshot from reopening the drawer cannot satisfy the post-install refresh."""
+    dom = _run_drawer_probe(
+        """
+        const send = window.fetch.bind(window);
+        let startInstall, releaseIdle;
+        const snapshot = new Promise(resolve => { startInstall = resolve; });
+        const held = new Promise(resolve => { releaseIdle = resolve; });
+        const events = [];
+        function record(event) {
+          events.push(event);
+          data.sequence = events.join(",");
+        }
+
+        // Control delivery only. All requests and response bodies use the loopback server.
+        window.fetch = async (path, options) => {
+          if (path === "/settings/api/libraries/install") {
+            await snapshot;
+            const response = await send(path, options);
+            const read = response.json.bind(response);
+            response.json = async () => {
+              const receipt = await read();
+              record("accepted-" + receipt.operation.state);
+              // A new task runs after the POST handler's promise continuations.
+              setTimeout(() => {
+                record("release");
+                releaseIdle();
+              }, 0);
+              return receipt;
+            };
+            return response;
+          }
+          const response = await send(path, options);
+          if (path === "/settings/api/status") {
+            const {operation} = await response.clone().json();
+            record(operation.state);
+            if (operation.state === "idle") {
+              startInstall();
+              await held;
+            }
+          }
+          return response;
+        };
+
+        const cooking = document.querySelector('[data-library-id="practical_cooking"]');
+        Array.from(cooking.querySelectorAll("button"))
+          .find(button => button.textContent === "Install").click();
+        close.click();
+        await waitFor("drawer close", closed);
+        menu.open = true;
+        await waitFor("fresh install progress", () => !progress.hidden);
+        data.installProgress = progress.value;
+        data.installCancel = String(Array.from(
+          document.querySelectorAll('[data-library-id="practical_cooking"] button')
+        ).some(button => button.textContent === "Cancel" && !button.disabled));
+        await waitFor("install complete", () => progress.hidden
+          && detail.textContent.includes(": succeeded") && !check.disabled);
+        """,
+        [("/settings/api/libraries/install", {"collection_id": "practical_cooking"})],
+    )
+    assert 'data-sequence="idle,accepted-running,release,running,succeeded"' in dom
+    assert 'data-install-progress="42"' in dom
+    assert 'data-install-cancel="true"' in dom
+
+
+@pytest.mark.skipif(_chrome() is None, reason="Chrome/Chromium unavailable for update check")
+def test_drawer_search_keeps_outstanding_update_check_disabled() -> None:
+    """Search cannot admit another Check while the first POST is outstanding."""
+    dom = _run_drawer_probe(
+        """
+        check.click();
+        data.checkStarted = String(check.disabled);
+        // Re-render before yielding to the first response, then try the same button again.
+        search.value = "Cooking";
+        search.dispatchEvent(new Event("input", {bubbles: true}));
+        data.filteredCards = String(drawer.querySelectorAll(".library-card").length);
+        data.checkDuringSearch = String(check.disabled);
+        check.click();
+        search.value = "";
+        search.dispatchEvent(new Event("input", {bubbles: true}));
+        data.checkAfterSearch = String(check.disabled);
+        await waitFor("update check", () => !check.disabled
+          && status.textContent === "1 content update available."
+          && document.querySelector('[data-library-id="gardening"]'));
+        """,
+        [("/settings/api/libraries/check-updates", {})],
+    )
+    assert 'data-check-started="true"' in dom
+    assert 'data-filtered-cards="1"' in dom
+    assert 'data-check-during-search="true"' in dom
+    assert 'data-check-after-search="true"' in dom
 
 
 @pytest.mark.skipif(

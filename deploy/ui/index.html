@@ -1563,6 +1563,7 @@
         let authenticatedStatus = null;
         let protectedLibrariesLoading = true;
         let protectedLibrariesRequest = null;
+        let checkingLibraryUpdates = false;
         let operationTimer = null;
         let localUploadController = null;
         let localUploadOperationId = null;
@@ -2281,6 +2282,10 @@
               await requestCancelAndPoll(payload.operation_id);
             } else {
               await settingsRequest(path, { method: "POST", body: JSON.stringify(payload) });
+              // A drawer refresh started before acceptance can still report idle.
+              if (path === "/libraries/install" && protectedLibrariesRequest) {
+                await protectedLibrariesRequest;
+              }
             }
             await refreshProtectedLibraries();
           } catch (error) {
@@ -2288,11 +2293,17 @@
           }
         }
 
+        function canCheckLibraryUpdates() {
+          return !checkingLibraryUpdates && !protectedLibrariesLoading
+            && actionGate("update") && authenticatedStatus.operation.state !== "running";
+        }
+
         async function checkLibraryUpdates() {
-          if (protectedLibrariesLoading || !actionGate("update")) {
+          if (!canCheckLibraryUpdates()) {
             libraryCatalogStatus.textContent = "Online content update checks are unavailable.";
             return;
           }
+          checkingLibraryUpdates = true;
           libraryCheckUpdates.disabled = true;
           libraryCatalogStatus.textContent = "Checking the reviewed online catalog…";
           try {
@@ -2310,9 +2321,8 @@
           } catch (error) {
             libraryCatalogStatus.textContent = `Content update check failed: ${error.message}`;
           } finally {
-            libraryCheckUpdates.disabled = protectedLibrariesLoading
-              || !actionGate("update")
-              || authenticatedStatus?.operation.state === "running";
+            checkingLibraryUpdates = false;
+            libraryCheckUpdates.disabled = !canCheckLibraryUpdates();
           }
         }
 
@@ -2390,9 +2400,7 @@
           renderLibraryActions();
           libraryCatalogGroups.replaceChildren();
           const projection = publicLibraryProjection;
-          libraryCheckUpdates.disabled = protectedLibrariesLoading
-            || !actionGate("update")
-            || authenticatedStatus?.operation.state === "running";
+          libraryCheckUpdates.disabled = !canCheckLibraryUpdates();
           if (!projection?.capabilities.catalog) return;
           const normalized = query.trim().toLowerCase();
           const matches = projection.libraries.filter((library) =>

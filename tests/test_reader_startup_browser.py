@@ -1279,7 +1279,7 @@ def _scenario(mode="baseline", *, unicode_parity=False):
     html, script = (LOCAL if mode == "local" else READER).read_bytes(), ""
     if mode == "local":
         assert hashlib.sha1(b"blob %d\0" % len(html) + html).hexdigest() == (
-            "aba3edcc6b2a83c83cad822dacc8fd9e9b900832"
+            "c836d02e2fc504002ef2367dc53a3b668f61d5ea"
         )
     elif mode != "baseline":
         html, script = _instrument(mode, html)

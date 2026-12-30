@@ -1622,7 +1622,12 @@ def test_download_runs_directly_without_settings_credentials() -> None:
     assert not any("/auth/" in str(request["path"]) for request in requests)
 
 
-def _run_drawer_probe(actions: str, expected_posts: list[tuple[str, dict[str, str]]]) -> str:
+def _run_drawer_probe(
+    actions: str,
+    expected_posts: list[tuple[str, dict[str, str]]],
+    *,
+    fail_first_check: bool = False,
+) -> str:
     """Drive the real drawer with a fresh synthetic manager and one shared deadline."""
     requests: list[dict[str, object]] = []
     operation = {
@@ -1891,6 +1896,7 @@ def _run_drawer_probe(actions: str, expected_posts: list[tuple[str, dict[str, st
                 self.end_headers()
 
         def do_POST(self) -> None:
+            nonlocal fail_first_check
             path = urlsplit(self.path).path
             length = int(self.headers.get("Content-Length", "0"))
             body = self.rfile.read(length)
@@ -1916,6 +1922,12 @@ def _run_drawer_probe(actions: str, expected_posts: list[tuple[str, dict[str, st
                 )
                 self._json({"operation": operation}, status=202)
             elif path == "/settings/api/libraries/check-updates":
+                if fail_first_check:
+                    fail_first_check = False
+                    self._json(
+                        {"error": "Catalog mirror unreachable.", "retryable": True}, status=503
+                    )
+                    return
                 projection["libraries"].append(
                     dict(
                         projection["libraries"][0], id="gardening", identity="garden", name="Garden"
@@ -1936,6 +1948,14 @@ def _run_drawer_probe(actions: str, expected_posts: list[tuple[str, dict[str, st
                     }
                 )
             elif path == "/settings/api/libraries/remove":
+                payload = json.loads(body)
+                for library in protected_libraries["libraries"]:
+                    if library["id"] == payload["collection_id"]:
+                        library["installed"] = [
+                            item
+                            for item in library["installed"]
+                            if item["version"] != payload["version"]
+                        ]
                 self._json({"ok": True})
                 removed.set()
             else:
@@ -2177,6 +2197,104 @@ def test_drawer_search_keeps_outstanding_update_check_disabled() -> None:
     assert 'data-filtered-cards="1"' in dom
     assert 'data-check-during-search="true"' in dom
     assert 'data-check-after-search="true"' in dom
+
+
+@pytest.mark.skipif(_chrome() is None, reason="Chrome/Chromium unavailable for drawer refresh")
+@pytest.mark.parametrize("action", ["check-updates", "remove"])
+def test_drawer_action_refreshes_after_overlapping_catalog_read(action: str) -> None:
+    """A reopened drawer's pre-POST snapshot cannot satisfy Check or Remove old version."""
+    path = f"/settings/api/libraries/{action}"
+    payload = {"collection_id": "wikipedia_en_all_maxi", "version": "2026-11"}
+    dom = _run_drawer_probe(
+        """
+        const action = "ACTION";
+        const checking = action === "check-updates";
+        const wikipedia = () => drawer.querySelector('[data-library-id="wikipedia_en_all_maxi"]');
+        const remove = () => Array.from(wikipedia().querySelectorAll("button"))
+          .find(button => button.textContent.startsWith("Remove old version"));
+        const send = window.fetch.bind(window);
+        const events = [];
+        function record(event) {
+          events.push(event);
+          data.sequence = events.join(",");
+        }
+
+        // Snapshot BOTH catalogs before sending the POST. Hold delivery of the old
+        // inventory until the application has consumed the real manager receipt.
+        let projected, captured, release;
+        const projection = new Promise(resolve => { projected = resolve; });
+        const inventory = new Promise(resolve => { captured = resolve; });
+        const held = new Promise(resolve => { release = resolve; });
+        window.fetch = async (path, options) => {
+          if (path === "/settings/api/libraries/" + action) {
+            await Promise.all([projection, inventory]);
+            const response = await send(path, options);
+            const read = response.json.bind(response);
+            response.json = async () => {
+              const receipt = await read();
+              record(response.ok ? "accepted" : "failed");
+              setTimeout(() => {
+                record("release");
+                release();
+              }, 0);
+              return receipt;
+            };
+            return response;
+          }
+          const response = await send(path, options);
+          if (path === "/status/libraries.json") projected();
+          if (path === "/settings/api/libraries") {
+            const {libraries} = await response.clone().json();
+            const fresh = checking
+              ? libraries.some(item => item.id === "gardening")
+              : !libraries.find(item => item.id === "wikipedia_en_all_maxi").installed.length;
+            record(fresh ? "fresh" : "stale");
+            captured();
+            await held;
+          }
+          return response;
+        };
+
+        (checking ? check : remove()).click();
+        close.click();
+        await waitFor("drawer close", closed);
+        menu.open = true;
+        await waitFor("post-action catalog", () => !check.disabled && (checking
+          ? status.textContent === "1 content update available."
+            && drawer.querySelector('[data-library-id="gardening"]')
+          : wikipedia() && !remove()));
+        """.replace("ACTION", action),
+        [(path, payload if action == "remove" else {})],
+    )
+    assert 'data-sequence="stale,accepted,release,fresh"' in dom
+
+
+@pytest.mark.skipif(_chrome() is None, reason="Chrome/Chromium unavailable for update check")
+def test_drawer_update_check_recovers_after_error() -> None:
+    """A failed Check releases its guard and allows an immediate retry in the same drawer."""
+    dom = _run_drawer_probe(
+        """
+        check.click();
+        search.value = "Cooking";
+        search.dispatchEvent(new Event("input", {bubbles: true}));
+        data.pendingFiltered = String(check.disabled);
+        search.value = "";
+        search.dispatchEvent(new Event("input", {bubbles: true}));
+        data.pendingUnfiltered = String(check.disabled);
+        await waitFor("retry available", () => !check.disabled
+          && status.textContent === "Content update check failed: Catalog mirror unreachable.");
+        check.click();
+        data.retryPending = String(check.disabled);
+        await waitFor("retry complete", () => !check.disabled
+          && status.textContent === "1 content update available."
+          && drawer.querySelector('[data-library-id="gardening"]'));
+        """,
+        [("/settings/api/libraries/check-updates", {})] * 2,
+        fail_first_check=True,
+    )
+    assert 'data-pending-filtered="true"' in dom
+    assert 'data-pending-unfiltered="true"' in dom
+    assert 'data-retry-pending="true"' in dom
 
 
 @pytest.mark.skipif(

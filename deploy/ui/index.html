@@ -2236,6 +2236,13 @@
             && operation.request_id === localUploadRequestId;
         }
 
+        async function refreshAfterLibraryAction() {
+          // A drawer read in flight can predate the POST. Wait once, then start
+          // or join a read that began after the action was accepted.
+          if (protectedLibrariesRequest) await protectedLibrariesRequest;
+          return refreshProtectedLibraries();
+        }
+
         async function performLibraryAction(library, action, snapshot = null) {
           let path;
           let payload;
@@ -2280,14 +2287,11 @@
           try {
             if (action === "cancel") {
               await requestCancelAndPoll(payload.operation_id);
+              await refreshProtectedLibraries();
             } else {
               await settingsRequest(path, { method: "POST", body: JSON.stringify(payload) });
-              // A drawer refresh started before acceptance can still report idle.
-              if (path === "/libraries/install" && protectedLibrariesRequest) {
-                await protectedLibrariesRequest;
-              }
+              await refreshAfterLibraryAction();
             }
-            await refreshProtectedLibraries();
           } catch (error) {
             libraryCatalogStatus.textContent = error.message;
           }
@@ -2314,7 +2318,7 @@
             if (!Array.isArray(result?.updates)) {
               throw new Error("Settings returned an unsupported update-check response.");
             }
-            if (!await refreshProtectedLibraries()) throw new Error("Could not refresh the library catalog.");
+            if (!await refreshAfterLibraryAction()) throw new Error("Could not refresh the library catalog.");
             libraryCatalogStatus.textContent = result.updates.length
               ? `${result.updates.length} content update${result.updates.length === 1 ? "" : "s"} available.`
               : "Library content is up to date.";

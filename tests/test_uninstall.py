@@ -877,6 +877,145 @@ def test_anchor_drift(anchor_calls, step, field):
     assert anchor_calls.closed == anchor_calls.owned[::-1]
 
 
+@pytest.mark.parametrize("change", ["stable", "rename", "replace", "link", "dangling"])
+def test_anchor_binding_native(anchor_tree, anchor_fd, monkeypatch, change):
+    """Exercise a real pinned parent and mutate its entry while the checkout stays open."""
+    root = anchor_tree[0]
+    old = root.with_name("old")
+    original = uninstall._sample_anchors
+    observed = []
+
+    def sample(fd, uid):
+        """Leave the original tree intact behind a changed name."""
+        observed.append(fd)
+        if change != "stable":
+            root.rename(old)
+            if change == "replace":
+                root.mkdir(mode=0o700)
+            elif change == "link":
+                root.symlink_to(old)
+        return original(fd, uid)
+
+    monkeypatch.setattr(uninstall, "_sample_anchors", sample)
+    if change == "dangling":
+        root.rename(old)
+        root.symlink_to("missing")
+    parent = os.open(root.parent, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        before = anchor_tuple(os.fstat(parent))
+        result = uninstall._sample_named_checkout(parent, os.getuid())
+        assert anchor_tuple(os.fstat(parent))[:2] == before[:2]
+        assert len(observed) == int(change != "dangling")
+        if change == "stable":
+            assert result == original(anchor_fd, os.getuid()) and result is not None
+        else:
+            assert result is None
+    finally:
+        os.close(parent)
+
+
+class BindingCalls(AnchorCalls):
+    """Extend the anchor model with borrowed parent 8, duplicate 9 and checkout 10."""
+
+    def dup(self, fd):
+        """Delegate the inner checkout duplication to the existing model."""
+        if fd != 8:
+            return super().dup(fd)
+        self.record("parent")
+        self.owned.append(9)
+        return 9
+
+    def open(self, name, flags, *, dir_fd):
+        """Require a fixed lookup and all four directory flags."""
+        if dir_fd != 9:
+            return super().open(name, flags, dir_fd=dir_fd)
+        assert (name, flags) == ("checkout", 15)
+        self.record("checkout open")
+        self.owned.append(10)
+        return 10
+
+    def stat(self, name, *, dir_fd, follow_symlinks):
+        """Forbid traversal through the checkout name."""
+        if dir_fd != 9:
+            return super().stat(name, dir_fd=dir_fd, follow_symlinks=follow_symlinks)
+        assert name == "checkout" and follow_symlinks is False
+        self.record(name)
+        return self.metadata(0)
+
+    def fstat(self, fd):
+        """Model parent and checkout identities independently."""
+        if fd not in (9, 10):
+            return super().fstat(fd)
+        assert fd in self.owned
+        self.record(fd)
+        return self.metadata(-1 if fd == 9 else 0)
+
+
+@pytest.fixture
+def binding_calls(anchor_tree, monkeypatch):
+    """Install a portable model with private synthetic parent metadata."""
+    calls = BindingCalls(anchor_tree)
+    calls.rows.append(dict(vars_for_stat(anchor_tree[0].parent.lstat()), st_uid=501))
+    monkeypatch.setattr(uninstall, "os", calls)
+    monkeypatch.setattr(uninstall, "sys", SimpleNamespace(platform="linux"))
+    return calls
+
+
+def test_anchor_binding_budget(binding_calls):
+    """Bracket the inner walk with name and descriptor checks."""
+    assert uninstall._sample_named_checkout(8, 501) is not None
+    assert binding_calls.calls[:6] == ["parent", 9, "checkout", "checkout open", "checkout", 10]
+    assert binding_calls.calls[6] == "dup"
+    assert binding_calls.calls[22:] == ["checkout", 10, 9, "close", "close"]
+    assert binding_calls.closed == [13, 12, 11, 10, 9]
+
+
+@pytest.mark.parametrize("step", range(1, 28))
+@pytest.mark.parametrize("error", [OSError, KeyboardInterrupt])
+def test_anchor_binding_cleanup(binding_calls, step, error, capsys):
+    """Release every acquired descriptor once, even on nested failure."""
+    binding_calls.fail = step
+    binding_calls.error = error
+    if error is KeyboardInterrupt:
+        with pytest.raises(KeyboardInterrupt):
+            uninstall._sample_named_checkout(8, 501)
+    else:
+        assert uninstall._sample_named_checkout(8, 501) is None
+    assert binding_calls.closed == binding_calls.owned[::-1]
+    assert capsys.readouterr() == ("", "")
+
+
+@pytest.mark.parametrize("step", [2, 3, 5, 6, 23, 24, 25])
+@pytest.mark.parametrize("field", ["st_uid", "st_mode", "st_dev"])
+def test_anchor_binding_mismatch(binding_calls, step, field):
+    """Reject untrusted components, device boundaries and changed observations."""
+    binding_calls.changes[step] = {field: -1}
+    assert uninstall._sample_named_checkout(8, 501) is None
+    assert binding_calls.closed == binding_calls.owned[::-1]
+
+
+@pytest.mark.parametrize("step", [5, 6, 23, 24, 25])
+def test_anchor_binding_substitution(binding_calls, step):
+    """Reject a different inode even if all other metadata matches."""
+    binding_calls.changes[step] = {"st_ino": -1}
+    assert uninstall._sample_named_checkout(8, 501) is None
+    assert binding_calls.closed == binding_calls.owned[::-1]
+
+
+def test_anchor_binding_wrong_sample(binding_calls, monkeypatch):
+    """Even a consistent inner sample must describe this checkout."""
+    original = uninstall._sample_anchors
+
+    def wrong(fd, uid):
+        """Return an unrelated checkout identity."""
+        result = original(fd, uid)
+        return replace(result, checkout=result.deploy)
+
+    monkeypatch.setattr(uninstall, "_sample_anchors", wrong)
+    assert uninstall._sample_named_checkout(8, 501) is None
+    assert binding_calls.closed == binding_calls.owned[::-1]
+
+
 @pytest.fixture
 def settings_tree(tmp_path):
     """A private deployment with deliberately sensitive synthetic bytes."""

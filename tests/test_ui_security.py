@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import tempfile
 import threading
+import time
 from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -1724,7 +1725,12 @@ def test_unified_libraries_drawer_runs_direct_actions_and_gates_capabilities() -
       <entry><title>Wikipedia</title><language>eng</language><articleCount>6900000</articleCount>
       <link type='text/html' href='/content/wikipedia_en_all_maxi_2026-11/'/></entry>
     </feed>"""
-    probe = """<script>
+    # Hold the load event so --dump-dom waits for the probe on a real clock.
+    # A virtual timer can expire while the browser is still consuming a response.
+    finished = threading.Event()
+    removed = threading.Event()
+    released = threading.Event()
+    probe = """<img hidden src="/test/wait-for-drawer" alt=""><script>
       window.confirm = () => true;
       (async () => {
         const data = document.body.dataset;
@@ -1735,7 +1741,7 @@ def test_unified_libraries_drawer_runs_direct_actions_and_gates_capabilities() -
         const detail = document.querySelector("#library-operation-detail");
         const progress = document.querySelector("#library-operation-progress");
 
-        // Share one deadline across all phases, inside Chrome's 12 s DOM dump budget.
+        // Share one deadline across all phases, inside the fixture's 12 s load barrier.
         const deadline = performance.now() + 11000;
         function waitFor(stage, ready) {
           data.drawerStage = stage;
@@ -1832,7 +1838,7 @@ def test_unified_libraries_drawer_runs_direct_actions_and_gates_capabilities() -
         data.drawerStage = "complete";
       })().catch((error) => {
         document.body.dataset.drawerError = error.message;
-      });
+      }).finally(() => fetch("/test/drawer-finished"));
     </script>"""
     instrumented = INDEX.replace("</body>", f"{probe}</body>").encode()
 
@@ -1858,6 +1864,19 @@ def test_unified_libraries_drawer_runs_direct_actions_and_gates_capabilities() -
                     "style-src 'self' 'unsafe-inline'; connect-src 'self'; "
                     "frame-src 'self'; object-src 'none'; base-uri 'none'",
                 )
+            elif path == "/test/wait-for-drawer":
+                # Escape can finish before the concurrent Remove POST reaches the server.
+                deadline = time.monotonic() + 12
+                if finished.wait(timeout=12) and removed.wait(
+                    timeout=max(0, deadline - time.monotonic())
+                ):
+                    released.set()
+                self.send_response(204 if released.is_set() else 504)
+                self.end_headers()
+            elif path == "/test/drawer-finished":
+                finished.set()
+                self.send_response(204)
+                self.end_headers()
             elif path == "/catalog/v2/entries":
                 _send(self, catalog, "application/atom+xml", "default-src 'none'")
             elif path == "/status/libraries.json":
@@ -1979,6 +1998,7 @@ def test_unified_libraries_drawer_runs_direct_actions_and_gates_capabilities() -
                 )
             elif path == "/settings/api/libraries/remove":
                 self._json({"ok": True})
+                removed.set()
             else:
                 self._json({"error": "not found", "retryable": False}, status=404)
 
@@ -1999,7 +2019,6 @@ def test_unified_libraries_drawer_runs_direct_actions_and_gates_capabilities() -
                 "--no-proxy-server",
                 "--no-first-run",
                 f"--user-data-dir={profile}",
-                "--virtual-time-budget=12000",
                 "--dump-dom",
                 f"http://127.0.0.1:{server.server_port}/",
             ],
@@ -2015,6 +2034,7 @@ def test_unified_libraries_drawer_runs_direct_actions_and_gates_capabilities() -
         body_attributes,
         [request["path"] for request in requests],
     )
+    assert released.is_set() and removed.is_set(), "Drawer load barrier or Remove did not finish"
     assert 'data-close-pinned="true"' in completed.stdout
     assert 'data-inside-open="true"' in completed.stdout
     assert 'data-close-button="true"' in completed.stdout

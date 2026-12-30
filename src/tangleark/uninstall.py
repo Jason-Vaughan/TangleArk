@@ -11,6 +11,7 @@ import os
 import re
 import shlex
 import stat
+import sys
 from collections.abc import Callable
 from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
@@ -290,6 +291,95 @@ def _trusted_directory(info: os.stat_result, uid: int, *, selected: bool) -> boo
     if info.st_mode & 0o022:
         return info.st_uid == 0 and bool(info.st_mode & stat.S_ISVTX)
     return info.st_uid in (0, uid)
+
+
+@dataclass(frozen=True, repr=False)
+class _AnchorSample:
+    """Fixture metadata only. Provides neither storage coverage nor installation pins."""
+
+    checkout: tuple[int, ...]
+    deploy: tuple[int, ...]
+    settings: tuple[int, ...]
+
+
+def _sample_anchors(checkout_fd: int, uid: int) -> _AnchorSample | None:
+    """Borrow a stable checkout fd in a private, mount-free Linux fixture."""
+    close_failed = False
+
+    def close_once(fd: int) -> None:
+        nonlocal close_failed
+        try:
+            os.close(fd)
+        except OSError:
+            close_failed = True
+
+    def directory(info: os.stat_result) -> bool:
+        return _trusted_directory(info, uid, selected=True) and info.st_mode & 0o500 == 0o500
+
+    try:
+        if (
+            sys.platform != "linux"
+            or type(checkout_fd) is not int
+            or checkout_fd < 0
+            or type(uid) is not int
+            or uid <= 0
+            or uid != os.getuid()
+            or uid != os.geteuid()
+            or os.open not in os.supports_dir_fd
+            or os.stat not in os.supports_dir_fd
+            or os.stat not in os.supports_follow_symlinks
+            or not all((os.O_PATH, os.O_NOFOLLOW, os.O_CLOEXEC, os.O_DIRECTORY))
+        ):
+            return None
+        flags = os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC
+        with ExitStack() as stack:
+            root = os.dup(checkout_fd)
+            stack.callback(close_once, root)
+            checkout = os.fstat(root)
+            if not directory(checkout):
+                return None
+
+            deploy = os.stat("deploy", dir_fd=root, follow_symlinks=False)
+            if (
+                not directory(deploy)
+                or deploy.st_dev != checkout.st_dev
+                or deploy.st_ino == checkout.st_ino
+            ):
+                return None
+            parent = os.open("deploy", flags | os.O_DIRECTORY, dir_fd=root)
+            stack.callback(close_once, parent)
+            if _identity(os.fstat(parent)) != _identity(deploy):
+                return None
+
+            settings = os.stat(".env", dir_fd=parent, follow_symlinks=False)
+            if (
+                not stat.S_ISREG(settings.st_mode)
+                or stat.S_IMODE(settings.st_mode) != 0o600
+                or settings.st_uid != uid
+                or settings.st_nlink != 1
+                or not 0 < settings.st_size <= _SETTINGS_LIMIT
+                or settings.st_dev != checkout.st_dev
+                or settings.st_ino in (checkout.st_ino, deploy.st_ino)
+            ):
+                return None
+            leaf = os.open(".env", flags, dir_fd=parent)
+            stack.callback(close_once, leaf)
+            sample = _AnchorSample(_identity(checkout), _identity(deploy), _identity(settings))
+            if _identity(os.fstat(leaf)) != sample.settings:
+                return None
+
+            for name, base, fd, expected in (
+                (".env", parent, leaf, sample.settings),
+                ("deploy", root, parent, sample.deploy),
+            ):
+                named = os.stat(name, dir_fd=base, follow_symlinks=False)
+                if _identity(named) != expected or _identity(os.fstat(fd)) != expected:
+                    return None
+            if _identity(os.fstat(root)) != sample.checkout:
+                return None
+        return None if close_failed else sample
+    except (AttributeError, NotImplementedError, OSError, OverflowError, TypeError, ValueError):
+        return None
 
 
 def _read_settings(target: Target) -> SettingsEvidence:

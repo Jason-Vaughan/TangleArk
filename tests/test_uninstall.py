@@ -1,16 +1,19 @@
 """Synthetic evidence and isolated temporary files. No Docker or systemd."""
 
 import os
+import socket
 import stat
+import sys
 from dataclasses import replace
 from functools import partial
 from io import StringIO
 from pathlib import PurePosixPath
 from subprocess import TimeoutExpired
+from types import SimpleNamespace
 
 import pytest
 
-from tangleark import setup
+from tangleark import setup, uninstall
 from tangleark.setup import SetupError
 from tangleark.uninstall import (
     HELPER,
@@ -562,6 +565,316 @@ def test_cancel_during_report_construction_keeps_output_empty(monkeypatch):
         assert write_preview(TARGET, lambda _: inventory(), out) == 130
     assert out.getvalue() == ""
     assert write_preview(TARGET, lambda _: inventory(), out) == 0
+
+
+@pytest.fixture
+def anchor_tree(tmp_path):
+    root = tmp_path / "checkout"
+    deploy = root / "deploy"
+    deploy.mkdir(parents=True)
+    root.chmod(0o700)
+    deploy.chmod(0o700)
+    leaf = deploy / ".env"
+    leaf.write_bytes(b"x")
+    leaf.chmod(0o600)
+    return root, deploy, leaf
+
+
+@pytest.fixture
+def anchor_fd(anchor_tree):
+    if sys.platform != "linux" or not hasattr(os, "O_PATH") or not os.getuid():
+        pytest.skip("native anchor walk requires unprivileged Linux O_PATH")
+    fd = os.open(anchor_tree[0], os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def anchor_tuple(info):
+    return (
+        info.st_dev,
+        info.st_ino,
+        info.st_mode,
+        info.st_uid,
+        info.st_gid,
+        info.st_nlink,
+        info.st_size,
+        info.st_mtime_ns,
+        info.st_ctime_ns,
+    )
+
+
+@pytest.mark.parametrize("size", [1, 65536])
+def test_anchor_native(anchor_tree, anchor_fd, size, capsys):
+    root, _, leaf = anchor_tree
+    (root / "sibling").touch()
+    leaf.write_bytes(b"x" * size)
+    expected = uninstall._AnchorSample(*(anchor_tuple(p.lstat()) for p in anchor_tree))
+    for _ in range(2):
+        sample = uninstall._sample_anchors(anchor_fd, os.getuid())
+        assert sample == expected and str(expected.settings) not in repr(sample)
+        assert anchor_tuple(os.fstat(anchor_fd)) == expected.checkout
+    assert capsys.readouterr() == ("", "")
+
+
+@pytest.mark.parametrize("index", [1, 2])
+@pytest.mark.parametrize("kind", ["missing", "redirect", "dangling"])
+def test_anchor_names(anchor_tree, anchor_fd, index, kind):
+    child = anchor_tree[index]
+    target = child.with_name("other")
+    child.rename(target)
+    if kind != "missing":
+        child.symlink_to("other" if kind == "redirect" else "absent")
+    assert uninstall._sample_anchors(anchor_fd, os.getuid()) is None
+
+
+@pytest.mark.parametrize("kind", ["fifo", "directory", "socket", "hardlink", "empty", "large"])
+def test_anchor_invalid_leaf(anchor_tree, anchor_fd, kind):
+    root, _, leaf = anchor_tree
+    if kind == "hardlink":
+        (root / "alias").hardlink_to(leaf)
+    elif kind in ("empty", "large"):
+        leaf.write_bytes(b"" if kind == "empty" else b"x" * 65537)
+    else:
+        leaf.unlink()
+        if kind == "fifo":
+            os.mkfifo(leaf, 0o600)
+        elif kind == "directory":
+            leaf.mkdir()
+        else:
+            with socket.socket(socket.AF_UNIX) as local:
+                local.bind(str(leaf))
+    assert uninstall._sample_anchors(anchor_fd, os.getuid()) is None
+
+
+@pytest.mark.parametrize("index", [1, 2])
+@pytest.mark.parametrize("late", [False, True])
+def test_anchor_swap(anchor_tree, anchor_fd, monkeypatch, index, late):
+    child = anchor_tree[index]
+    named = []
+
+    def swap():
+        child.rename(child.with_name("old"))
+        if index == 1:
+            child.mkdir(mode=0o700)
+        else:
+            child.write_bytes(b"y")
+            child.chmod(0o600)
+
+    def observe(name, **kwargs):
+        named.append(name)
+        if late and name == child.name and named.count(name) == 2:
+            swap()
+        return os.stat(name, **kwargs)
+
+    def acquire(name, flags, **kwargs):
+        if not late and name == child.name:
+            swap()
+        return os.open(name, flags, **kwargs)
+
+    class Native:
+        stat = staticmethod(observe)
+        open = staticmethod(acquire)
+        supports_dir_fd = frozenset({observe, acquire})
+        supports_follow_symlinks = frozenset({observe})
+
+        def __getattr__(self, key):
+            return getattr(os, key)
+
+    monkeypatch.setattr(uninstall, "os", Native())
+    assert uninstall._sample_anchors(anchor_fd, os.getuid()) is None
+    assert named.count(child.name) == (2 if late else 1)
+
+
+class AnchorCalls:
+    """Strict Linux syscall model for portable fault injection. No real descriptor access."""
+
+    O_PATH = 1
+    O_NOFOLLOW = 2
+    O_CLOEXEC = 4
+    O_DIRECTORY = 8
+
+    def __init__(self, tree):
+        self.rows = [dict(vars_for_stat(p.lstat()), st_uid=501) for p in tree]
+        self.supports_dir_fd = {self.stat, self.open}
+        self.supports_follow_symlinks = {self.stat}
+        self.calls = []
+        self.owned = []
+        self.closed = []
+        self.fail = None
+        self.error = OSError
+        self.changes = {}
+
+    def getuid(self):
+        return 501
+
+    def geteuid(self):
+        return 501
+
+    def record(self, op):
+        self.calls.append(op)
+        if len(self.calls) == self.fail:
+            raise self.error(SECRET)
+
+    def dup(self, fd):
+        assert fd == 10
+        self.record("dup")
+        self.owned.append(11)
+        return 11
+
+    def open(self, name, flags, *, dir_fd):
+        assert (dir_fd, name, flags) in ((11, "deploy", 15), (12, ".env", 7))
+        self.record("open")
+        self.owned.append(dir_fd + 1)
+        return dir_fd + 1
+
+    def metadata(self, index):
+        row = self.rows[index] | self.changes.get(len(self.calls), {})
+        return SimpleNamespace(**row)
+
+    def stat(self, name, *, dir_fd, follow_symlinks):
+        assert follow_symlinks is False
+        assert (dir_fd, name) in ((11, "deploy"), (12, ".env"))
+        self.record(name)
+        return self.metadata(dir_fd - 10)
+
+    def fstat(self, fd):
+        assert fd in self.owned
+        self.record(fd)
+        return self.metadata(fd - 11)
+
+    def close(self, fd):
+        self.closed.append(fd)
+        self.record("close")
+
+
+def vars_for_stat(info):
+    return {key: getattr(info, key) for key in dir(info) if key.startswith("st_")}
+
+
+@pytest.fixture
+def anchor_calls(anchor_tree, monkeypatch):
+    calls = AnchorCalls(anchor_tree)
+    monkeypatch.setattr(uninstall, "os", calls)
+    monkeypatch.setattr(uninstall, "sys", SimpleNamespace(platform="linux"))
+    return calls
+
+
+def test_anchor_budget_and_preview_isolation(anchor_calls):
+    sample = uninstall._sample_anchors(10, 501)
+    assert sample is not None
+    assert anchor_calls.calls == [
+        "dup",
+        11,
+        "deploy",
+        "open",
+        12,
+        ".env",
+        "open",
+        13,
+        ".env",
+        13,
+        "deploy",
+        12,
+        11,
+        "close",
+        "close",
+        "close",
+    ]
+    assert anchor_calls.closed == [13, 12, 11]
+    good = inventory()
+    check_pair(good, good, allowed=True)
+    blocked(replace(good, storage=sample))
+    blocked(replace(good, storage=None))
+    check_pair(good, None)
+    check_pair(good, inventory(status=DEPLOY + "/status"))
+
+
+@pytest.mark.parametrize("step", range(1, 17))
+@pytest.mark.parametrize("error", [OSError, KeyboardInterrupt])
+def test_anchor_cleanup(anchor_calls, step, error, capsys):
+    anchor_calls.fail = step
+    anchor_calls.error = error
+    if error is KeyboardInterrupt:
+        with pytest.raises(KeyboardInterrupt):
+            uninstall._sample_anchors(10, 501)
+    else:
+        assert uninstall._sample_anchors(10, 501) is None
+    assert anchor_calls.closed == anchor_calls.owned[::-1]
+    assert capsys.readouterr() == ("", "")
+
+
+def test_anchor_arguments(anchor_calls):
+    for fd, uid in ((True, 501), (-1, 501), (10, True), (10, 0), (10, 502)):
+        assert uninstall._sample_anchors(fd, uid) is None
+    anchor_calls.geteuid = lambda: 502
+    assert uninstall._sample_anchors(10, 501) is None
+    assert not anchor_calls.calls
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "O_PATH",
+        "O_NOFOLLOW",
+        "O_DIRECTORY",
+        "O_CLOEXEC",
+        "supports_dir_fd",
+        "supports_follow_symlinks",
+    ],
+)
+def test_anchor_capabilities(anchor_calls, key):
+    setattr(anchor_calls, key, set() if key.startswith("supports") else 0)
+    assert uninstall._sample_anchors(10, 501) is None
+    assert not anchor_calls.calls
+
+
+class AnchorCallsUnavailable:
+    def __getattr__(self, name):
+        pytest.fail(f"unexpected OS access: {name}")
+
+
+def test_anchor_non_linux(monkeypatch):
+    monkeypatch.setattr(uninstall, "sys", SimpleNamespace(platform="darwin"))
+    monkeypatch.setattr(uninstall, "os", AnchorCallsUnavailable())
+    assert uninstall._sample_anchors(10, 501) is None
+
+
+@pytest.mark.parametrize("step", [2, 3, 6])
+@pytest.mark.parametrize("field", ["st_uid", "st_dev", "st_mode"])
+def test_anchor_trust(anchor_calls, step, field):
+    index = {2: 0, 3: 1, 6: 2}[step]
+    row = anchor_calls.rows[index]
+    mask = 0o040 if step == 6 else 0o002
+    row[field] += mask if field == "st_mode" else 1
+    assert uninstall._sample_anchors(10, 501) is None
+
+
+@pytest.mark.parametrize("index", [0, 1])
+@pytest.mark.parametrize("bit", [0o100, 0o400])
+def test_anchor_directory_access(anchor_calls, index, bit):
+    anchor_calls.rows[index]["st_mode"] &= ~bit
+    assert uninstall._sample_anchors(10, 501) is None
+
+
+@pytest.mark.parametrize(("source", "dest"), [(0, 1), (0, 2), (1, 2)])
+def test_anchor_alias(anchor_calls, source, dest):
+    anchor_calls.rows[dest]["st_ino"] = anchor_calls.rows[source]["st_ino"]
+    assert uninstall._sample_anchors(10, 501) is None
+
+
+def test_anchor_special_mode(anchor_calls):
+    anchor_calls.rows[2]["st_mode"] |= stat.S_ISUID
+    assert uninstall._sample_anchors(10, 501) is None
+
+
+@pytest.mark.parametrize("step", [5, 8, 9, 10, 11, 12, 13])
+@pytest.mark.parametrize("field", ["st_mode", "st_uid", "st_nlink", "st_size", "st_ctime_ns"])
+def test_anchor_drift(anchor_calls, step, field):
+    anchor_calls.changes[step] = {field: -1}
+    assert uninstall._sample_anchors(10, 501) is None
+    assert anchor_calls.closed == anchor_calls.owned[::-1]
 
 
 @pytest.fixture

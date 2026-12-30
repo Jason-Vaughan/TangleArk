@@ -1627,6 +1627,8 @@ def _run_drawer_probe(
     expected_posts: list[tuple[str, dict[str, str]]],
     *,
     fail_first_check: bool = False,
+    lifecycle_action: str | None = None,
+    fail_lifecycle_read: bool = False,
 ) -> str:
     """Drive the real drawer with a fresh synthetic manager and one shared deadline."""
     requests: list[dict[str, object]] = []
@@ -1719,13 +1721,34 @@ def _run_drawer_probe(
             },
         ]
     }
+    wikipedia = protected_libraries["libraries"][1]
+    wikipedia_snapshot = dict(wikipedia["installed"][0], active=True, removable=False)
+
+    def set_lifecycle(*, removed: bool, revision: str) -> None:
+        wikipedia.update(
+            installed=[] if removed else [wikipedia_snapshot],
+            active_version=None if removed else wikipedia_snapshot["version"],
+            update_available=False,
+            lifecycle={
+                "key": wikipedia["id"],
+                "revision": revision,
+                "size_bytes": wikipedia_snapshot["size_bytes"],
+                "shared": False,
+                "removed": removed,
+                "can_remove": not removed,
+            },
+        )
+
+    if lifecycle_action:
+        set_lifecycle(removed=lifecycle_action == "restore", revision="a" * 64)
+
     # Cooking must be absent from the reader for the Install exercise.
     catalog = b"""<?xml version='1.0'?><feed xmlns='http://www.w3.org/2005/Atom'>
       <entry><title>First Aid</title><language>eng</language><articleCount>321</articleCount>
-      <link type='text/html' href='/content/first_aid_en_all_2026-11/'/></entry>
+      <link type='text/html' href='/content/first_aid_en_all_2026-11/'/></entry>"""
+    wikipedia_entry = b"""
       <entry><title>Wikipedia</title><language>eng</language><articleCount>6900000</articleCount>
-      <link type='text/html' href='/content/wikipedia_en_all_maxi_2026-11/'/></entry>
-    </feed>"""
+      <link type='text/html' href='/content/wikipedia_en_all_maxi_2026-11/'/></entry>"""
     # Hold the load event so --dump-dom waits for the probe on a real clock.
     # A virtual timer can expire while the browser is still consuming a response.
     finished = threading.Event()
@@ -1822,7 +1845,9 @@ def _run_drawer_probe(
                 self.send_response(204)
                 self.end_headers()
             elif path == "/catalog/v2/entries":
-                _send(self, catalog, "application/atom+xml", "default-src 'none'")
+                entry = b"" if wikipedia.get("lifecycle", {}).get("removed") else wikipedia_entry
+                feed = catalog + entry + b"</feed>"
+                _send(self, feed, "application/atom+xml", "default-src 'none'")
             elif path == "/status/libraries.json":
                 self._json(projection)
             elif path == "/status/manager.json":
@@ -1890,7 +1915,10 @@ def _run_drawer_probe(
                     }
                 )
             elif path == "/settings/api/libraries":
-                self._json(protected_libraries)
+                if fail_lifecycle_read and requests:
+                    self._json({"error": "Inventory unavailable."}, status=503)
+                else:
+                    self._json(protected_libraries)
             else:
                 self.send_response(401 if path.startswith("/settings/api/") else 404)
                 self.end_headers()
@@ -1906,7 +1934,10 @@ def _run_drawer_probe(
                 "body": body,
             }
             requests.append(record)
-            if path == "/settings/api/libraries/install":
+            if lifecycle_action and path == f"/settings/api/libraries/{lifecycle_action}":
+                set_lifecycle(removed=lifecycle_action == "uninstall", revision="b" * 64)
+                self._json({"ok": True})
+            elif path == "/settings/api/libraries/install":
                 payload = json.loads(body)
                 operation.update(
                     operation_id="i" * 43,
@@ -2267,6 +2298,112 @@ def test_drawer_action_refreshes_after_overlapping_catalog_read(action: str) -> 
         [(path, payload if action == "remove" else {})],
     )
     assert 'data-sequence="stale,accepted,release,fresh"' in dom
+
+
+@pytest.mark.skipif(_chrome() is None, reason="Chrome/Chromium unavailable for drawer refresh")
+@pytest.mark.parametrize("action", ["uninstall", "restore"])
+@pytest.mark.parametrize("scenario", ["overlap", "unavailable"])
+def test_drawer_lifecycle_requires_fresh_inventory(action: str, scenario: str) -> None:
+    """Show verified lifecycle controls or a recovery prompt after an accepted change."""
+    dom = _run_drawer_probe(
+        """
+        const action = "ACTION";
+        const overlap = "SCENARIO" === "overlap";
+        const card = () => drawer.querySelector('[data-library-id="wikipedia_en_all_maxi"]');
+        const control = () => card().querySelector(".library-card-actions button");
+        const change = drawer.querySelector("#library-change");
+        const reader = document.querySelector("#brand-library");
+        const events = [];
+        const send = window.fetch.bind(window);
+        let captured, release;
+        const snapshot = new Promise(resolve => { captured = resolve; });
+        const held = new Promise(resolve => { release = resolve; });
+        window.confirm = message => {
+          data.confirmation = message;
+          return true;
+        };
+        window.fetch = async (path, options) => {
+          const changing = path === "/settings/api/libraries/" + action;
+          if (changing && overlap) await snapshot;
+          if (path.startsWith("/catalog/v2/entries")) data.readerAtReload ??= reader.textContent;
+          const response = await send(path, options);
+          if (changing) events.push(response.ok ? "accepted" : "rejected");
+          if (path === "/settings/api/libraries") {
+            if (!response.ok) {
+              events.push(String(response.status));
+            } else {
+              const {libraries} = await response.clone().json();
+              const life = libraries.find(item => item.id === "wikipedia_en_all_maxi").lifecycle;
+              const stale = life.revision === "a".repeat(64);
+              events.push(stale ? "stale" : "fresh");
+              if (stale) {
+                captured();
+                await held;
+              }
+            }
+          }
+          return response;
+        };
+
+        control().click();
+        data.guarded = String(control().disabled);
+        if (overlap) {
+          close.click();
+          await waitFor("drawer close", closed);
+          menu.open = true;
+          // The POST is held until reopening captures the old inventory. Let the
+          // reader reload and changeLibrary reach its refresh before delivery.
+          await waitFor("reader reload", () =>
+            !!drawer.querySelector('[data-book-id^="wikipedia_"]') === (action === "restore"));
+          await new Promise(resolve => setTimeout(resolve, 0));
+          events.push("release");
+          release();
+        }
+        await waitFor("change settled", () =>
+          change.textContent && !change.textContent.endsWith("…"));
+        data.sequence = events.join(",");
+        data.change = change.textContent;
+        data.reader = reader.textContent;
+        data.state = card().querySelector(".library-state").textContent;
+        data.control = control() ? control().textContent + ":" + control().disabled : "none";
+        data.checkDisabled = String(check.disabled);
+        """.replace("ACTION", action).replace("SCENARIO", scenario),
+        [
+            (
+                f"/settings/api/libraries/{action}",
+                {"collection_id": "wikipedia_en_all_maxi", "revision": "a" * 64},
+            )
+        ],
+        lifecycle_action=action,
+        fail_lifecycle_read=scenario == "unavailable",
+    )
+    dom = dom.partition("<body")[2].partition(">")[0]
+    confirmation = (
+        "Remove English Wikipedia (126 GB) from this reader? A local copy stays on disk. "
+        "The reader will switch to First Aid."
+        if action == "uninstall"
+        else "Install English Wikipedia (126 GB) using the local copy? No download is needed."
+    )
+    assert f'data-confirmation="{confirmation}"' in dom
+    assert 'data-guarded="true"' in dom
+    assert 'data-reader-at-reload="First Aid"' in dom
+    assert 'data-reader="First Aid"' in dom
+    if scenario == "unavailable":
+        assert 'data-sequence="accepted,503"' in dom
+        assert 'data-control="none"' in dom
+        assert 'data-check-disabled="true"' in dom
+        assert 'data-change="Refresh Libraries to verify the change."' in dom
+    else:
+        assert 'data-sequence="stale,accepted,release,fresh"' in dom
+        assert 'data-check-disabled="false"' in dom
+        if action == "uninstall":
+            assert 'data-state="Available"' in dom
+            assert 'data-control="Install:false"' in dom
+            assert 'data-change="English Wikipedia removed. Choose Install to add it again."' in dom
+        else:
+            assert 'data-state="Installed"' in dom
+            assert 'data-control="Remove:false"' in dom
+            assert 'data-change="English Wikipedia installed."' in dom
 
 
 @pytest.mark.skipif(_chrome() is None, reason="Chrome/Chromium unavailable for update check")

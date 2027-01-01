@@ -1,0 +1,9 @@
+{
+  "outputDirectory": "public",
+  "functions": {
+    "api/watch.py": {
+      "includeFiles": "{scripts/horizon/**,public/watch.json}",
+      "maxDuration": 20
+    }
+  }
+}
